@@ -6,10 +6,10 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
-from polymake.events.market import LifecyclePayload, MarketLifecycleChanged
-from polymake.events.primitives import LifecycleState, ResolutionKind
 from pydantic import ValidationError
 
+from polymake.events.market import LifecyclePayload, MarketLifecycleChanged
+from polymake.events.primitives import LifecycleState, ResolutionKind
 from tests.conftest import T0
 
 S = LifecycleState

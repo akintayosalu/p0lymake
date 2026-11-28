@@ -13,11 +13,11 @@ from datetime import datetime
 from typing import Generic, TypeVar, assert_type
 
 import pytest
+
 from polymake.contracts.bus import BackpressurePolicy, BusClosedError, EventBus, Subscription
 from polymake.contracts.clock import Clock
 from polymake.events.base import EventBase
 from polymake.events.marketdata import TradeObserved
-
 from tests.conftest import T0, FixedClock, make_trade
 
 E = TypeVar("E", bound=EventBase)
