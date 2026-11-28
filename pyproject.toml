@@ -27,6 +27,7 @@ packages = ["src/polymake"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 addopts = "-m 'not live'"
 markers = ["live: hits real external APIs; excluded by default"]
 
