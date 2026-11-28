@@ -323,7 +323,7 @@ Acceptance criteria:
 
 ### S10. bus: publish, subscribe, fan-out
 Files: `src/polymake/bus/inprocess.py`, `src/polymake/bus/__init__.py`, `tests/bus/test_fanout.py`
-Behaviour: `InProcessBus` implements `EventBus`. Each subscription has a bounded `asyncio.Queue(maxsize)`. One publish lock gives every subscriber the same relative order. Subscriptions match on the exact `type` string, and `subscribe_all` matches every type. The bus imports only `events` and `contracts`.
+Behaviour: `InProcessBus` implements `EventBus`. Each subscription has a bounded buffer of `maxsize`, implemented as a `deque` plus a wake-up signal instead of `asyncio.Queue`, because on Python 3.11 a blocked `Queue.put`/`get` cannot be released on close without cancelling the task (operator decision, 2026-11-28). One publish lock gives every subscriber the same relative order. Fan-out is all-or-nothing: a publish waits until every matching BLOCK subscription has room, then appends to all of them with no await in between, so a cancelled or closed publish reaches no subscriber (from review, 2026-11-28). Subscriptions match on the exact `type` string, and `subscribe_all` matches every type. The bus imports only `events` and `contracts`.
 Acceptance criteria:
 1. A trade subscriber and a book-delta subscriber, with trade A, delta B and trade C published. The trade subscriber gets `[A, C]` and the delta subscriber gets `[B]`.
 2. `subscribe(TradeObserved, BookDelta)` gets both types in publish order.
@@ -346,6 +346,8 @@ Acceptance criteria:
 4. A full trade-only BLOCK queue does not stall publishing a `BookDelta`.
 5. `dropped` stays `0` for BLOCK subscriptions.
 6. Drop counts are per subscription. Two DROP_OLDEST subscribers with different `maxsize` report independent `dropped` values.
+
+**S11 addition (operator decision, 2026-11-28): stall warning.** `InProcessBus(stall_warning_after: float = 5.0)`. When a publish has been waiting for room longer than that, the bus logs one WARNING on the `polymake.bus` logger naming the full subscription(s), repeats it at most once per further interval while still blocked, and counts it in a `stalls` property. Nothing is dropped; BLOCK stays the default (O3).
 
 ### S12. bus: unsubscribe and shutdown
 Files: `src/polymake/bus/inprocess.py`, `tests/bus/test_shutdown.py`
