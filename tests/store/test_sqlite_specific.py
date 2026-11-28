@@ -9,6 +9,7 @@ Assumption (plan S14 schema is silent on column names): ``meta(key, value)``.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
@@ -320,3 +321,41 @@ async def test_recorded_at_roundtrips_to_microsecond(db: Path) -> None:
         await s.close()
     assert got == [start, start + timedelta(microseconds=1)]
     assert all(g.tzinfo is not None and g.utcoffset() == timedelta(0) for g in got)
+
+
+# Replay keyset efficiency: every index SEARCH is bounded by the cursor, with no sort.
+@pytest.mark.parametrize("n_types", [0, 1, 2])
+async def test_page_query_plan_search_bounded_by_cursor(db: Path, n_types: int) -> None:
+    from polymake.store.sqlite import _page_sql  # pyright: ignore[reportPrivateUsage]
+
+    s = await SqliteEventStore.open(db, clock=StepClock(t(100)))
+    await s.append(make_trade(1))
+    await s.close()
+    sql = _page_sql(n_types)
+    i64_min, i64_max = -(2**63), 2**63 - 1
+    assert "ts_us >= ?" not in sql, (
+        "redundant start bound must be gone (cursor is seeded from start)"
+    )
+    arms = max(n_types, 1)
+    per_arm, rem = divmod(sql.count("?") - 1, arms)  # the last placeholder is LIMIT
+    assert rem == 0
+    assert per_arm == 5 + (1 if n_types else 0)
+    params: list[Any] = []
+    for i in range(arms):
+        if n_types:
+            params.append(f"type{i}")
+        # hwm, after_seq, end_us, cursor_ts, cursor_seq
+        params.extend([10**9, 0, i64_max, i64_min, 0])
+    params.append(10)
+    assert sql.count("?") == len(params)
+    con = sqlite3.connect(db)
+    try:
+        details = [str(r[3]) for r in con.execute("EXPLAIN QUERY PLAN " + sql, params)]
+    finally:
+        con.close()
+    searches = [d for d in details if "SEARCH" in d and "events" in d]
+    assert len(searches) >= max(n_types, 1), details
+    cursor_bound = re.compile(r"ts_us(\s*,\s*seq\s*\))?\s*>(?!=)")
+    for d in searches:
+        assert cursor_bound.search(d), f"index search not bounded by cursor: {d!r}"
+    assert "USE TEMP B-TREE FOR ORDER BY" not in " ".join(details)

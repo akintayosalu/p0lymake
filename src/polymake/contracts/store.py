@@ -62,7 +62,7 @@ class EventStore(Protocol):
         """Yield stored events ordered by (``event.ts``, ``seq``).
 
         ``start`` is inclusive and ``end`` exclusive, both on ``event.ts``. Only events
-        with ``seq`` at or below the high-water mark when replay is called are seen.
+        with ``seq`` at or below the high-water mark when iteration starts are seen.
         """
         ...
 

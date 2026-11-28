@@ -101,7 +101,18 @@ class MemoryEventStore:
         end = utc_bound(end, "end")
         check_batch_size(batch_size)
         names = type_names(types)
-        # Snapshot at call time: later appends are not seen.
+        return self._replay(start=start, end=end, names=names, after_seq=after_seq)
+
+    async def _replay(
+        self,
+        *,
+        start: datetime | None,
+        end: datetime | None,
+        names: frozenset[str] | None,
+        after_seq: int,
+    ) -> AsyncIterator[StoredEvent]:
+        # Snapshot when iteration starts (matching SQLite): rows appended after the
+        # first ``__anext__`` are not seen.
         snapshot = [
             row
             for row in self._rows
@@ -111,15 +122,11 @@ class MemoryEventStore:
             and (names is None or event_type_of(type(row.event)) in names)
         ]
         snapshot.sort(key=lambda row: (row.event.ts, row.seq))
-        return _iterate(snapshot)
+        for row in snapshot:
+            yield row
 
     async def last_seq(self) -> int:
         return len(self._rows)
 
     async def close(self) -> None:
         self._closed = True
-
-
-async def _iterate(rows: list[StoredEvent]) -> AsyncIterator[StoredEvent]:
-    for row in rows:
-        yield row

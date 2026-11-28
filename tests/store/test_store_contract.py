@@ -11,10 +11,10 @@ import pytest
 from pydantic import BaseModel
 
 from polymake.contracts.store import STORE_LOGGER_NAME, EventStore, StoredEvent
-from polymake.events import BookDelta, TradeObserved
+from polymake.events import BookDelta, BookSnapshot, TradeObserved
 from polymake.events.base import EventBase
 from polymake.events.primitives import Component
-from tests.conftest import T0, make_delta, make_trade, t
+from tests.conftest import T0, make_delta, make_snapshot, make_trade, t
 
 
 class _Payload(BaseModel):
@@ -265,3 +265,59 @@ async def test_unregistered_event_type_rejected(store: EventStore) -> None:
         await store.append_many([make_trade(2), bad])
     assert await store.last_seq() == 1
     assert ids(await collect(store)) == [1]
+
+
+# Multi-type paging
+async def _seed_three_types(store: EventStore) -> list[StoredEvent]:
+    tss = [5, 1, 3, 3, 0, 4, 2, 5, 1, 4, 2, 0]
+    makers = [make_trade, make_delta, make_snapshot]
+    for n, ts in enumerate(tss, start=1):
+        await store.append(makers[n % 3](n, ts=t(ts)))
+    return await collect(store)
+
+
+@pytest.mark.parametrize("batch_size", [1, 2, 3])
+async def test_multi_type_paging_exact_and_ordered(store: EventStore, batch_size: int) -> None:
+    everything = await _seed_three_types(store)
+    assert len(everything) == 12
+    wanted = (TradeObserved, BookSnapshot)
+    expected = [se.seq for se in everything if isinstance(se.event, wanted)]
+    assert len(expected) == 8
+    got = await collect(store, types=list(wanted), batch_size=batch_size)
+    assert [se.seq for se in got] == expected
+    assert len(set(expected)) == len(got)
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+async def test_multi_type_paging_with_range_through_middle(
+    store: EventStore, batch_size: int
+) -> None:
+    everything = await _seed_three_types(store)
+    wanted = (BookDelta, TradeObserved)
+    expected = [
+        se.seq for se in everything if isinstance(se.event, wanted) and t(2) <= se.event.ts < t(5)
+    ]
+    assert expected
+    got = await collect(store, types=list(wanted), start=t(2), end=t(5), batch_size=batch_size)
+    assert [se.seq for se in got] == expected
+
+
+# Snapshot timing: the high-water mark is taken when iteration starts, not at replay().
+async def test_snapshot_taken_when_iteration_starts(store: EventStore) -> None:
+    await store.append(make_trade(1, ts=t(1)))
+    it = store.replay()
+    await store.append(make_trade(2, ts=t(2)))
+    collected = [se async for se in it]
+    assert [se.event.event_id.int for se in collected] == [1, 2]
+
+
+async def test_append_after_first_yielded_row_not_included(store: EventStore) -> None:
+    await store.append(make_trade(1, ts=t(1)))
+    await store.append(make_trade(2, ts=t(2)))
+    seen: list[int] = []
+    it = store.replay(batch_size=1)
+    async for se in it:
+        seen.append(se.seq)
+        if len(seen) == 1:
+            await store.append(make_trade(3, ts=t(0)))
+    assert seen == [1, 2]

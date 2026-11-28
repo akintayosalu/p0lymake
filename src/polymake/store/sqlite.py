@@ -85,7 +85,10 @@ _PAGE_COLUMNS = "seq, recorded_at_us, body, ts_us"
 # ``+seq`` stops the planner from choosing a rowid range over the (ts_us, seq) or
 # (type, ts_us, seq) index, so rows come out of the index already in replay order.
 # The row-value comparison is the keyset cursor: strictly after the last row yielded.
-_PAGE_FILTER = "+seq <= ? AND +seq > ? AND ts_us >= ? AND ts_us < ? AND (ts_us, seq) > (?, ?)"
+# It also carries the start bound: the first page seeds the cursor with
+# ``(start_us, 0)``, and because every seq is >= 1, ``(ts_us, seq) > (start_us, 0)`` is
+# exactly ``ts_us >= start_us``. A separate ``ts_us >= ?`` term would be redundant.
+_PAGE_FILTER = "+seq <= ? AND +seq > ? AND ts_us < ? AND (ts_us, seq) > (?, ?)"
 
 
 def _page_sql(types_count: int) -> str:
@@ -96,8 +99,8 @@ def _page_sql(types_count: int) -> str:
     (type, ts_us, seq) index in order, and the arms are combined with ``UNION ALL``,
     which SQLite runs as an ordered merge, so no temporary sort b-tree is needed.
 
-    Parameters, in order: for each arm, ``[type,] hwm, after_seq, start_us, end_us,
-    cursor_ts_us, cursor_seq``; then ``limit``.
+    Parameters, in order: for each arm, ``[type,] hwm, after_seq, end_us, cursor_ts_us,
+    cursor_seq``; then ``limit``. The start bound travels in the cursor.
     """
     if types_count < 0:
         raise ValueError(f"types_count must be >= 0, got {types_count}")
@@ -119,12 +122,17 @@ def _page_params(
     cursor: tuple[int, int] | None,
     limit: int,
 ) -> list[Any]:
-    """Bind values for ``_page_sql``; open bounds become int64 sentinels."""
-    cursor_ts, cursor_seq = cursor if cursor is not None else (_I64_MIN, 0)
+    """Bind values for ``_page_sql``; open bounds become int64 sentinels.
+
+    With no cursor yet (the first page), the cursor is seeded with ``(start_us, 0)``,
+    which, since seq >= 1, selects exactly the rows with ``ts_us >= start_us``.
+    """
+    cursor_ts, cursor_seq = (
+        cursor if cursor is not None else (_I64_MIN if start_us is None else start_us, 0)
+    )
     filter_params: list[Any] = [
         hwm,
         after_seq,
-        _I64_MIN if start_us is None else start_us,
         _I64_MAX if end_us is None else end_us,
         cursor_ts,
         cursor_seq,
