@@ -1,0 +1,280 @@
+"""S6: registry and codec with golden files (plan section 2.4).
+
+ASSUMPTIONS about the canonical dump (the plan only says "compact, canonical JSON
+... a stable key order"): keys sorted alphabetically at every level, separators
+",", ":" with no spaces, None fields kept as null, datetimes as ISO 8601 UTC
+with a "+00:00" suffix and always six-digit microseconds (fixed width, e.g.
+"2026-11-27T12:00:00.000000+00:00"). Golden files follow this and are one line each.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import pytest
+from pydantic import BaseModel, ValidationError
+
+import polymake.events as events_pkg
+from polymake.events.base import EventBase
+from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
+from polymake.events.marketdata import BookDelta, BookSnapshot, TradeObserved
+from polymake.events.registry import (
+    EVENT_TYPES,
+    RESERVED_EVENT_TYPES,
+    UnknownEventTypeError,
+    dump_event,
+    event_type_of,
+    parse_event,
+)
+from tests.conftest import (
+    make_delta,
+    make_discovered,
+    make_lifecycle,
+    make_snapshot,
+    make_trade,
+    t,
+)
+
+GOLDEN = Path(__file__).resolve().parent.parent / "fixtures" / "events" / "golden"
+
+EXPECTED_CLASS: dict[str, type[EventBase]] = {
+    "market.discovered.json": MarketDiscovered,
+    "market.lifecycle_changed.discovered.json": MarketLifecycleChanged,
+    "market.lifecycle_changed.kickoff_moved.json": MarketLifecycleChanged,
+    "market.lifecycle_changed.suspended.json": MarketLifecycleChanged,
+    "market.lifecycle_changed.resolved_normal.json": MarketLifecycleChanged,
+    "market.lifecycle_changed.resolved_fifty_fifty.json": MarketLifecycleChanged,
+    "book.snapshot.json": BookSnapshot,
+    "book.delta.json": BookDelta,
+    "trade.observed.json": TradeObserved,
+}
+GOLDEN_NAMES = sorted(EXPECTED_CLASS)
+
+
+def _factory_events() -> list[EventBase]:
+    return [
+        make_discovered(1, raw='{"id":"1"}'),
+        make_lifecycle(2),
+        make_lifecycle(
+            3,
+            from_state="watching",
+            to_state="watching",
+            previous_game_start_at=t(0),
+            new_game_start_at=t(7200),
+        ),
+        make_lifecycle(
+            4,
+            from_state="in_play",
+            to_state="resolved",
+            resolution_kind="normal",
+            winning_token_id="tokA",
+            winning_outcome="Home",
+        ),
+        make_lifecycle(5, from_state="in_play", to_state="resolved", resolution_kind="fifty_fifty"),
+        make_snapshot(6, bids=(), asks=()),
+        make_snapshot(7, raw='{"event_type":"book"}'),
+        make_delta(8, changes=(("BUY", "0.51", "12.00"), ("SELL", "0.52", "0"))),
+        make_trade(9, price="0.500", size="10.50", causation_id=UUID(int=8), raw="{}"),
+        make_trade(10, side=None),
+    ]
+
+
+def test_event_types_exact() -> None:
+    assert set(EVENT_TYPES) == {
+        "market.discovered",
+        "market.lifecycle_changed",
+        "book.snapshot",
+        "book.delta",
+        "trade.observed",
+    }
+
+
+def test_event_types_maps_to_classes_and_is_read_only() -> None:
+    assert EVENT_TYPES["trade.observed"] is TradeObserved
+    assert EVENT_TYPES["book.delta"] is BookDelta
+    with pytest.raises(TypeError):
+        EVENT_TYPES["x"] = TradeObserved  # type: ignore[index]  # pyright: ignore
+
+
+def test_feed_status_reserved_not_defined() -> None:
+    assert "feed.status" in RESERVED_EVENT_TYPES
+    assert "feed.status" not in EVENT_TYPES
+    assert isinstance(RESERVED_EVENT_TYPES, frozenset)
+
+
+@pytest.mark.parametrize("name", GOLDEN_NAMES)
+def test_golden_parses_to_expected_class(name: str) -> None:
+    e = parse_event((GOLDEN / name).read_text())
+    assert type(e) is EXPECTED_CLASS[name]
+
+
+@pytest.mark.parametrize("name", GOLDEN_NAMES)
+def test_golden_redump_byte_identical(name: str) -> None:
+    text = (GOLDEN / name).read_text().rstrip("\n")
+    assert dump_event(parse_event(text)) == text
+
+
+@pytest.mark.parametrize("name", GOLDEN_NAMES)
+def test_golden_roundtrip(name: str) -> None:
+    e = parse_event((GOLDEN / name).read_bytes())
+    again = parse_event(dump_event(e))
+    assert again == e
+    assert type(again) is type(e)
+
+
+def test_every_golden_file_is_covered() -> None:
+    assert sorted(p.name for p in GOLDEN.glob("*.json")) == GOLDEN_NAMES
+
+
+@pytest.mark.parametrize("event", _factory_events(), ids=lambda e: f"{e.type}-{e.event_id.int}")
+def test_factory_events_roundtrip(event: EventBase) -> None:
+    back = parse_event(dump_event(event))
+    assert back == event
+    assert type(back) is type(event)
+
+
+def test_trailing_zero_decimals_preserved() -> None:
+    e = parse_event(dump_event(make_trade(price="0.500", size="10.50")))
+    assert isinstance(e, TradeObserved)
+    assert str(e.payload.price) == "0.500"
+    assert str(e.payload.size) == "10.50"
+
+
+def test_causation_id_survives_roundtrip() -> None:
+    e = parse_event(dump_event(make_trade(causation_id=UUID(int=99))))
+    assert e.causation_id == UUID(int=99)
+
+
+def test_dump_is_canonical_and_compact() -> None:
+    a = make_trade(1, price="0.535")
+    b = make_trade(1, price="0.535")
+    assert a == b
+    s = dump_event(a)
+    assert s == dump_event(b)
+    assert '"price":"0.535"' in s
+    assert "\n" not in s
+    assert ": " not in s.replace('\\"', "")
+    obj = json.loads(s)
+    assert list(obj) == sorted(obj)
+
+
+def test_dump_returns_str() -> None:
+    assert isinstance(dump_event(make_trade()), str)
+
+
+def test_parse_accepts_bytes_and_str() -> None:
+    s = dump_event(make_trade())
+    assert parse_event(s.encode()) == parse_event(s)
+
+
+def test_unknown_type_raises() -> None:
+    data = json.loads((GOLDEN / "trade.observed.json").read_text())
+    data["type"] = "nope.nothing"
+    with pytest.raises(UnknownEventTypeError) as ei:
+        parse_event(json.dumps(data))
+    assert isinstance(ei.value, ValueError)
+    assert issubclass(UnknownEventTypeError, ValueError)
+
+
+def test_reserved_feed_status_is_unknown_type() -> None:
+    body = json.dumps({"type": "feed.status", "schema_version": 1})
+    with pytest.raises(UnknownEventTypeError):
+        parse_event(body)
+
+
+def test_schema_version_2_rejected() -> None:
+    data: dict[str, Any] = json.loads((GOLDEN / "trade.observed.json").read_text())
+    data["schema_version"] = 2
+    with pytest.raises(ValidationError):
+        parse_event(json.dumps(data))
+
+
+def test_bad_body_rejected() -> None:
+    data: dict[str, Any] = json.loads((GOLDEN / "trade.observed.json").read_text())
+    del data["payload"]["token_id"]
+    with pytest.raises(ValidationError):
+        parse_event(json.dumps(data))
+
+
+def test_json_number_price_rejected() -> None:
+    data: dict[str, Any] = json.loads((GOLDEN / "trade.observed.json").read_text())
+    data["payload"]["price"] = 0.5
+    with pytest.raises(ValidationError):
+        parse_event(json.dumps(data))
+
+
+def test_event_type_of() -> None:
+    assert event_type_of(TradeObserved) == "trade.observed"
+    assert event_type_of(BookSnapshot) == "book.snapshot"
+    assert event_type_of(MarketLifecycleChanged) == "market.lifecycle_changed"
+
+
+PUBLIC_NAMES = [
+    # 2.1
+    "UtcDatetime",
+    "utc_now",
+    "Price",
+    "Size",
+    "Side",
+    "Sport",
+    "Component",
+    "LifecycleState",
+    "ResolutionKind",
+    # 2.2
+    "EventBase",
+    # 2.3
+    "OutcomeToken",
+    "MarketInfo",
+    "MarketDiscovered",
+    "MarketDiscoveredPayload",
+    "MarketLifecycleChanged",
+    "LifecyclePayload",
+    "PriceLevel",
+    "BookMeta",
+    "BookSnapshot",
+    "BookSnapshotPayload",
+    "LevelChange",
+    "BookDelta",
+    "BookDeltaPayload",
+    "TradeObserved",
+    "TradePayload",
+    # 2.4
+    "AnyEvent",
+    "EVENT_TYPES",
+    "RESERVED_EVENT_TYPES",
+    "event_type_of",
+    "parse_event",
+    "dump_event",
+    "UnknownEventTypeError",
+]
+
+
+@pytest.mark.parametrize("name", PUBLIC_NAMES)
+def test_public_name_importable_from_package(name: str) -> None:
+    assert hasattr(events_pkg, name)
+
+
+def test_zero_microsecond_ts_dumps_fixed_width() -> None:
+    s = dump_event(make_trade(ts=t(0)))
+    assert '"ts":"2026-11-27T12:00:00.000000+00:00"' in s
+    assert "12:00:00+00:00" not in s
+
+
+def test_all_datetimes_in_dump_are_fixed_width() -> None:
+    import re
+
+    for e in _factory_events():
+        for m in re.findall(r'"(\d{4}-\d\d-\d\dT[^"]*)"', dump_event(e)):
+            assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}\+00:00", m), m
+
+
+@pytest.mark.parametrize("cls", list(EVENT_TYPES.values()), ids=list(EVENT_TYPES))
+def test_payload_annotation_is_concrete_strict_model(cls: type[EventBase]) -> None:
+    payload_type = cls.model_fields["payload"].annotation
+    assert isinstance(payload_type, type)
+    assert issubclass(payload_type, BaseModel)
+    assert payload_type is not BaseModel
+    assert payload_type.model_config.get("extra") == "forbid"
