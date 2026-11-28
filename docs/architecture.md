@@ -21,7 +21,7 @@ Some wallets on Polymarket consistently trade sports markets well. If we detect 
 7. **Execution / OMS** (`execution/`). Owns order lifecycle and reconciliation behind the `Venue` interface. It is the only code holding credentials.
 8. **Position Watchers** (`watchers/`). One asyncio task per open position. In **pre-kickoff mode** it watches the book and smart flow against the exit plan. At **kickoff** it re-checks resting orders, since sports markets may treat open orders differently at game start (to be researched). In **in-play mode** it reacts to score events and price shocks, with tighter risk.
 9. **Event Store** (`store/`). Records every event that enters or leaves the system. This is the source of truth for replay, research and test fixtures.
-10. **Backtest / Paper** (`backtest/`). Replays the event store through components 4 to 8 against a simulated venue.
+10. **Backtest / Paper** (`backtest/`). Replays the event store through components 4 to 8 against a simulated venue. The simulated venue itself lives in `execution/` (e.g. `execution/venues/simulated.py`) with the other venues, so outside `execution/` the only mention of `place_order` is its declaration in `contracts/venue.py` (operator decision, 2026-11-28).
 11. **Control & Read API** (`api/`). Exposes state and commands for any UI.
 
 ## Concurrency

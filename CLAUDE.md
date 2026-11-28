@@ -34,7 +34,7 @@ src/polymake/
   execution/     7. OMS plus venue adapters (paper / polymarket_us)
   watchers/      8. per-position watchers (pre-kickoff and in-play modes)
   store/         9. event store
-  backtest/      10. replay and simulated venue
+  backtest/      10. replay (the simulated venue lives in execution/)
   api/           11. control and read API for the UI
 tests/           mirrors src/; fixtures in tests/fixtures/
 docs/plans/      planner output, one file per feature
