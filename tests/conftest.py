@@ -33,6 +33,17 @@ from polymake.events import (
     TradePayload,
 )
 
+# Session-wide network block (hard rule 3): hooks live in tests/_netblock.py.
+from ._netblock import (
+    pytest_configure as pytest_configure,
+)
+from ._netblock import (
+    pytest_runtest_protocol as pytest_runtest_protocol,
+)
+from ._netblock import (
+    pytest_unconfigure as pytest_unconfigure,
+)
+
 T0 = datetime(2026, 11, 27, 12, 0, 0, tzinfo=UTC)
 
 

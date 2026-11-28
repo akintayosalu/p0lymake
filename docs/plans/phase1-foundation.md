@@ -455,9 +455,9 @@ Acceptance criteria:
 1. `events/` imports only from `polymake.events`.
 2. `contracts/` imports only from `polymake.events` and `polymake.contracts`.
 3. Component packages import only from `polymake.events`, `polymake.contracts` and their own package (hard rule 4).
-4. `place_order` is defined only in `contracts/venue.py` and under `execution/` (hard rule 5).
+4. `place_order` is defined only in `contracts/venue.py` and under `execution/` (hard rule 5). Extended (operator decision 5A, 2026-11-28): any other use of `place_order` outside `execution/` and `contracts/venue.py` also fails, i.e. attribute access or calls (`venue.place_order(...)`), assignment targets (`x.place_order = ...`, `place_order = ...`) and `setattr(..., "place_order", ...)`. The simulated backtest venue lives in `execution/`, so `backtest/` gets no exemption.
 5. `POLYMAKE_LIVE` appears in no file outside `execution/` (zero hits today). The test reads source text only, never the environment.
-6. `httpx`, `websockets`, `socket` and `urllib.request` are imported only under `discovery/`, `wallets/`, `marketdata/` and `execution/` (zero hits today).
+6. `httpx`, `websockets`, `socket` and `urllib.request` are imported only under `discovery/`, `wallets/`, `marketdata/` and `execution/` (zero hits today). Extended (operator decision 6A, 2026-11-28): the list also covers `aiohttp`, `requests`, `urllib3`, `http.client`, `ssl`, `websocket`, `grpc` and `py_clob_client`, and raw asyncio connections (`asyncio.open_connection`, `asyncio.start_server`, `asyncio.open_unix_connection`, `asyncio.start_unix_server`, and `.create_connection`, `.create_server`, `.create_unix_connection`, `.create_unix_server`, `.create_datagram_endpoint`, `.sock_connect` on any object) are flagged outside those packages. Hard rule 3 is enforced at runtime too: for the whole test session (fixtures of every scope and collection included), any outbound internet connection or DNS lookup made through Python's `socket` module fails with a clear error, unless the test is marked `@pytest.mark.live`. Libraries with their own C networking (e.g. grpc's core) bypass this and are covered only by the static import check.
 7. The string `"feed.status"` appears under `src/` only in `events/registry.py` (the reservation) until the market-data plan defines the type.
 
 ---
