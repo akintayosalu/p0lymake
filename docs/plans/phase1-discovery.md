@@ -1,6 +1,6 @@
 # Plan: Phase 1 Market Discovery (`discovery/`)
 
-Status: **DRAFT, decisions complete, awaiting operator approval**
+Status: **APPROVED by operator 2026-11-29**
 Author: planner, 2026-11-28. Revised 2026-11-29: the operator's decisions OD1 to OD13 and the facts settled by spike run `20261129T201328Z` are folded in.
 Architecture refs: `docs/architecture.md` (component 1, Data sources, Build phase 1), `CLAUDE.md` hard rules 1 to 6.
 Foundation refs: `docs/plans/phase1-foundation.md` (O1 to O12, CF1 to CF7; this plan resolves **CF5** and follows **CF3** and **CF6**).
