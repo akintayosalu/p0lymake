@@ -65,7 +65,7 @@ Market fields (strings holding JSON, so they need a second `json.loads`):
 Market (OpenAPI + live sample): `gameStartTime` (string, nullable), `startDate`, `endDate` (date-time), `endDateIso`, `startDateIso`, `liquidity` (string), `liquidityNum`, `liquidityClob`, `volume` (string), `volumeNum`, `volumeClob`, `volume24hr`, `volume1wk`, `volume1mo`, `volume1yr`, `active`, `closed`, `archived`, `acceptingOrders`, `acceptingOrdersTimestamp`, `enableOrderBook`, `umaResolutionStatus` / `umaResolutionStatuses`, `gameId`, `sportsMarketType`, `orderPriceMinTickSize`, `orderMinSize`, `negRisk`, `bestBid`, `bestAsk`, `lastTradePrice`, `spread`, `clearBookOnStart`, `feesEnabled`, `feeType`, `feeSchedule`, `version`.
 Event: `startDate`, `endDate`, `liquidity` and `volume` (numbers), `closed`, `active`, `liquidityClob`, `openInterest`, `markets[]`, `tags[]`.
 - Kickoff: the field intended for it is Market `gameStartTime`. Event objects do not define it in the schema. Do NOT use Event `startDate` as kickoff: in the live NBA game sample, `startDate` was 2026-11-13 (listing creation) while `endDate` was 2026-11-28T01:30Z.
-- `gameId` and `sportsMarketType` are Market-only per the schema.
+- `sportsMarketType` is Market-level. **Correction 2026-11-29 (from the spike capture `data/spike/20261129T201328Z/`):** `gameId` is in practice on the **Event**, as a JSON integer (161 events), and is shared by a game's main and companion events. Market-level `gameId` was null on 14,362 of 14,365 markets. 46 events had none, mostly `-total-corners` props. Use the event's `gameId`, not the market's.
 - Resolution: `closed=true`, `umaResolutionStatus`, or `resolution_status` filter (`inactive|active|resolved`, v2 markets only). `outcomePrices` collapsing to 0/1 is a common signal but not documented here.
 - WebSocket `market_resolved` (needs `custom_feature_enabled`) also announces resolution.
 
@@ -122,7 +122,7 @@ Game slug pattern seen: `nba-<away>-<home>-YYYY-MM-DD` (one sample only; the spo
 - Exact keyset response envelope and `next_cursor` format.
 - Whether `order` accepts `start_time`; a guessed `order=start_time` request returned 422. Valid `order` values are undocumented in what I read.
 - Whether `live=true` on events/keyset really means in-play (an `live=true` call returned a game ending next day, so it may just mean a live-tradable listing; unconfirmed).
-- Event-level `gameId` / `startTime` fields: schema lacks them, the live sample lacked them (fetcher may have omitted them).
+- ~~Event-level `gameId` / `startTime` fields~~: settled 2026-11-29. The capture shows event-level `gameId` (integer) and `startTime`, plus live state fields `live`, `ended`, `period`, `elapsed` and `score`.
 - Full `/sports` list (NBA/NFL/EPL rows read from a second page of a truncated response). La Liga's code was `lal`, not `laliga`.
 - Meaning of tags `1`, `100639`, `100350`.
 - Whether moneyline `outcomes` are team names.

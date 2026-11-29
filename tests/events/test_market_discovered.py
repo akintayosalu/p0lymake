@@ -110,3 +110,56 @@ def test_game_start_at_rejects_unix_timestamps(bad: Any) -> None:
 
 def test_game_start_at_accepts_iso_str() -> None:
     assert _build(game_start_at="2026-11-27T12:00:00+00:00").payload.market.game_start_at == T0
+
+
+# ---- Discovery plan S1 (OD8, OD9): new optional MarketInfo fields ----
+
+_NEW_FIELDS = ("league", "game_id", "sports_market_type", "protocol_version")
+
+
+def test_s1_c1_new_fields_default_none() -> None:
+    m = _build().payload.market
+    for name in _NEW_FIELDS:
+        assert getattr(m, name) is None, name
+
+
+def test_s1_c1_factory_built_market_info_has_none_fields() -> None:
+    from tests.conftest import make_discovered
+
+    m = make_discovered().payload.market
+    for name in _NEW_FIELDS:
+        assert getattr(m, name) is None, name
+
+
+def test_s1_c2_league_game_id_type_kept() -> None:
+    m = _build(league="epl", game_id="90001", sports_market_type="moneyline").payload.market
+    assert m.league == "epl"
+    assert m.game_id == "90001"
+    assert m.sports_market_type == "moneyline"
+
+
+def test_s1_c3_protocol_version_kept_and_default_none() -> None:
+    assert _build(protocol_version="v2").payload.market.protocol_version == "v2"
+    assert _build().payload.market.protocol_version is None
+
+
+def test_s1_new_fields_not_constrained_to_enum() -> None:
+    m = _build(sports_market_type="some_new_v2_type", protocol_version="v9").payload.market
+    assert m.sports_market_type == "some_new_v2_type"
+    assert m.protocol_version == "v9"
+
+
+def test_s1_new_fields_dumped_as_null() -> None:
+    import json
+
+    from polymake.events.registry import dump_event
+
+    market = json.loads(dump_event(_build()))["payload"]["market"]
+    for name in _NEW_FIELDS:
+        assert name in market
+        assert market[name] is None
+    assert list(market) == sorted(market)
+
+
+def test_s1_c11_schema_version_is_one() -> None:
+    assert _build().schema_version == 1

@@ -44,6 +44,7 @@ EXPECTED_CLASS: dict[str, type[EventBase]] = {
     "market.discovered.json": MarketDiscovered,
     "market.lifecycle_changed.discovered.json": MarketLifecycleChanged,
     "market.lifecycle_changed.kickoff_moved.json": MarketLifecycleChanged,
+    "market.lifecycle_changed.kickoff_unknown.json": MarketLifecycleChanged,
     "market.lifecycle_changed.suspended.json": MarketLifecycleChanged,
     "market.lifecycle_changed.resolved_normal.json": MarketLifecycleChanged,
     "market.lifecycle_changed.resolved_fifty_fifty.json": MarketLifecycleChanged,
