@@ -1,6 +1,7 @@
 """Market discovery and lifecycle events.
 
-Plan: docs/plans/phase1-foundation.md section 2.3 (decisions O6, O11).
+Plan: docs/plans/phase1-foundation.md section 2.3 (decisions O6, O11) and
+docs/plans/phase1-discovery.md section 2.1 (decisions OD8, OD9).
 """
 
 from __future__ import annotations
@@ -51,6 +52,14 @@ class MarketInfo(BaseModel):
     liquidity: Size | None
     event_slug: str | None
     accepting_orders: bool | None
+    league: str | None = None
+    """The ``/sports`` ``sport`` code the market was listed under (e.g. ``"epl"``)."""
+    game_id: str | None = None
+    """Gamma event ``gameId`` as a decimal string (F-GID); groups one game's markets."""
+    sports_market_type: str | None = None
+    """Gamma market ``sportsMarketType``, verbatim (F-TYPE). Not an enum."""
+    protocol_version: str | None = None
+    """Gamma market ``version`` (``"v1"`` / ``"v2"``), verbatim (OD9). Not an enum."""
 
 
 class MarketDiscoveredPayload(BaseModel):
@@ -70,8 +79,8 @@ class MarketDiscovered(EventBase):
 class LifecyclePayload(BaseModel):
     """A lifecycle transition or attribute update.
 
-    Enforces shape rules L1 to L6 only; which transitions are allowed is the
-    discovery component's concern.
+    Enforces shape rules L1 to L3 and L5 to L7 only (L4 was removed by OD8);
+    which transitions are allowed is the discovery component's concern.
     """
 
     model_config = _FROZEN
@@ -100,7 +109,7 @@ class LifecyclePayload(BaseModel):
 
 
 def _lifecycle_problems(p: LifecyclePayload) -> list[str]:
-    """Return every rule violation (L1 to L6) for a lifecycle payload."""
+    """Return every rule violation (L1 to L3, L5 to L7) for a lifecycle payload."""
     problems: list[str] = []
     # L1
     if p.from_state is None and p.to_state is not LifecycleState.DISCOVERED:
@@ -108,16 +117,14 @@ def _lifecycle_problems(p: LifecyclePayload) -> list[str]:
     # L2
     if p.from_state is LifecycleState.RESOLVED:
         problems.append("L2: 'resolved' is terminal; from_state cannot be 'resolved'")
-    # L3
+    # L3 (amended by OD8): "kickoff was T, now unknown" counts as a start change.
     if p.from_state is not None and p.from_state == p.to_state:
         start_changed = (
             p.new_game_start_at is not None and p.new_game_start_at != p.previous_game_start_at
-        )
+        ) or (p.previous_game_start_at is not None and p.new_game_start_at is None)
         if not start_changed and p.accepting_orders is None:
             problems.append("L3: a same-state event needs a game start change or accepting_orders")
-    # L4
-    if p.previous_game_start_at is not None and p.new_game_start_at is None:
-        problems.append("L4: previous_game_start_at requires new_game_start_at")
+    # L4 was removed by OD8: previous_game_start_at with new_game_start_at=None is allowed.
     # L5
     if p.to_state is LifecycleState.RESOLVED:
         if p.resolution_kind is None:
@@ -130,6 +137,9 @@ def _lifecycle_problems(p: LifecyclePayload) -> list[str]:
             problems.append("L6: winning_token_id is required for a 'normal' resolution")
     elif p.winning_token_id is not None or p.winning_outcome is not None:
         problems.append("L6: a winner may be set only for a 'normal' resolution")
+    # L7 (OD8)
+    if p.to_state is LifecycleState.RESOLVED and p.accepting_orders is True:
+        problems.append("L7: accepting_orders must be False or None when to_state is 'resolved'")
     return problems
 
 

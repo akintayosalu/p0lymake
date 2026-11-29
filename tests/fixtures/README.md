@@ -36,3 +36,10 @@ inside the tokB spread), two pairs of events with equal `ts`, one deliberately o
 stamped earlier than its predecessors), in_play just after the moved kickoff (20:30:05), and a
 resolved-normal lifecycle event with winner `tokA`. Every line round-trips:
 `dump_event(parse_event(line)) == line`.
+
+## events/golden/market.lifecycle_changed.kickoff_unknown.json (discovery plan S1, OD8)
+Synthetic. `entry_window` to `watching` with `previous_game_start_at` set and `new_game_start_at` null
+(kickoff became unknown). Same canonical format and fixed `ts` as the other golden files; `event_id = UUID(int=10)` (ids 1 to 9 are taken by the other golden files).
+Note: the `MarketInfo` fields added in S1 (`league`, `game_id`, `sports_market_type`, `protocol_version`) are dumped
+as `null`, so `market.discovered.json` and the `market.discovered` line of `phase1_sample_stream.jsonl` were
+regenerated in S1 with `dump_event`. The lifecycle golden files are unaffected.

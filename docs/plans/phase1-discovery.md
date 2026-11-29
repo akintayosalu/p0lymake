@@ -99,7 +99,7 @@ No new `contracts/` Protocol is needed. `GammaSource` is used only inside `disco
 | Field | Type | Source | Why it is needed |
 |---|---|---|---|
 | `league` | `str \| None` | the `/sports` `sport` code the market was listed under (e.g. `"epl"`) | `Sport` is too coarse; per-league behaviour (matching delay, liquidity) is per league |
-| `game_id` | `str \| None` | Gamma market `gameId` (a JSON string, F-GID) | groups the main-line markets of one game across the main and companion events (F-COMP), for per-game exposure |
+| `game_id` | `str \| None` | Gamma **event** `gameId` (a JSON number, converted to its decimal string; F-GID) | groups the main-line markets of one game across the main and companion events (F-COMP), for per-game exposure |
 | `sports_market_type` | `str \| None` | Gamma market `sportsMarketType`, verbatim (F-TYPE) | downstream must know moneyline from spread without parsing `raw` |
 | `protocol_version` | `str \| None` | Gamma market `version` (`"v1"` / `"v2"`) | OD9: market data must know which protocol a token belongs to |
 
@@ -140,11 +140,13 @@ All frozen (pydantic, `extra="forbid"`), Decimal and UTC rules as in O8/O9.
 ```python
 @dataclass(frozen=True)
 class GammaResponse:
-    url: str          # full URL with query string
+    url: str  # full URL with query string
     status: int
-    text: str         # verbatim body
+    text: str  # verbatim body
 
-class GammaError(RuntimeError): ...          # transport or HTTP failure after retries
+
+class GammaError(RuntimeError): ...  # transport or HTTP failure after retries
+
 
 class GammaSource(Protocol):
     async def get_sports(self) -> GammaResponse: ...
@@ -152,6 +154,7 @@ class GammaSource(Protocol):
         self, *, tag_id: int, after_cursor: str | None, end_date_max: datetime | None
     ) -> GammaResponse: ...
     async def get_markets(self, *, market_ids: Sequence[str]) -> GammaResponse: ...
+
     # get_markets: closed=any; 1 to 100 ids, else ValueError before any request.
     # DiscoveryService batches larger sets.
 ```
@@ -207,7 +210,7 @@ Acceptance criteria:
 1. Every file listed in the README exists and parses as JSON, and every JSON file in `tests/fixtures/gamma/` is listed in the README.
 2. Each README entry has a path with params, the run id `20261129T201328Z`, a capture time ending in `Z`, and a trimming note (possibly "none").
 3. `sports.json` has a row for each of `nba, nfl, epl, lal, bun, sea, fl1, ucl`.
-4. Each `events_<league>_p1.json` is `{"events": [...], "next_cursor": ...}` (F-PAGE). It contains at least one market with non-null `gameStartTime`, a string `gameId`, and a `sportsMarketType` in `{"moneyline", "spreads", "totals"}`. At least one listing file also contains a companion event (a slug with a suffix after the date) and a market whose `sportsMarketType` is `null`.
+4. Each `events_<league>_p1.json` is `{"events": [...], "next_cursor": ...}` (F-PAGE). It contains at least one market with non-null `gameStartTime`, an event-level integer `gameId`, and a `sportsMarketType` in `{"moneyline", "spreads", "totals"}`. At least one listing file also contains a companion event (a slug with a suffix after the date) and a market whose `sportsMarketType` is `null`.
 5. For both `events_nfl_p1.json`/`events_nfl_p2.json` and `events_epl_p1.json`/`events_epl_p2.json`, p1's `next_cursor` is a non-empty string equal to the `after_cursor` param of p2's request in the README. p2's `next_cursor` is `null`.
 6. The closed listing kept as a fixture (`closed_nba.json`, trimmed) has at least one market with `closed: true`.
 7. No file contains the case-insensitive strings `authorization`, `cookie`, `set-cookie`, `api_key`, `apikey`, `secret` or `passphrase` as JSON keys.
@@ -277,7 +280,7 @@ Files: `src/polymake/discovery/mapping.py`, `tests/discovery/test_mapping.py`
 Behaviour:
 - `map_market(market, *, event, league: LeagueRef, cfg) -> MarketObservation | Rejected`.
 - `extract_observations(event_items, *, league, cfg) -> ExtractResult(observations, rejected: Counter[str], warnings: Counter[str])`.
-- **Main and companion events are mapped the same way.** Every event in a listing page (main events, and companions such as `-more-markets`, `-player-props`, `-total-corners`, `-exact-margin`) contributes its markets. The markets of one game are linked by `gameId`, not by event (F-COMP).
+- **Main and companion events are mapped the same way.** Every event in a listing page (main events, and companions such as `-more-markets`, `-player-props`, `-total-corners`, `-exact-margin`) contributes its markets. The markets of one game are linked by the parent **event's** `gameId`, which main and companion events share (F-COMP, F-GID).
 - A market is a game market only if `sportsMarketType` is a non-empty string. Otherwise it gets `Rejected("not_game_market")`; this covers the roughly 1,363 companion markets with a `null` type. It is in scope only if its type is in `cfg.market_types`.
 - `MarketInfo` fields:
   - `market_id` is Gamma `id` as `str`; `condition_id` is `conditionId`
@@ -287,13 +290,13 @@ Behaviour:
   - `game_start_at` comes from `gameStartTime` via S4. If the value is present but unparseable: `None`, `kickoff_unparseable=True`, and a warning `unparseable_kickoff`. The market is not rejected.
   - `liquidity` comes from the string `liquidity` (F-LIQ)
   - `accepting_orders` comes from `acceptingOrders`
-  - `game_id` is the string `gameId`
+  - `game_id` is `str(event["gameId"])` taken from the parent event (market-level `gameId` is almost always null), or `None` if the event has none
   - `sports_market_type` is copied verbatim
   - `protocol_version` comes from `version`
 - `raw` follows OD11: `json.dumps(market, ensure_ascii=False, separators=(",", ":"))`, keeping key order.
 Acceptance criteria:
 1. For the first `moneyline` market in `events_nfl_p1.json`, every `MarketInfo` field equals the value read directly from the fixture dict (field-by-field comparison). In particular, `sport=NFL`, `league="nfl"`, the outcome names are the two team names in fixture order, and `protocol_version="v1"`.
-2. For one soccer game in `events_epl_p1.json`, the `moneyline` markets with that `gameId` give exactly 3 observations (home, draw, away), each with outcomes `("Yes", "No")` and two distinct tokens.
+2. For one soccer game in `events_epl_p1.json`, the `moneyline` markets of that game (same event `gameId`) give exactly 3 observations (home, draw, away), each with outcomes `("Yes", "No")` and two distinct tokens.
 3. A market with `sportsMarketType: null` from a companion event in the fixture gives `Rejected("not_game_market")`.
 4. A real market with a type outside the main lines (e.g. `first_half_spreads` or a player prop, whichever the fixture has) gives `Rejected("market_type_excluded")` under the default config.
 5. A `spreads` or `totals` market taken from a **companion** event in a listing fixture is accepted. Its `game_id` equals the main event's markets' `game_id`, and its `event_slug` is the companion slug.
@@ -561,7 +564,7 @@ Not curated: `events_mls_p1.json`, `events_uel_p1.json` and their `event_*` / `c
 | F-K | `gameStartTime` is `"YYYY-MM-DD HH:MM:SS+00"`, e.g. `"2026-11-29 16:15:00+00"`: a space separator and a `+00` offset (not `+00:00`). | **settled** (2026-11-29). Whether every game market has one: S2 sweep |
 | F-PAGE | The keyset envelope is `{"events": [...], "next_cursor": <opaque string or null>}`. `next_cursor` is `null` on the last page, and `after_cursor` takes it back. Multi-page listings exist (NFL, EPL). `limit=50` works; the maximum `limit` is unknown. | **settled**, except the maximum `limit` (run 2 / researcher) |
 | F-TYPE | `sportsMarketType` takes about 70 values (e.g. `moneyline`, `spreads`, `totals`, `first_half_spreads`, `q1_totals`, player props, `soccer_exact_score`). About 1,363 companion markets have it `null`. The OD2 main lines are exactly `moneyline`, `spreads`, `totals`. | **settled** |
-| F-GID | `gameId` is a JSON string. | **settled** |
+| F-GID | `gameId` is on the **event**, as a JSON integer (161 events), and is shared by a game's main and companion events. Market-level `gameId` is null on 14,362 of 14,365 markets. 46 events have no `gameId`, mostly `-total-corners` props. (Corrected 2026-11-29 after rechecking the capture; the first revision said "market-level string".) | **settled** |
 | F-OUT | NFL/NBA moneylines have team-name outcomes (e.g. `["Saints","Bengals"]`). Soccer moneylines are three separate Yes/No markets (home, draw, away). | **settled** |
 | F-COMP | Companion events (slug suffix after the date: `-more-markets`, `-player-props`, `-total-corners`, `-exact-margin`) are returned by the league tag listing as separate events. Main-line markets are mostly in the main event (spreads 707 main / 160 companion; totals 536 / 144; moneyline 104 / 0), so some spreads and totals exist only in companions. They are linked by `gameId`. | **settled**; S14 dropped |
 | F-V2 | Every market seen (14,365) is `version: "v1"`. The capture never passed `version=v2`, so whether v2 sports markets exist is unknown. | **unsettled** (run 2) |

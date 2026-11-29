@@ -100,18 +100,20 @@ def test_l4_first_known_start_builds() -> None:
     assert p.previous_game_start_at is None
 
 
-def test_l4_previous_without_new_rejected() -> None:
-    _bad(
+def test_l4_previous_without_new_builds_as_kickoff_unknown() -> None:
+    p = _p(
         from_state=S.WATCHING,
         to_state=S.WATCHING,
         previous_game_start_at=T0,
         new_game_start_at=None,
-        accepting_orders=False,
     )
+    assert p.new_game_start_at is None
 
 
-def test_l4_applies_to_state_changes_too() -> None:
-    _bad(from_state=S.WATCHING, to_state=S.ENTRY_WINDOW, previous_game_start_at=T0)
+def test_l4_removed_state_change_with_unknown_kickoff_builds() -> None:
+    p = _p(from_state=S.WATCHING, to_state=S.ENTRY_WINDOW, previous_game_start_at=T0)
+    assert p.previous_game_start_at == T0
+    assert p.new_game_start_at is None
 
 
 def test_game_start_converted_to_utc() -> None:
@@ -221,3 +223,92 @@ def test_rules_enforced_through_event_envelope() -> None:
                 "payload": {"market_id": "m1", "condition_id": "0xc", "to_state": "watching"},
             }
         )
+
+
+# ---- Discovery plan S1 (OD8): L3 amended, L4 removed, L7 added ----
+
+
+def test_s1_c4_watching_kickoff_now_unknown_builds() -> None:
+    p = _p(
+        from_state=S.WATCHING,
+        to_state=S.WATCHING,
+        previous_game_start_at=T0,
+        new_game_start_at=None,
+    )
+    assert p.previous_game_start_at == T0
+    assert p.new_game_start_at is None
+
+
+def test_s1_c5_entry_window_demoted_to_watching_kickoff_unknown_builds() -> None:
+    p = _p(
+        from_state=S.ENTRY_WINDOW,
+        to_state=S.WATCHING,
+        previous_game_start_at=T0,
+        new_game_start_at=None,
+    )
+    assert p.to_state is S.WATCHING
+
+
+def test_s1_c6_same_state_both_starts_none_no_accepting_rejected() -> None:
+    _bad(
+        from_state=S.WATCHING,
+        to_state=S.WATCHING,
+        previous_game_start_at=None,
+        new_game_start_at=None,
+        accepting_orders=None,
+    )
+
+
+def test_s1_c7_same_state_same_start_no_accepting_rejected() -> None:
+    _bad(
+        from_state=S.WATCHING,
+        to_state=S.WATCHING,
+        previous_game_start_at=T0,
+        new_game_start_at=T0,
+        accepting_orders=None,
+    )
+
+
+def test_s1_l7_resolved_accepting_true_rejected() -> None:
+    _bad(
+        from_state=S.IN_PLAY,
+        to_state=S.RESOLVED,
+        resolution_kind=ResolutionKind.UNKNOWN,
+        accepting_orders=True,
+    )
+
+
+@pytest.mark.parametrize("accepting", [False, None])
+def test_s1_l7_resolved_accepting_false_or_none_builds(accepting: bool | None) -> None:
+    p = _p(
+        from_state=S.IN_PLAY,
+        to_state=S.RESOLVED,
+        resolution_kind=ResolutionKind.UNKNOWN,
+        accepting_orders=accepting,
+    )
+    assert p.accepting_orders is accepting
+
+
+def test_s1_l7_applies_to_normal_resolution_too() -> None:
+    _bad(
+        from_state=S.IN_PLAY,
+        to_state=S.RESOLVED,
+        resolution_kind=ResolutionKind.NORMAL,
+        winning_token_id="tokA",
+        accepting_orders=True,
+    )
+
+
+def test_s1_l7_not_applied_to_non_resolved_states() -> None:
+    _p(from_state=S.ENTRY_WINDOW, to_state=S.IN_PLAY, accepting_orders=True)
+
+
+def test_s1_c11_schema_version_is_one() -> None:
+    e = MarketLifecycleChanged.model_validate(
+        {
+            "ts": T0,
+            "source": "discovery",
+            "payload": {"market_id": "m1", "condition_id": "0xc", "to_state": "discovered"},
+        }
+    )
+    assert e.schema_version == 1
