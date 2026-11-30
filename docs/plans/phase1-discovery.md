@@ -29,6 +29,7 @@ Spike refs: `data/spike/20261129T201328Z/` (`manifest.json`, `report.md`, `gamma
 | OD9 | **Operator decision (2026-11-29): B.** Query both v1 and v2 markets, and add optional `MarketInfo.protocol_version` so downstream can tell them apart. | S1, S11 |
 | OD12 | **Operator decision (2026-11-29): A, with research now.** The International-to-US mapper is not in this plan; it gets its own Phase 5 plan with `PolymarketUSVenue` (still in `discovery/`). `polymarket-researcher` researches the Polymarket US API now (docs only). If US coverage differs from International, OD1 and OD2 are revisited. | none in this plan |
 | OD13 | **Operator decision (2026-11-29): A.** The composition root (running program) gets its own small `phase1-runner` plan after discovery and market data land. This plan proves the wiring in its S15 integration test. | none in this plan |
+| OD14 | **Operator decision (2026-11-30): C.** When a closed market's result is final (S6): the winner comes from the prices only. `Final(NORMAL)` requires exactly one outcome priced at 1 and the rest at 0, **whatever `umaResolutionStatus` says**. A market with `umaResolutionStatus="resolved"` whose prices are not 1/0 (for example 0.5/0.5) stays `Pending` until F-50 is settled in spike run 2. At that point the `resolved` status plus 50/50 prices can become `fifty_fifty` without any other change. S6 criterion 8 is therefore omitted. | S6 |
 
 Inherited and binding: O1 to O12 and CF1 to CF7 from the foundation plan. Most relevant here: O6/CF3 (`raw` on externally sourced events), O7 (duplicate `event_id` is a no-op in the store), O8 (UTC only), O9 (Decimal or str only), O11 (single terminal `RESOLVED`, `resolution_kind`, `accepting_orders`, previous/new game start), CF5 (resolved by this plan, see OD8), CF6 (shutdown order).
 
@@ -165,7 +166,11 @@ Implementations: `HttpGammaClient` (S11, `httpx`) and, in tests, a `ScriptedGamm
 
 ### 2.4 Reason vocabulary (discovery-internal, informational only, CF8)
 
-`"first_seen"`, `"time_window"`, `"kickoff_time"`, `"kickoff_changed"`, `"kickoff_unknown"`, `"suspended"`, `"resumed"`, `"closed_pending_resolution"`, `"resolved"`, `"resolution_timeout"`, `"archived"`. Defined as constants in `discovery/lifecycle.py`. When one event has several causes, the reason is the one for the state change, or `kickoff_changed` for a same-state event.
+`"first_seen"`, `"time_window"`, `"kickoff_time"`, `"kickoff_changed"`, `"kickoff_unknown"`, `"suspended"`, `"resumed"`, `"closed_pending_resolution"`, `"reopened"`, `"resolved"`, `"resolution_timeout"`, `"archived"`. Defined as constants in `discovery/lifecycle.py`. When one event has several causes, the reason is the one for the state change, or `kickoff_changed` for a same-state event.
+
+**Exceptions (added 2026-11-30 after the S8 review).** Two reasons win over every other cause, because S10 rebuilds `Track.closed_since` from them and a restart must not lose that state:
+- `closed_pending_resolution` is used on the first closed-and-pending observation, even when the clock also moves the state in the same step. The event goes to the clock's target state.
+- `reopened` (new) is used on the first not-closed observation of a track whose `closed_since` is set. It always emits exactly one event, even if nothing else changed. That event carries `accepting_orders` as observed, falling back to the track's value. S10 clears `closed_since` on `reopened`. Without this, a reopened market restarted after the resolution timeout would be resolved `unknown` for good.
 
 ---
 
@@ -326,7 +331,7 @@ Acceptance criteria:
 5. `["0.5","0.5"]` gives `Pending` while F-50 is `UNSETTLED`. Once settled, the F-50 representation gives `Final(FIFTY_FIFTY, None, None)` (xfail until then).
 6. Missing or malformed `outcomePrices` with `closed=true` gives `Pending`.
 7. For each closed market kept in `closed_nba.json` whose prices are one `1` and the rest `0` (per F-RES), the result is `Final(NORMAL)`, with the winner being the token at the index of the `1`.
-8. If F-RES records a `umaResolutionStatus` value that marks final resolution, a market with final prices but a different status gives `Pending`. If F-RES does not, this criterion is omitted.
+8. ~~Status-gated finality~~ **Omitted by OD14 (C):** final 1/0 prices give `Final(NORMAL)` whatever `umaResolutionStatus` says. A `resolved` market with prices that are not 1/0 gives `Pending` (F-50, run 2).
 
 ### S7. discovery: time-window target state (pure)
 Files: `src/polymake/discovery/lifecycle.py`, `tests/discovery/test_target_state.py`
