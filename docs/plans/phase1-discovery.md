@@ -178,7 +178,9 @@ Conventions (as in the foundation plan):
 - **Settled facts.** `F-*` refers to section 4.2. Facts marked *settled* there are binding now. Facts marked *S2* are read off the capture during S2 and written into `tests/fixtures/gamma/README.md`. Facts marked *run 2* are not in the capture. Criteria that depend on a *run 2* fact are marked `xfail(strict=True, reason="F-x unsettled")` until it is settled.
 - Done means `uv run ruff check . && uv run pyright && uv run pytest` passes.
 
-Dependencies: S1 first (merge gate). S3, S7, S8, S9, S10 and S13 need only S1 and use synthetic inputs. S4, S5, S6, S11, S12 and S15 need S2.
+Dependencies: S1 first (merge gate), then D0 (below). S7, S8, S9, S10 and S13 need D0 and use synthetic inputs. S4, S5, S6, S11, S12 and S15 need D0 and S2.
+
+**D0 (added 2026-11-29 during implementation).** Sections 2.2 to 2.4 are "defined and merged first", but no step owned them. Batch D0 creates them together with S3: `discovery/model.py` (2.2), the interface part of `discovery/gamma_client.py` (`GammaResponse`, `GammaError`, `GammaSource`; S11 adds `HttpGammaClient`), and the reason constants in `discovery/lifecycle.py` (2.4; S7 and S8 add the functions). D0 is a second merge gate: S7, S8, S9, S10 and S13 start after D0; S4, S5, S6, S11 and S12 start after D0 and S2.
 
 ### S1. events: `MarketInfo` fields and CF5 lifecycle rules
 Files: `src/polymake/events/market.py`, `tests/events/test_market_discovered.py`, `tests/events/test_market_lifecycle.py`, `tests/fixtures/events/golden/*.json` (regenerated), `tests/fixtures/events/golden/market.lifecycle_changed.kickoff_unknown.json` (new), `tests/fixtures/events/phase1_sample_stream.jsonl` (regenerated), `tests/fixtures/README.md`, `tests/events/test_registry.py` (golden list).
