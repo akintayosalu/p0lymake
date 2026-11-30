@@ -43,3 +43,6 @@ Synthetic. `entry_window` to `watching` with `previous_game_start_at` set and `n
 Note: the `MarketInfo` fields added in S1 (`league`, `game_id`, `sports_market_type`, `protocol_version`) are dumped
 as `null`, so `market.discovered.json` and the `market.discovered` line of `phase1_sample_stream.jsonl` were
 regenerated in S1 with `dump_event`. The lifecycle golden files are unaffected.
+
+## gamma/ (phase 1 discovery, S2)
+Real Gamma responses curated from spike run `20261129T201328Z`. See `gamma/README.md` for provenance, trims and the settled-facts table.

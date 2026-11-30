@@ -50,7 +50,7 @@ Companion events for one game (more markets, props): take the main event's `game
 
 ### Pagination
 - Keyset: response carries `next_cursor`; pass it as `after_cursor`. `offset` is rejected with HTTP 422 on keyset endpoints.
-- Exact response envelope for keyset (key name for the list, shape of `next_cursor`) was not captured. The live event fetch returned a top-level `events` array. See Unknowns.
+- **Settled 2026-11-29 from the spike capture (`data/spike/20261129T201328Z/`, curated in `tests/fixtures/gamma/`):** the keyset envelope is `{"events": [...], "next_cursor": "<opaque string>"}`. On the last page the `next_cursor` key is absent, and an empty listing is `{"events":[]}`. `game_id` listings carry no `next_cursor`. Treat absent, `null` and `""` as "no more pages".
 - Legacy endpoints use `limit` + `offset`.
 
 ### CLOB token IDs and outcomes
@@ -118,8 +118,8 @@ Event for an NBA game (real, 2026-11-27, top-level only; the fetcher dropped `de
 Game slug pattern seen: `nba-<away>-<home>-YYYY-MM-DD` (one sample only; the sports WebSocket also keys on slug per its AsyncAPI spec).
 
 ## Unknowns
-- No captured sample of a game market with `gameStartTime`, `gameId`, `sportsMarketType` populated. Capture one (e.g. fetch `/events/slug/nba-mem-min-2026-11-27` raw with a normal HTTP client) before writing fixtures. Timezone/format of `gameStartTime` is unconfirmed.
-- Exact keyset response envelope and `next_cursor` format.
+- ~~No captured sample of a game market~~: settled 2026-11-29 (see `tests/fixtures/gamma/README.md`). `gameStartTime` is `"YYYY-MM-DD HH:MM:SS+00"` (UTC, space separator, `+00` offset) on every game market. `gameId` is on the event (see Fields above).
+- ~~Exact keyset response envelope and `next_cursor` format~~: settled 2026-11-29 (see Pagination).
 - Whether `order` accepts `start_time`; a guessed `order=start_time` request returned 422. Valid `order` values are undocumented in what I read.
 - Whether `live=true` on events/keyset really means in-play (an `live=true` call returned a game ending next day, so it may just mean a live-tradable listing; unconfirmed).
 - ~~Event-level `gameId` / `startTime` fields~~: settled 2026-11-29. The capture shows event-level `gameId` (integer) and `startTime`, plus live state fields `live`, `ended`, `period`, `elapsed` and `score`.
