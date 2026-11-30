@@ -212,8 +212,8 @@ Acceptance criteria:
 1. Every file listed in the README exists and parses as JSON, and every JSON file in `tests/fixtures/gamma/` is listed in the README.
 2. Each README entry has a path with params, the run id `20261129T201328Z`, a capture time ending in `Z`, and a trimming note (possibly "none").
 3. `sports.json` has a row for each of `nba, nfl, epl, lal, bun, sea, fl1, ucl`.
-4. Each `events_<league>_p1.json` is `{"events": [...], "next_cursor": ...}` (F-PAGE). It contains at least one market with non-null `gameStartTime`, an event-level integer `gameId`, and a `sportsMarketType` in `{"moneyline", "spreads", "totals"}`. At least one listing file also contains a companion event (a slug with a suffix after the date) and a market whose `sportsMarketType` is `null`.
-5. For both `events_nfl_p1.json`/`events_nfl_p2.json` and `events_epl_p1.json`/`events_epl_p2.json`, p1's `next_cursor` is a non-empty string equal to the `after_cursor` param of p2's request in the README. p2's `next_cursor` is `null`.
+4. Each `events_<league>_p1.json` is `{"events": [...]}`, plus `next_cursor` when more pages follow (F-PAGE). Each non-empty listing (`nba, nfl, epl, lal, bun, fl1`; `sea` and `ucl` were empty at capture time) contains at least one market with non-null `gameStartTime`, an event-level integer `gameId`, and a `sportsMarketType` in `{"moneyline", "spreads", "totals"}`. At least one listing file also contains a companion event (a slug with a suffix after the date) and a market whose `sportsMarketType` is `null`.
+5. For both `events_nfl_p1.json`/`events_nfl_p2.json` and `events_epl_p1.json`/`events_epl_p2.json`, p1's `next_cursor` is a non-empty string equal to the `after_cursor` param of p2's request in the README. p2 has no `next_cursor` key (absent means last page).
 6. The closed listing kept as a fixture (`closed_nba.json`, trimmed) has at least one market with `closed: true`.
 7. No file contains the case-insensitive strings `authorization`, `cookie`, `set-cookie`, `api_key`, `apikey`, `secret` or `passphrase` as JSON keys.
 8. Each file is at most 300 KB after trimming. `closed_nba.json` is about 3 MB raw, so it must be trimmed.
@@ -273,7 +273,7 @@ Acceptance criteria:
    - `"1795983220"`
 5. Every `gameStartTime` value in every curated listing fixture parses without error (a sweep test over the fixtures).
 6. `parse_decimal_str("186869.14618") == Decimal("186869.14618")` exactly. A float input, `None`, or `"abc"` gives `None`.
-7. `parse_page(events_nfl_p1.json)` gives the file's events and a `next_cursor` equal to the `after_cursor` used for `events_nfl_p2.json`. `parse_page(events_nfl_p2.json).next_cursor is None`. A body without an `events` key, or non-JSON input, raises `GammaParseError`.
+7. `parse_page(events_nfl_p1.json)` gives the file's events and a `next_cursor` equal to the `after_cursor` used for `events_nfl_p2.json`. `parse_page(events_nfl_p2.json).next_cursor is None` (the key is absent; `null` or `""` are treated the same). A body without an `events` key, or non-JSON input, raises `GammaParseError`.
 8. `parse_sports(sports.json)` maps `nba` to `745`, `nfl` to `450` and `epl` to `306` (the values in the research note). If the fixture differs, the fixture wins and the researcher note is updated in S2.
 9. All functions are pure: calling twice gives equal results, and input mappings are not mutated.
 
@@ -299,7 +299,7 @@ Behaviour:
 Acceptance criteria:
 1. For the first `moneyline` market in `events_nfl_p1.json`, every `MarketInfo` field equals the value read directly from the fixture dict (field-by-field comparison). In particular, `sport=NFL`, `league="nfl"`, the outcome names are the two team names in fixture order, and `protocol_version="v1"`.
 2. For one soccer game in `events_epl_p1.json`, the `moneyline` markets of that game (same event `gameId`) give exactly 3 observations (home, draw, away), each with outcomes `("Yes", "No")` and two distinct tokens.
-3. A market with `sportsMarketType: null` from a companion event in the fixture gives `Rejected("not_game_market")`.
+3. A market with `sportsMarketType: null` gives `Rejected("not_game_market")`. In the capture, null-typed markets appear only in non-game "leader" events with no `gameId` (e.g. `fantasy-football-2026-27-week-12-te-points-leader-ppr` in `events_nfl_p1.json`), never in game companions.
 4. A real market with a type outside the main lines (e.g. `first_half_spreads` or a player prop, whichever the fixture has) gives `Rejected("market_type_excluded")` under the default config.
 5. A `spreads` or `totals` market taken from a **companion** event in a listing fixture is accepted. Its `game_id` equals the main event's markets' `game_id`, and its `event_slug` is the companion slug.
 6. A copy of a real game market with one token removed from `clobTokenIds` gives `Rejected("outcome_token_mismatch")`. A copy with `conditionId` removed, or with `clobTokenIds = "[]"`, gives `Rejected("missing_field")`.
@@ -475,8 +475,8 @@ Acceptance criteria:
 2. Companion main-line markets in the listing fixtures are among those discovered (count of discovered markets whose `event_slug` is a companion slug is greater than 0), and `list_events` is the only listing call. There is no per-game call.
 3. A second poll with the same responses and the same `now` publishes nothing, and `get_sports` is not called again.
 4. A config with a league code missing from `sports.json` raises `DiscoveryConfigError` on the first poll, and nothing is published.
-5. Two-page NFL listing (`events_nfl_p1.json`, `events_nfl_p2.json`): both pages are requested, the second with p1's `next_cursor` as `after_cursor`, and markets from both pages are discovered. The same holds for EPL.
-6. `max_pages=1` with the two-page NFL listing: `report.truncated is True`, a WARNING is logged, and tracked NFL markets that were only on page 2 are re-fetched with `get_markets`, so they are not treated as missing.
+5. Two-page listings: for NFL (`events_nfl_p1.json`, `events_nfl_p2.json`) and EPL (`events_epl_p1.json`, `events_epl_p2.json`), both pages are requested, the second with p1's `next_cursor` as `after_cursor`. For EPL, in-scope markets from both pages are discovered. NFL p2 holds only `first_touchdowns` markets in the capture, so under the default config nothing from it is discovered. Assert that its markets are rejected as `market_type_excluded`, which proves the page was read.
+6. `max_pages=1` with the two-page EPL listing (NFL p2 has no in-scope markets): `report.truncated is True`, a WARNING is logged, and tracked EPL markets that were only on page 2 (for example `epl-tot-ful-2026-12-03` and its `-more-markets` companion) are re-fetched with `get_markets`, so they are not treated as missing.
 7. A tracked market missing from the listing whose re-fetch shows it closed with final prices: a `→RESOLVED NORMAL` event is published. (xfail until F-ID gives the by-id response shape.)
 8. With 150 tracked markets missing from the listing, `get_markets` is called twice, with 100 and 50 ids.
 9. `GammaError` on the NBA listing, with NFL fine: NFL is processed, `report.errors` has one entry, and tracked NBA markets get only clock-driven transitions.
@@ -564,7 +564,7 @@ Not curated: `events_mls_p1.json`, `events_uel_p1.json` and their `event_*` / `c
 | Id | Fact | Status |
 |---|---|---|
 | F-K | `gameStartTime` is `"YYYY-MM-DD HH:MM:SS+00"`, e.g. `"2026-11-29 16:15:00+00"`: a space separator and a `+00` offset (not `+00:00`). | **settled** (2026-11-29). Whether every game market has one: S2 sweep |
-| F-PAGE | The keyset envelope is `{"events": [...], "next_cursor": <opaque string or null>}`. `next_cursor` is `null` on the last page, and `after_cursor` takes it back. Multi-page listings exist (NFL, EPL). `limit=50` works; the maximum `limit` is unknown. | **settled**, except the maximum `limit` (run 2 / researcher) |
+| F-PAGE | The keyset envelope is `{"events": [...], "next_cursor": <opaque string>}`. On the last page the `next_cursor` key is **absent** (corrected in S2, 2026-11-29). Parsers treat absent, `null` and `""` as "no more pages". The `game_id` companion responses have no `next_cursor` either. `after_cursor` takes `next_cursor` back. An empty listing is `{"events":[]}`. Multi-page listings exist (NFL, EPL). `limit=50` works; the maximum `limit` is unknown. | **settled**, except the maximum `limit` (run 2 / researcher) |
 | F-TYPE | `sportsMarketType` takes about 70 values (e.g. `moneyline`, `spreads`, `totals`, `first_half_spreads`, `q1_totals`, player props, `soccer_exact_score`). About 1,363 companion markets have it `null`. The OD2 main lines are exactly `moneyline`, `spreads`, `totals`. | **settled** |
 | F-GID | `gameId` is on the **event**, as a JSON integer (161 events), and is shared by a game's main and companion events. Market-level `gameId` is null on 14,362 of 14,365 markets. 46 events have no `gameId`, mostly `-total-corners` props. (Corrected 2026-11-29 after rechecking the capture; the first revision said "market-level string".) | **settled** |
 | F-OUT | NFL/NBA moneylines have team-name outcomes (e.g. `["Saints","Bengals"]`). Soccer moneylines are three separate Yes/No markets (home, draw, away). | **settled** |
