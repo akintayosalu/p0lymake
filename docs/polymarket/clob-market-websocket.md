@@ -85,3 +85,8 @@ IDs shortened with "…" here; the docs' payloads are full length. These are doc
 - https://docs.polymarket.com/api-reference/rate-limits.md
 - https://docs.polymarket.com/market-data/public-analytics.md
 - https://docs.polymarket.com/_llms/en/api-reference/predictions.txt
+
+## Observed 2026-11-30 (operator's `spike_game.py` run, `data/spike/game-nfl-car-tb-2026-12-01-20261130T023953Z/`)
+- **The two outcome books of a binary market mirror each other.** The Panthers bid at 0.36 x 96,578 equals the Buccaneers ask at 0.64 x 96,578, and the same holds at every level. Buying outcome A at p is selling outcome B at 1 - p. One token's book carries the whole market. Flow on the two tokens is the same bet seen from opposite sides, so signals must combine it.
+- **Liquidity is concentrated.** Of the 56 open main-line markets for that NFL game, about 35 had $0 to $100 volume. Nearly all volume sat in the moneyline and about 4 spreads near the line. This bears on market-data subscription scope (discovery plan CF12).
+- `secondsDelay` was 1 on every main-line market of that NFL game, before kickoff.
