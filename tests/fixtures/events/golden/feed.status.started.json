@@ -1,0 +1,1 @@
+{"causation_id":null,"correlation_id":null,"event_id":"00000000-0000-0000-0000-00000000000b","payload":{"connection_id":null,"detail":null,"feed":"clob_market","kind":"started","reason":null,"run_id":"00000000-0000-0000-0000-000000000064","token_ids":[]},"schema_version":1,"source":"marketdata","ts":"2026-11-27T12:00:00.000000+00:00","type":"feed.status"}

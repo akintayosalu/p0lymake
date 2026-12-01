@@ -9,6 +9,13 @@ newline. Datetimes always carry six-digit microseconds and a `+00:00` suffix, e.
 `2026-11-27T12:00:00.000000+00:00`, never `12:00:00+00:00`. Fixed `event_id = UUID(int=n)` and
 `ts = 2026-11-27T12:00:00.000000+00:00`. (Verbatim `raw` strings are API payloads and are left as recorded.)
 
+## events/golden/feed.status.*.json and book.tick_size_changed.json (market-data plan S1)
+Synthetic, same canonical format as above (`dump_event` output plus trailing newline), `event_id = UUID(int=11..15)`,
+`ts = 2026-11-27T12:00:00.000000+00:00`. `feed.status` files cover started, connected (`tokA`, `tokB`),
+resync_requested (`backpressure`) and disconnected (`server_close`, detail `1006`), all with `run_id = UUID(int=100)`.
+The tick-size `raw` follows the `tick_size_change` message seen in the spike capture (W-TYPES); field names are
+from `docs/polymarket/clob-market-websocket.md`, values are invented.
+
 ## events/phase1_sample_stream.jsonl (phase 1 foundation, S16 criterion 6)
 Synthetic (no recorded API data): 33 events for one made-up soccer market (`m1`, tokens `tokA` and
 `tokB`), one canonical `dump_event` line per event, in publish order. `event_id = UUID(int=n)` by publish

@@ -362,16 +362,19 @@ def check_network_calls(root: Path) -> list[Violation]:
 
 
 def check_feed_status(root: Path) -> list[Violation]:
-    """Rule 7: the feed-status type string appears only in events/registry.py."""
+    """Rule 7: the feed-status type string appears only in events/registry.py and events/feed.py."""
     out: list[Violation] = []
     for path in text_files(root):
-        if rel(path, root) == f"{ROOT_PKG}/events/registry.py":
+        if rel(path, root) in (
+            f"{ROOT_PKG}/events/registry.py",
+            f"{ROOT_PKG}/events/feed.py",
+        ):
             continue
         for lineno, line in enumerate(read_text(path).splitlines(), 1):
             if FEED_STATUS in line:
                 out.append(
                     f"{rel(path, root)}:{lineno}: contains {FEED_STATUS!r}; violates S18.7 "
-                    "(reserved; only events/registry.py until the market-data plan)"
+                    "(only events/registry.py and events/feed.py)"
                 )
     return out
 
@@ -581,6 +584,7 @@ def test_neg_network_import_outside_allowed(tmp_path: Path) -> None:
 
 def test_neg_feed_status_outside_registry(tmp_path: Path) -> None:
     write(tmp_path, "events/registry.py", f"R = '{FEED_STATUS}'\n")
+    write(tmp_path, "events/feed.py", f"R = '{FEED_STATUS}'\n")
     write(tmp_path, "events/other.py", f"R = '{FEED_STATUS}'\n")
     v = check_feed_status(tmp_path)
     assert len(v) == 1 and "events/other.py:1" in v[0] and "S18.7" in v[0]
