@@ -227,7 +227,6 @@ async def test_list_events_follows_config_limit_and_versions() -> None:
 
 
 # --- criterion 3: get_markets ------------------------------------------------
-# The batching and ValueError rule does not depend on F-ID; the request shape does.
 
 
 def _ids(n: int) -> list[str]:
@@ -255,8 +254,7 @@ async def test_get_markets_boundary_sizes_make_exactly_one_request(n: int) -> No
     assert len(rec.requests) == 1
 
 
-# The real F-ID question (does Gamma accept a repeated `id=` on `/markets/keyset`, and what does
-# the response look like) is settled by spike run 2, not by this unit test.
+# F-ID is settled by spike run 2: repeated `id=` on `/markets/keyset` with `closed=any`.
 async def test_get_markets_100_ids_one_request_with_all_ids_and_closed_any() -> None:
     ids = _ids(100)
     rec = _Recorder(_ok())
@@ -265,7 +263,7 @@ async def test_get_markets_100_ids_one_request_with_all_ids_and_closed_any() -> 
     req = rec.requests[0]
     query = _query(req)
     assert ("closed", "any") in query
-    # F-ID: provisional until spike run 2
+    # settled by spike run 2 (F-ID)
     assert req.url.path == "/markets/keyset"
     assert [v for k, v in query if k == "id"] == ids
     # limit must cover every id, or Gamma would cut 100 ids to the default page size.
@@ -277,19 +275,6 @@ async def test_get_markets_limit_equals_number_of_ids() -> None:
     rec = _Recorder(_ok())
     await _make(rec).get_markets(market_ids=_ids(3))
     assert [v for k, v in _query(rec.requests[0]) if k == "limit"] == ["3"]
-
-
-def test_f_id_tripwire_readme_still_says_unsettled() -> None:
-    rows = [
-        line
-        for line in (_FIXTURES / "README.md").read_text().splitlines()
-        if line.lstrip("| ").startswith("F-ID")
-    ]
-    assert rows, "F-ID row not found in tests/fixtures/gamma/README.md"
-    assert "UNSETTLED" in rows[0], (
-        "F-ID settled: update HttpGammaClient.get_markets path/params and the pinned test, "
-        "then delete this tripwire"
-    )
 
 
 async def test_naive_end_date_max_raises_value_error_before_any_request() -> None:

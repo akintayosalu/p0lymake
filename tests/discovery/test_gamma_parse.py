@@ -12,6 +12,10 @@ Interface under test (``polymake.discovery.gamma_parse``):
 - ``parse_page(text: str) -> Page`` with ``Page.items: tuple[Mapping[str, Any], ...]`` and
   ``Page.next_cursor: str | None``
 - ``parse_sports(text: str) -> Mapping[str, int]``
+- ``parse_markets_page(text: str) -> tuple[Mapping[str, Any], ...]``: the by-id body of
+  ``GET /markets/keyset`` (F-ID, settled by spike run 2): ``{"markets": [...]}``, optionally with
+  ``next_cursor`` (ignored). A body that is not an object with a ``markets`` list raises
+  ``GammaParseError``.
 - ``GammaParseError(ValueError)``
 """
 
@@ -32,6 +36,7 @@ from polymake.discovery.gamma_parse import (
     parse_decimal_str,
     parse_json_list,
     parse_kickoff,
+    parse_markets_page,
     parse_page,
     parse_sports,
 )
@@ -570,3 +575,50 @@ def test_s4_c7_parse_page_events_missing_or_not_a_list_still_raises() -> None:
 @pytest.mark.parametrize("value", ["1_000", "1_0.5", " 1", "1 ", "\t1", "1\n"])
 def test_s4_c6_parse_decimal_str_rejects_underscores_and_whitespace(value: str) -> None:
     assert parse_decimal_str(value) is None
+
+
+# --- F-ID: parse_markets_page ---------------------------------------------------------------------
+
+
+def test_fid_parse_markets_page_returns_the_market_dicts() -> None:
+    items = parse_markets_page(_text("markets_by_id.json"))
+    assert isinstance(items, tuple)
+    assert list(items) == _load("markets_by_id.json")["markets"]
+    assert [m["id"] for m in items] == [
+        "7008995",
+        "7086116",
+        "7375146",
+        "7375152",
+        "7466321",
+        "7466323",
+    ]
+
+
+def test_fid_parse_markets_page_ignores_next_cursor() -> None:
+    items = parse_markets_page(_text("markets_by_id_paged.json"))
+    assert [m["id"] for m in items] == ["7008995", "7086116"]
+
+
+def test_fid_parse_markets_page_empty_list() -> None:
+    assert parse_markets_page('{"markets": []}') == ()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "[]",
+        "[{}]",
+        "{}",
+        '{"events": []}',
+        '{"markets": null}',
+        '{"markets": {}}',
+        '{"markets": "[]"}',
+        '{"error": "bad id", "type": "validation"}',
+        "null",
+        "",
+        "not json",
+    ],
+)
+def test_fid_parse_markets_page_rejects_other_bodies(body: str) -> None:
+    with pytest.raises(GammaParseError):
+        parse_markets_page(body)

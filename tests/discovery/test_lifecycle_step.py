@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from polymake.discovery import lifecycle
+from polymake.discovery.config import DiscoveryConfig
 from polymake.discovery.lifecycle import (
     ARCHIVED,
     CLOSED_PENDING_RESOLUTION,
@@ -855,3 +856,111 @@ def test_unparseable_kickoff_when_kickoff_already_unknown_is_silent() -> None:
 
 def test_reopened_constant_exists() -> None:
     assert lifecycle.REOPENED == "reopened"
+
+
+# --- OD18: staleness timeout. step(..., unobservable=True) is the service's signal -------------
+# Interface: ``step(track, obs, *, now, cfg, unobservable: bool = False)``; ``stale_after`` is a
+# ``DiscoveryConfig`` field (default 24h); ``lifecycle.STALE_UNOBSERVED == "stale_unobserved"``.
+
+STALE = timedelta(hours=24)
+
+
+def _stale_step(
+    track: Track | None, now: datetime, cfg: DiscoveryConfig = CFG, *, unobservable: bool = True
+) -> lifecycle.StepResult:
+    return step(track, None, now=now, cfg=cfg, unobservable=unobservable)
+
+
+def test_od18_constant_value() -> None:
+    assert lifecycle.STALE_UNOBSERVED == "stale_unobserved"
+    assert "STALE_UNOBSERVED" in lifecycle.__all__
+
+
+def test_od18_in_play_unobservable_resolves_unknown_at_exactly_stale_after() -> None:
+    track = make_track(state=S.IN_PLAY, kickoff=K)
+    res = _stale_step(track, K + STALE)
+    out = only_transition(res)
+    assert (out.from_state, out.to_state) == (S.IN_PLAY, S.RESOLVED)
+    assert out.resolution_kind is ResolutionKind.UNKNOWN
+    assert out.reason == lifecycle.STALE_UNOBSERVED
+    assert out.accepting_orders is False
+    assert out.winning_token_id is None and out.winning_outcome is None
+    assert out.from_observation is False
+    to_payload(out)  # rules L1 to L7 hold
+    assert res.track is not None and res.track.state is S.RESOLVED
+
+
+def test_od18_one_microsecond_before_stale_after_nothing_happens() -> None:
+    track = make_track(state=S.IN_PLAY, kickoff=K)
+    assert _stale_step(track, K + STALE - US).outputs == ()
+
+
+def test_od18_without_the_flag_the_step_never_goes_stale() -> None:
+    track = make_track(state=S.IN_PLAY, kickoff=K)
+    assert _stale_step(track, K + 10 * STALE, unobservable=False).outputs == ()
+
+
+def test_od18_a_track_without_a_kickoff_is_never_stale() -> None:
+    track = make_track(state=S.IN_PLAY, kickoff=None)
+    assert _stale_step(track, K + 10 * STALE).outputs == ()
+
+
+@pytest.mark.parametrize("state", [S.DISCOVERED, S.WATCHING, S.ENTRY_WINDOW])
+def test_od18_a_track_not_in_play_is_never_stale_resolved(state: S) -> None:
+    track = make_track(state=state, kickoff=K)
+    res = _stale_step(track, K - 2 * HR)
+    assert not [o for o in res.outputs if getattr(o, "to_state", None) is S.RESOLVED]
+
+
+def test_od18_a_resolved_track_stays_quiet() -> None:
+    track = make_track(state=S.RESOLVED, kickoff=K)
+    assert _stale_step(track, K + 10 * STALE).outputs == ()
+
+
+def test_od18_stale_after_honours_configuration() -> None:
+    cfg = CFG.model_copy(update={"stale_after": timedelta(hours=6)})
+    track = make_track(state=S.IN_PLAY, kickoff=K)
+    assert _stale_step(track, K + 6 * HR - US, cfg).outputs == ()
+    assert only_transition(_stale_step(track, K + 6 * HR, cfg)).to_state is S.RESOLVED
+
+
+def test_od18_an_unobservable_new_market_is_not_tracked() -> None:
+    assert _stale_step(None, K + STALE).track is None
+
+
+# --- OD18c: closed-pending markets are exempt from staleness; default timeout is 24h -----------
+
+
+def _pending_track(closed_at: datetime) -> Track:
+    return make_track(state=S.IN_PLAY, kickoff=K, accepting=False, closed_since=closed_at)
+
+
+def test_od18c_a_closed_pending_track_is_not_stale_resolved() -> None:
+    track = _pending_track(K + HR)  # CFG has resolution_timeout = 7d: not yet passed
+    res = _stale_step(track, K + 48 * HR)
+    assert res.outputs == ()
+
+
+def test_od18c_a_closed_pending_track_past_the_timeout_resolves_as_resolution_timeout() -> None:
+    cfg = CFG.model_copy(update={"resolution_timeout": timedelta(hours=24)})
+    track = _pending_track(K + HR)
+    assert _stale_step(track, K + 25 * HR - US, cfg).outputs == ()
+    out = only_transition(_stale_step(track, K + 25 * HR, cfg))
+    assert (out.from_state, out.to_state) == (S.IN_PLAY, S.RESOLVED)
+    assert out.resolution_kind is ResolutionKind.UNKNOWN
+    assert out.reason == RESOLUTION_TIMEOUT
+
+
+def test_od18c_default_resolution_timeout_is_24h_end_to_end() -> None:
+    cfg = DiscoveryConfig()
+    assert cfg.resolution_timeout == timedelta(hours=24)
+    kickoff = T0 - 3 * HR
+    pending = make_obs(kickoff=kickoff, closed=True, prices=("0.97", "0.03"), accepting=False)
+    track = run(make_track(state=S.IN_PLAY, kickoff=kickoff), pending, T0, cfg).track
+    assert track is not None
+    assert run(track, pending, T0 + 24 * HR - US, cfg).outputs == ()
+    out = only_transition(run(track, pending, T0 + 24 * HR, cfg))
+    assert out.to_state is S.RESOLVED
+    assert out.resolution_kind is ResolutionKind.UNKNOWN
+    assert out.reason == RESOLUTION_TIMEOUT
+    assert out.accepting_orders is False

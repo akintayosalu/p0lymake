@@ -143,7 +143,8 @@ class HttpGammaClient:
     async def get_markets(self, *, market_ids: Sequence[str]) -> GammaResponse:
         if not 1 <= len(market_ids) <= MAX_MARKET_IDS:
             raise ValueError(f"get_markets takes 1 to {MAX_MARKET_IDS} ids, got {len(market_ids)}")
-        # F-ID: unsettled, confirm in spike run 2 (repeated ``id=`` is the assumed form).
+        # F-ID: settled by spike run 2 (repeated ``id=`` with ``closed=any``; the body is
+        # ``{"markets": [...]}``, parsed by ``parse_markets_body``).
         params: _Params = [("id", market_id) for market_id in market_ids]
         params.append(("closed", "any"))
         params.append(("limit", str(len(market_ids))))

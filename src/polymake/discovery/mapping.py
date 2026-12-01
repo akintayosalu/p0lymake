@@ -31,6 +31,8 @@ __all__ = [
     "UNPARSEABLE_KICKOFF",
     "ExtractResult",
     "extract_observations",
+    "gamma_id_str",
+    "map_by_id_market",
     "map_market",
 ]
 
@@ -50,9 +52,11 @@ class ExtractResult:
     """Keyed by ``Rejected.reason``."""
     warnings: Counter[str] = field(default_factory=Counter[str])
     """E.g. ``"unparseable_kickoff"``."""
+    type_excluded_ids: frozenset[str] = frozenset()
+    """Ids of the markets rejected as ``market_type_excluded`` (OD18b)."""
 
 
-def _id_str(value: object) -> str | None:
+def gamma_id_str(value: object) -> str | None:
     """A Gamma id as a string: a non-empty string verbatim, or an integer in decimal."""
     if isinstance(value, str):
         return value or None
@@ -105,7 +109,7 @@ def map_market(
     Checks run in this order: not a game market, type excluded, missing field,
     unparseable token/outcome lists, outcome/token mismatch.
     """
-    market_id = _id_str(market.get("id"))
+    market_id = gamma_id_str(market.get("id"))
 
     market_type = market.get("sportsMarketType")
     if not isinstance(market_type, str) or not market_type:
@@ -163,7 +167,7 @@ def map_market(
         event_slug=_opt_str(event.get("slug")),
         accepting_orders=_opt_bool(market.get("acceptingOrders")),
         league=league.code,
-        game_id=_id_str(event.get("gameId")),
+        game_id=gamma_id_str(event.get("gameId")),
         sports_market_type=market_type,
         protocol_version=_opt_str(market.get("version")),
     )
@@ -177,6 +181,26 @@ def map_market(
         kickoff_unparseable=kickoff_unparseable,
         raw=json.dumps(market, ensure_ascii=False, separators=(",", ":")),
     )
+
+
+def map_by_id_market(
+    market: Mapping[str, Any],
+    *,
+    league: LeagueRef,
+    cfg: DiscoveryConfig,
+) -> MarketObservation | Rejected:
+    """Map one market of a by-id body (F-ID): ``map_market`` with ``events[0]`` as its event.
+
+    A market whose ``events`` is missing, empty, not a list, or whose first item is not an
+    object is ``Rejected("missing_field")``.
+    """
+    events = market.get("events")
+    if not isinstance(events, list) or not events:
+        return Rejected(market_id=gamma_id_str(market.get("id")), reason="missing_field")
+    parent = cast("list[object]", events)[0]
+    if not isinstance(parent, dict):
+        return Rejected(market_id=gamma_id_str(market.get("id")), reason="missing_field")
+    return map_market(market, event=cast("dict[str, Any]", parent), league=league, cfg=cfg)
 
 
 def _markets_of(event: Mapping[str, Any]) -> list[object] | None:
@@ -201,6 +225,7 @@ def extract_observations(
     rejected: Counter[str] = Counter()
     warnings: Counter[str] = Counter()
     seen: set[str] = set()
+    type_excluded: set[str] = set()
     for event in event_items:
         markets = _markets_of(event)
         if markets is None:
@@ -211,7 +236,7 @@ def extract_observations(
                 rejected["unparseable"] += 1
                 continue
             market = cast("dict[str, Any]", item)
-            market_id = _id_str(market.get("id"))
+            market_id = gamma_id_str(market.get("id"))
             if market_id is not None:
                 if market_id in seen:
                     continue
@@ -219,8 +244,15 @@ def extract_observations(
             result = map_market(market, event=event, league=league, cfg=cfg)
             if isinstance(result, Rejected):
                 rejected[result.reason] += 1
+                if result.reason == "market_type_excluded" and result.market_id is not None:
+                    type_excluded.add(result.market_id)
                 continue
             if result.kickoff_unparseable:
                 warnings[UNPARSEABLE_KICKOFF] += 1
             observations.append(result)
-    return ExtractResult(observations=tuple(observations), rejected=rejected, warnings=warnings)
+    return ExtractResult(
+        observations=tuple(observations),
+        rejected=rejected,
+        warnings=warnings,
+        type_excluded_ids=frozenset(type_excluded),
+    )

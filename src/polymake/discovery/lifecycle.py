@@ -1,7 +1,7 @@
 """Discovery lifecycle.
 
 Plan: docs/plans/phase1-discovery.md section 2.4 (reasons), S7 (``target_state``)
-and S8 (``step``); decisions OD3, OD5 to OD8.
+and S8 (``step``); decisions OD3, OD5 to OD8, OD18.
 
 Reasons are informational (CF8): consumers must not branch on them, and the
 vocabulary may change. When one event has several causes, the reason is the one
@@ -40,6 +40,7 @@ __all__ = [
     "RESOLUTION_TIMEOUT",
     "RESOLVED",
     "RESUMED",
+    "STALE_UNOBSERVED",
     "SUSPENDED",
     "TIME_WINDOW",
     "WARN_IDENTITY_CONFLICT",
@@ -61,6 +62,8 @@ CLOSED_PENDING_RESOLUTION: typing.Final = "closed_pending_resolution"
 RESOLVED: typing.Final = "resolved"
 RESOLUTION_TIMEOUT: typing.Final = "resolution_timeout"
 ARCHIVED: typing.Final = "archived"
+STALE_UNOBSERVED: typing.Final = "stale_unobserved"
+"""OD18: an ``IN_PLAY`` market nobody could observe for ``stale_after`` past kickoff."""
 REOPENED: typing.Final = "reopened"
 """A tracked market with ``closed_since`` set is seen not closed (plan 2.4 "Exceptions")."""
 
@@ -123,8 +126,15 @@ def step(
     *,
     now: datetime,
     cfg: DiscoveryConfig,
+    unobservable: bool = False,
 ) -> StepResult:
     """Advance one market's lifecycle by one observation (or by the clock if ``obs`` is None).
+
+    ``unobservable`` (OD18) is set by a poll for a tracked market it could not observe at all
+    (pass ``obs=None`` with it). An ``IN_PLAY`` track with a known kickoff then resolves
+    ``UNKNOWN`` with reason ``STALE_UNOBSERVED`` once ``now >= game_start_at + stale_after``.
+    A closed-pending track (``closed_since`` set) is exempt (OD18c) and takes the normal
+    path, where ``resolution_timeout`` applies. In every other case the flag has no effect.
 
     Never touches ``Track.last_event_id`` and never replaces ``Track.info`` on a
     tracked market; the publisher (S9, S10) owns those.
@@ -134,7 +144,28 @@ def step(
     now = now.astimezone(UTC)
     if track is None:
         return _step_new(obs, now=now, cfg=cfg)
+    if (
+        unobservable
+        and obs is None
+        and track.state is _S.IN_PLAY
+        and track.closed_since is None
+        and track.game_start_at is not None
+        and now >= track.game_start_at + cfg.stale_after
+    ):
+        return _stale_resolve(track)
     return _step_tracked(track, obs, now=now, cfg=cfg)
+
+
+def _stale_resolve(track: Track) -> StepResult:
+    """OD18: exactly one clock-caused ``IN_PLAY -> RESOLVED`` with an unknown outcome."""
+    ctx = _Ctx(
+        track=track,
+        kickoff=track.game_start_at,
+        kickoff_changed=False,
+        from_observation=False,
+        warnings=(),
+    )
+    return ctx.resolve(kind=ResolutionKind.UNKNOWN, reason=STALE_UNOBSERVED, clock_only=True)
 
 
 def _step_new(obs: MarketObservation | None, *, now: datetime, cfg: DiscoveryConfig) -> StepResult:
