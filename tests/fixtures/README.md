@@ -53,3 +53,7 @@ regenerated in S1 with `dump_event`. The lifecycle golden files are unaffected.
 
 ## gamma/ (phase 1 discovery, S2)
 Real Gamma responses curated from spike run `20261129T201328Z`. See `gamma/README.md` for provenance, trims and the settled-facts table.
+
+## clob_ws/ (market-data plan S2)
+Real CLOB WebSocket frames curated from the operator's spike captures (`data/spike/`, git-ignored). Provenance, slices,
+measurements and the facts table are in `clob_ws/README.md`, which `tests/marketdata/test_clob_ws_fixtures.py` checks.

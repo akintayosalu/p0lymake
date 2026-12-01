@@ -19,6 +19,8 @@ These come from the spike report and the operator's run. They are not up for dec
 | Id | Fact |
 |---|---|
 | W-ABS | `price_change.size` is the **absolute new size** of the level, and `"0"` removes the level. Under that reading the local best bid/ask matched the exchange's 99.9% of the time (710,648 of 711,382), against 45.9% for the incremental reading. |
+| W-SENTINEL | The exchange reports an empty bid side as `best_bid` `"0"` and an empty ask side as `best_ask` `"1"`, in `price_change` and `best_bid_ask` (22,590 entries each). Every comparison with the exchange's best bid/ask must treat them as "no level" (S6, CF13, CF15). Settled in S2, 2026-12-01. |
+| W-ARRAYSHAPE | Elements of subscribe-reply arrays carry `tick_size` and `last_trade_price` besides the book fields, but unprompted `book` objects do not. Array frames are fully compact JSON, while object frames use `", "` between keys. Settled in S2. |
 | W-BOOK | **Unprompted mid-stream `book` snapshots are common** (1,704 in 15 minutes, 363 of them within 2 s after a trade). Every `book` replaces the whole book for its token. |
 | W-ORDER | Levels arrive **worst-first**: bids ascending, asks descending. The best level is the last element. |
 | W-ARRAY | Replies to a subscribe frame (the opening frame, and also, by the S2 check, a mid-stream `operation: subscribe`) arrive as one JSON **array** of `book` objects (median 60 elements, max 120). Every other message is a single JSON object. |
@@ -96,7 +98,7 @@ How the draft's labels map to the picks:
 
   At every other time T is **in a gap**. That includes the time between `CONNECTED`/`SUBSCRIBED` and T's first snapshot. Book events and trades recorded during a gap are still kept, but a book rebuilt from them is not trusted. A run with no `STOPPED` before the next `STARTED` ended in a crash.
 
-  "Valid" means "not inside a recorded gap". It does **not** mean "verified". Under MD7 a book may disagree with the exchange's best bid/ask for up to `drift_backstop` before a gap is recorded. Every `book.delta` keeps the exchange's `best_bid`/`best_ask`, so replay can find those intervals itself.
+  "Valid" means "not inside a recorded gap". It does **not** mean "verified". Under MD7 a book may disagree with the exchange's best bid/ask for up to `drift_backstop` before a gap is recorded. Every `book.delta` keeps the exchange's `best_bid`/`best_ask`, so replay can find those intervals itself. When doing so, apply W-SENTINEL: a reported bid of `0` or ask of `1` means that side is empty.
 
   The backtest plan (Phase 3) implements this rule as a pure function. This plan's tests use a test-only helper with the same rule (S14).
 - **CF14, wiring market data (for `phase1-runner`, OD13).**
@@ -111,7 +113,7 @@ How the draft's labels map to the picks:
     - the share of the store taken by book events against everything else, from a read-only `SELECT type, count(*), sum(length(body)) FROM events GROUP BY type`
 
     That query is the store plan's to provide. The runner plan should also decide whether to add a free-disk guard that stops the feeds cleanly, in CF6 order, below a threshold.
-- **CF15, book validity for live consumers (signals, watchers).** A consumer may trust a token's book only under the CF13 rule, applied live. `best_bid`/`best_ask` are `None` on every `book.snapshot`, because the exchange does not send them there (S5). Consumers compute the best levels from the snapshot's levels, where the best is the last element (W-ORDER). A consumer that needs a stricter check can compare each `book.delta`'s exchange `best_bid`/`best_ask` with its own book, since under MD7 a mismatch can last up to `drift_backstop` without a gap.
+- **CF15, book validity for live consumers (signals, watchers).** A consumer may trust a token's book only under the CF13 rule, applied live. `best_bid`/`best_ask` are `None` on every `book.snapshot`, because the exchange does not send them there (S5). Consumers compute the best levels from the snapshot's levels, where the best is the last element (W-ORDER). A consumer that needs a stricter check can compare each `book.delta`'s exchange `best_bid`/`best_ask` with its own book, since under MD7 a mismatch can last up to `drift_backstop` without a gap. **That comparison must apply W-SENTINEL:** a reported bid of `0` means no bid, and a reported ask of `1` means no ask.
 - **CF16, mirrored flow.** With `tokens_per_market="both"`, the two tokens' deltas are one book seen from both sides (W-MIRROR). Signals must not count the same liquidity or flow twice. WS trades carry `tx_hash` for the Phase 2 Data API join (W-NOWALLET). Whether a trade appears on one token or both is checked in S2 (W-TRADEPAIR).
 - **CF17, stale liquidity ranking.** Under MD1, ranking uses `MarketInfo.liquidity` from first discovery. If that proves too stale, a later discovery plan may add a refresh event or `MarketInfo.volume`. Market data would then rank on it without any other change.
 - **CF18, WS-observed lifecycle hints.** `market_resolved` frames are dropped (MD5), and the kickoff book clear is only recorded as ordinary book events. If a later plan wants either as a signal (discovery CF10), market data publishes a new observation event that discovery subscribes to. Market data never publishes `market.lifecycle_changed`.
@@ -342,9 +344,9 @@ Acceptance criteria:
 **MERGE GATE 1: merge S1 before starting S3 or later in parallel worktrees.**
 
 ### S2. fixtures: curate CLOB WS fixtures from the spike (tests only)
-Files: `tests/fixtures/clob_ws/*.jsonl` (section 4.1), `tests/fixtures/clob_ws/README.md`, `tests/marketdata/test_ws_fixtures.py`
+Files: `tests/fixtures/clob_ws/*.jsonl` (section 4.1), `tests/fixtures/clob_ws/README.md`, `tests/marketdata/test_clob_ws_fixtures.py`
 
-Behaviour: the tester, together with the operator who owns the spike output, copies selected lines from the two spike `ws.jsonl` files into `tests/fixtures/clob_ws/`. Any helper script lives under `scripts/` and is never imported by tests.
+Behaviour: the tester, together with the operator who owns the spike output, copies selected lines from the two spike `ws.jsonl` files into `tests/fixtures/clob_ws/`. Any helper script is never imported by tests. (S2 used one-off cutting scripts outside the repo. The README records every window and trim exactly, and the S2 review reproduced the cut from it.)
 
 Curation rules:
 - **Line format.** Each curated line is one source line, re-written as compact JSON with the keys `recv_ns`, `conn`, `dir` and `data`. `conn` is set to `1` for the game capture, which has none. `data` is never edited, except for the array trim below.
@@ -381,7 +383,7 @@ Acceptance criteria:
 6. `midstream_subscribe.jsonl` contains a `sent` frame with `"operation": "subscribe"`, followed by at least one `book` for a token named in it.
 7. `tick_size_change.jsonl` contains the two `tick_size_change` frames from source lines 159785 and 159786, and the 50 source lines on either side for that market.
 8. `game_nfl_car_tb_initial_dump.jsonl` is the game capture's 2 lines (one `sent`, and one `recv` array of 2 books), untrimmed.
-9. `drift_cases.jsonl` holds at least 3 mismatch episodes, including the report's `BUY 0.24x60`. At least one of them ends with a snapshot, and, if the capture has one, at least one lasts longer than 60 s with no snapshot. The README marks each episode by line numbers, end kind and duration.
+9. `drift_cases.jsonl` holds at least 3 mismatch episodes, including the report's `BUY 0.24x60`. The README marks each episode by line numbers, end kind and duration. (Settled in S2: under the sentinel rule (W-SENTINEL) the capture has **no** real episode that ends with a snapshot or lasts over 60 s. The longest is 13 ms. The file therefore also holds sentinel-literal **artefact** episodes, labelled as such, which are **negative** regression cases: under the correct rule they must give no resync. Positive backstop cases are built from synthetic deltas in S6/S10 tests.)
 10. `snapshot_check.jsonl` holds two consecutive snapshots of one token and every delta between them (the exact case). The README also names the non-exact case and how many levels differ.
 11. No file contains the case-insensitive strings `authorization`, `cookie`, `api_key`, `apikey`, `secret` or `passphrase`.
 12. Every fact in section 4.2 has a value or `UNSETTLED` in the README, and W-DRIFT includes the over-15/30/60/120 s counts.
@@ -455,7 +457,7 @@ Acceptance criteria:
 4. The `price_change` frame from source line 159780 (in `tick_size_change.jsonl`) gives one `PriceChangeMsg` with `timestamp_ms == 1795983603314` and `raw == data`, holding two entries:
    - the first has asset_id `3432…3675`, `price Decimal("0.15")`, `size Decimal("3075.33")`, `side BUY`, `best_bid Decimal("0.25")` and `best_ask Decimal("0.26")`
    - the second has `side SELL` and `price Decimal("0.85")`
-5. A `last_trade_price` frame (from `session_nba_ml.jsonl`) gives a `LastTradeMsg` with `price Decimal("0.65")`, `size Decimal("10002")`, `side BUY`, `fee_rate_bps "0"`, `timestamp_ms 1795983221375` and the `transaction_hash` string.
+5. A `last_trade_price` frame (source line 71, kept in `custom_feature.jsonl`) gives a `LastTradeMsg` with `price Decimal("0.65")`, `size Decimal("10002")`, `side BUY`, `fee_rate_bps "0"`, `timestamp_ms 1795983221375` and the `transaction_hash` string.
 6. A `tick_size_change` frame gives `TickSizeMsg(old Decimal("0.01"), new Decimal("0.001"), timestamp_ms 1795983603316)`. A `best_bid_ask` frame gives `BestBidAskMsg`. A `new_market` frame gives `NewMarketMsg` with a tuple `assets_ids`.
 7. Synthetic variants of real frames:
    - `event_type` changed to `"foo"` gives `UnknownMsg("foo")`
@@ -524,7 +526,7 @@ Behaviour:
   - `apply_changes(changes)` sets each level to its absolute size, and size 0 removes the level (W-ABS). Removing a missing level does nothing. Before any snapshot, changes are ignored and the result is `NoBase`.
   - `best_bid()` and `best_ask()` give the highest bid and the lowest ask, or `None`.
   - `levels()` gives the bids ascending and the asks descending.
-- **`check(book, reported_bid, reported_ask) -> Match | Mismatch(ours, theirs) | Crossed | NoBase`.** `Crossed` means the model's best bid is at or above its best ask, with both present. A reported `None` side is compared as "no level". That rule is an assumption, checked in S2 against W-DRIFT.
+- **`check(book, reported_bid, reported_ask) -> Match | Mismatch(ours, theirs) | Crossed | NoBase`.** `Crossed` means the model's best bid is at or above its best ask, with both present. **Empty-side sentinels (W-SENTINEL, settled in S2 on 2026-12-01):** the exchange reports an empty bid side as `best_bid` `"0"` and an empty ask side as `best_ask` `"1"` (22,590 entries each in the capture). `check()` treats a reported bid of `0` or `None` as "no bid" and a reported ask of `1` or `None` as "no ask", and compares them against the model's empty side. Comparing the sentinels literally gives 45,888 mismatching entries (6.45%, of which only 734 are real) and 46 false backstop episodes over 60 s in the capture. See criterion 17. With the sentinel rule, the capture's 734 real mismatches (0.103%) form 572 episodes that last at most 13 ms, a median of 0.23 ms, and none exceeds 15 s (W-DRIFT). So MD7's `drift_backstop` default of 60 s is confirmed.
 - **`diff_levels(book, bids, asks) -> int`:** the number of (side, price) levels whose sizes differ. A level missing on one side counts as a difference.
 - **`DriftBackstop(drift_backstop)` (MD7):** one per token.
   - `observe(result, now)`: a `Mismatch` or `Crossed` starts an episode at `now` if none is open. Further mismatches do **not** move the start. `Match` ends the episode. `NoBase` changes nothing. Each `Mismatch`/`Crossed` is counted, by kind.
@@ -555,6 +557,7 @@ Acceptance criteria:
 14. A `Crossed` result at T0 opens an episode, `due(T0+61s)` is `True` and `last_kind` is `Crossed`. A `NoBase` result opens nothing.
 15. After `clear()`, `due` is `False` at any time until a new mismatch arrives.
 16. Pure: no I/O, and one token's `TokenBook` or `DriftBackstop` never affects another's.
+17. **W-SENTINEL (added 2026-12-01).** `check(<book with no asks>, its best bid, Decimal("1")) == Match`, `check(<book with no bids>, Decimal("0"), its best ask) == Match`, and a reported bid of `0` against a model that **has** a bid gives `Mismatch` (12 such real entries, in 6 frames, exist in the capture). Replaying the Toulouse sentinel entries in `drift_cases.jsonl` (lines 114143–189853 of the source) gives no `Mismatch`.
 
 ### S7. marketdata: universe fold and subscription eligibility (pure)
 Files: `src/polymake/marketdata/universe.py`, `tests/marketdata/test_universe.py`
@@ -688,7 +691,7 @@ Acceptance criteria (tokens `a` and `b` are the two `session_nba_ml.jsonl` token
 8. As in 6, but a `Match` delta arrives at T0+20s: no resync at T0+70s.
 9. `min_resync_interval`: after the resync in 6, the new snapshot arrives at T0+62s and a new mismatch episode starts at T0+63s. `on_tick()` at T0+124s resyncs again (about 62 s after the last one, which is above 30 s). With `min_resync_interval=120s` instead, the same tick publishes nothing, and a resync follows at the first tick at or after T0+181s+1µs.
 10. A token that goes quiet while mismatched (no frames after T0+1s) is still resynced by `on_tick()` at T0+61s+1µs.
-11. `drift_cases.jsonl` episodes replayed through the core (with the clock set from `recv_ns`) give exactly the number of `RESYNC_REQUESTED(BBO_MISMATCH | CROSSED_BOOK)` events written in the README for `drift_backstop = 60s`.
+11. `drift_cases.jsonl` episodes replayed through the core (with the clock set from `recv_ns`), using the sentinel rule, give **zero** `RESYNC_REQUESTED(BBO_MISMATCH | CROSSED_BOOK)` events for `drift_backstop = 60s`. The README states this expected count; the literal rule would give 2, from the Toulouse artefact pair. `SNAPSHOT_TIMEOUT` resyncs caused by the file's segment gaps are not counted.
 12. Snapshot timeout (`FixedClock`), with `a` awaiting since T0:
     - `on_tick()` at T0+59s does nothing
     - at T0+60s it gives `RESYNC_REQUESTED((a,), SNAPSHOT_TIMEOUT)` and the resubscribe frames
@@ -735,7 +738,7 @@ Acceptance criteria (a fake `sleep` advances a `FixedClock` by the requested tim
 4. `Close(1006, "")` gives `DISCONNECTED(SERVER_CLOSE, detail="1006")`. With `rng` returning 0.5 (no jitter), the backoff sleeps across 6 consecutive failures are `0.5, 1, 2, 4, 8, 16` s, and the 7th is capped at 30. With `rng` returning 1.0, the first sleep is `0.6`.
 5. After a connection that stayed up 60 s and then closed, the next backoff sleep is 0.5 again.
 6. Two `ConnectError`s, then success: exactly one `DISCONNECTED` (the original drop), then one `CONNECTED`, and the opening frame lists the current tokens.
-7. `reconnect.jsonl` scripted as two attempts publishes, for the chosen tokens: `CONNECTED`, snapshots (`local_seq` 1), deltas, `DISCONNECTED` (as scripted), `CONNECTED`, then snapshots whose `local_seq` continues from the last delta.
+7. Two attempts, **attempt 1 = `session_nba_ml.jsonl` and attempt 2 = the conn-2 part of `reconnect.jsonl`** (together they are one contiguous conn-1 to conn-2 sequence; S2 review), publish for the chosen tokens: `CONNECTED`, snapshots (`local_seq` 1), deltas, `DISCONNECTED` (as scripted), `CONNECTED`, then snapshots whose `local_seq` continues from the last delta.
 8. Backpressure (MD8): `inbound_queue_max=5`, a `publish` that blocks on an `asyncio.Event`, and a script that delivers 8 frames before the event is set:
    - the reader receives all 8 without waiting on the publisher
    - `stats.inbound_overflows == 1`
@@ -822,7 +825,7 @@ Acceptance criteria:
    - every event passes `parse_event`, and `duplicate_conflicts == 0`
 2. Each token's `local_seq` values in the store are exactly `1..n`.
 3. `gaps.py` over the replay says each token is valid from its first snapshot to `DISCONNECTED(SHUTDOWN)`, and in a gap before that.
-4. **Reconnect run** (`reconnect.jsonl`, two attempts): `DISCONNECTED`, then `CONNECTED`, then new snapshots whose `local_seq` continues. `gaps.py` reports exactly one gap per token, from the disconnect to its next snapshot.
+4. **Reconnect run** (two attempts: `session_nba_ml.jsonl` then the conn-2 part of `reconnect.jsonl`): `DISCONNECTED`, then `CONNECTED`, then new snapshots whose `local_seq` continues. `gaps.py` reports exactly one gap per token, from the disconnect to its next snapshot.
 5. **Raw.** With the default config, a snapshot's `raw` equals its array-element substring (MD10) and a delta's `raw` equals its whole frame. With `RecorderConfig(retain_raw_book_events=False)` (the post-24 h setting, MD9), book events replay with `raw is None`, while `trade.observed`, `book.tick_size_changed` and `feed.status` are unchanged.
 6. **Restart (MD11).** Reopen the store, fold `store.replay(types=[MarketDiscovered, MarketLifecycleChanged])` with `rehydrate_universe`, and start a new bus, recorder and service with that universe:
    - with no new discovery event, the new service opens a connection for the fixture market's tokens
@@ -853,7 +856,7 @@ All CLOB WS fixtures are real frames from the two spike captures, curated in S2.
 | `reconnect.jsonl` | the same capture, about lines 189,700 to 190,400, around `closed_by_client`, `reconnect_test` and conn 2's `connecting`/`open`. Filtered to the same market. | S11, S14 |
 | `midstream_subscribe.jsonl` | the same capture, about lines 9,480 to 9,700: the `operation: subscribe` sent at line 9484 and its reply, filtered to two of the added tokens | S4, S10 |
 | `tick_size_change.jsonl` | the same capture, lines 159,735 to 159,836, for market `0xaf3d…250d`, plus the `price_change` frame at line 159,780 | S4, S5 |
-| `drift_cases.jsonl` | the same capture: at least 3 BBO-mismatch episodes under the absolute reading (one is the report's `BUY 0.24x60`). At least one ends with a snapshot, and one lasts more than 60 s with no snapshot, if the capture has such a case. Line numbers, end kind and duration are in the README. | S10 |
+| `drift_cases.jsonl` | the same capture: at least 3 BBO-mismatch episodes under the absolute reading (one is the report's `BUY 0.24x60`). Real episodes are all under 13 ms and end with a `Match`. Sentinel-literal artefact episodes are labelled as negative cases (see S2 criterion 9). Line numbers, end kind, duration and the expected resync count (0 at 60 s) are in the README. | S6, S10 |
 | `snapshot_check.jsonl` | the same capture: two consecutive unprompted snapshots of one token, and every frame for that token between them | S6 |
 | `custom_feature.jsonl` | the same capture: the shortest `new_market` frame and 3 `best_bid_ask` frames | S4, S5 |
 | `game_nfl_car_tb_initial_dump.jsonl` | `game-nfl-car-tb-2026-12-01-20261130T023953Z/ws.jsonl`, both lines, untrimmed (`conn` set to 1) | S4, S5, S6 (W-MIRROR) |
