@@ -537,7 +537,7 @@ Behaviour: wires `DiscoveryService` (with `ScriptedGammaSource`), `InProcessBus`
 Acceptance criteria:
 1. One poll over the S2 fixtures, then shutdown in CF6 order (`service.stop()`, `bus.close(drain=True)`, `recorder.stop()`, `store.close()`). The store's `market.discovered` count equals the in-scope market count, and every lifecycle event in the store passes `parse_event`.
 2. Restart: reopen the store, call `rehydrate` on `store.replay(types=[MarketDiscovered, MarketLifecycleChanged])`, start a new bus, recorder and service with the same fixtures and the same `now`, and poll. Nothing is published, and `last_seq()` is unchanged.
-3. Restart with the clock moved past one market's `kickoff - E`, then `evaluate()`: only that market's `→ENTRY_WINDOW` event is added, and no Gamma call is made.
+3. Restart with the clock moved past a WATCHING market's `kickoff - E`, then `evaluate()`: the events added are exactly what a clock-only `step(track, None, now=later)` gives for the rehydrated tracks, and no Gamma call is made. Those events include `WATCHING→ENTRY_WINDOW` for every WATCHING market whose `kickoff - E` has passed (the market's companions share its kickoff), plus any other boundary that was due by then. Each new event chains its `causation_id` from that market's last stored event. (Clarified 2026-11-30 during S15. With the real fixtures, "only that market's event" cannot hold, because companions share a kickoff and earlier in-play boundaries fall first.)
 4. `duplicate_conflicts == 0` throughout.
 
 ---
