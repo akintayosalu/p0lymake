@@ -512,6 +512,7 @@ Acceptance criteria:
 13. With `StepClock(T0)`, the events of one call have `ts` `T0`, `T0+1µs`, and so on, in output order.
 14. Every produced event satisfies `parse_event(dump_event(e)) == e`.
 15. Over the whole of `session_nba_ml.jsonl`, each token's `local_seq` values on its book events are exactly `1..n`.
+16. **Tick-size range (added 2026-12-01 after the S3 review).** Frame types carry finite but unbounded decimals, so S4 never range-checks. A `TickSizeMsg` whose `new_tick_size` or `old_tick_size` is not in `(0, 1]` is dropped as `invalid_tick_size`: it is counted in `dropped_by_reason`, no `TickSizeChanged` is built, and no exception escapes. Out-of-range prices or sizes in book levels and price-change entries are dropped per entry as `invalid_level` (criterion 12), while the frame's other entries are still mapped.
 
 ### S6. marketdata: book model and drift backstop (pure)
 Files: `src/polymake/marketdata/book.py`, `tests/marketdata/test_book.py`
