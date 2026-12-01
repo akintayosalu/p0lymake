@@ -45,6 +45,8 @@ FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "gamma"
 NOW = datetime(2026, 11, 29, 20, 30, tzinfo=UTC)
 """Just after the spike capture (20:13Z on 2026-11-29)."""
 EMPTY_PAGE = '{"events":[]}'
+EMPTY_MARKETS = '{"markets":[]}'
+"""The by-id body when none of the asked ids exists: unknown ids are silently omitted (F-ID)."""
 
 S = LifecycleState
 
@@ -96,14 +98,19 @@ def fixture_listings(cfg: DiscoveryConfig | None = None) -> tuple[str, Listings]
 
 
 class ScriptedGammaSource:
-    """Returns fixture texts and records every call (``calls``)."""
+    """Returns fixture texts and records every call (``calls``).
+
+    ``get_markets`` returns ``markets_text`` for every call; the default is the realistic F-ID body
+    for ids that do not exist, ``{"markets":[]}`` (not a bare list).
+    """
 
     def __init__(
         self,
         *,
         sports_text: str,
         listings: Listings,
-        markets_text: str = "[]",
+        markets_text: str = EMPTY_MARKETS,
+        markets_error: GammaError | None = None,
         stamp: Callable[[], datetime] | None = None,
         sports_failures: int = 0,
         failing_tags: set[int] | None = None,
@@ -112,6 +119,7 @@ class ScriptedGammaSource:
         self.sports_text = sports_text
         self.listings = listings
         self.markets_text = markets_text
+        self.markets_error = markets_error
         self.calls: list[Call] = []
         self.sports_failures = sports_failures
         self.failing_tags: set[int] = failing_tags if failing_tags is not None else set()
@@ -160,6 +168,8 @@ class ScriptedGammaSource:
         call = self._record(Call("get_markets", at=self._at(), market_ids=tuple(market_ids)))
         if self._on_call is not None:
             await self._on_call(call)
+        if self.markets_error is not None:
+            raise self.markets_error
         return GammaResponse(url="scripted://markets", status=200, text=self.markets_text)
 
     def of_kind(self, kind: str) -> list[Call]:

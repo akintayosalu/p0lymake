@@ -16,6 +16,8 @@ import pytest
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "gamma"
 README = FIXTURES / "README.md"
 RUN_ID = "20261129T201328Z"
+RUN2_ID = "run2-gamma-id-20261201T015841Z"
+RUN2_FILES = {"markets_by_id.json", "markets_by_id_paged.json"}
 SIZE_CAP = 300 * 1000
 MAIN_TYPES = {"moneyline", "spreads", "totals"}
 LEAGUES = ["nba", "nfl", "epl", "lal", "bun", "sea", "fl1", "ucl"]
@@ -149,8 +151,12 @@ def test_readme_entries_have_provenance() -> None:
         assert len(cells) == 4, name
         request, run, captured, trimming = cells
         assert re.match(r"^`GET /[a-z0-9/_.-]+(\?[^`]*)?`$", request), (name, request)
-        assert run == RUN_ID, name
-        assert re.match(r"^2026-11-29T\d\d:\d\d:\d\dZ$", captured), (name, captured)
+        if name in RUN2_FILES:
+            assert run == RUN2_ID, name
+            assert re.match(r"^2026-12-01T\d\d:\d\d:\d\dZ$", captured), (name, captured)
+        else:
+            assert run == RUN_ID, name
+            assert re.match(r"^2026-11-29T\d\d:\d\d:\d\dZ$", captured), (name, captured)
         assert trimming, name
 
 
@@ -441,9 +447,15 @@ def test_every_fact_has_a_value_or_unsettled() -> None:
         assert cells[-1], fid
 
 
-@pytest.mark.parametrize("fid", ["F-V2", "F-50", "F-PP", "F-AO", "F-ID"])
+@pytest.mark.parametrize("fid", ["F-V2", "F-50", "F-PP", "F-AO"])
 def test_run_two_facts_are_marked_unsettled(fid: str) -> None:
     assert "UNSETTLED" in fact_rows()[fid]
+
+
+def test_f_id_is_settled_by_run_two() -> None:
+    row = fact_rows()["F-ID"]
+    assert "UNSETTLED" not in row
+    assert row.rstrip().endswith("| settled")
 
 
 @pytest.mark.parametrize("fid", ["F-K", "F-LIQ", "F-RES", "F-ENDDATE"])

@@ -34,7 +34,7 @@ from typing import Any, cast
 import pytest
 
 from polymake.discovery.config import DiscoveryConfig
-from polymake.discovery.mapping import extract_observations, map_market
+from polymake.discovery.mapping import extract_observations, map_by_id_market, map_market
 from polymake.discovery.model import LeagueRef, MarketObservation, Rejected
 from polymake.events.market import OutcomeToken
 from polymake.events.primitives import Sport
@@ -934,3 +934,91 @@ def test_s5_negative_liquidity_gives_none_and_the_market_is_accepted(value: str)
     variant = {**copy.deepcopy(market), "liquidity": value}
     obs = _mapped(variant, event)
     assert obs.info.liquidity is None
+
+
+# --- F-ID: a market from the by-id endpoint (events[0] is its parent event) ---------------------
+# Interface: ``map_by_id_market(market, *, league, cfg) -> MarketObservation | Rejected`` in
+# ``polymake.discovery.mapping``. It is ``map_market`` with ``event=market["events"][0]``; a market
+# whose ``events`` is missing, empty or not a list of objects is ``Rejected("missing_field")``.
+
+
+def _by_id_markets() -> list[Json]:
+    data = json.loads((FIXTURES / "markets_by_id.json").read_text(encoding="utf-8"))
+    return cast("list[Json]", data["markets"])
+
+
+def _by_id(market_id: str) -> Json:
+    return next(m for m in _by_id_markets() if m["id"] == market_id)
+
+
+def _mapped_by_id(market: Json, league: LeagueRef = NBA) -> MarketObservation:
+    result = map_by_id_market(market, league=league, cfg=CFG)
+    assert isinstance(result, MarketObservation), result
+    return result
+
+
+def test_fid_by_id_market_maps_with_events_zero_as_parent() -> None:
+    obs = _mapped_by_id(_by_id("7086116"))
+    assert obs.info.market_id == "7086116"
+    assert obs.info.event_slug == "nba-was-cha-2026-11-30"
+    assert obs.info.game_id == "20024189"
+    assert obs.info.sports_market_type == "moneyline"
+    assert obs.info.league == "nba"
+    assert obs.closed is False
+
+
+def test_fid_by_id_market_equals_map_market_with_events_zero() -> None:
+    market = _by_id("7086116")
+    parent = cast("list[Json]", market["events"])[0]
+    assert _mapped_by_id(market) == _mapped(market, parent, NBA)
+
+
+def test_fid_by_id_market_matches_the_listing_where_the_listing_has_it() -> None:
+    by_id = _mapped_by_id(_by_id("7086116"))
+    event, listed = next(
+        (e, m) for e in _events("events_nba_p1.json") for m in _markets(e) if m["id"] == "7086116"
+    )
+    from_listing = _mapped(listed, event, NBA)
+    assert by_id.info.game_id == from_listing.info.game_id
+    assert by_id.info.event_slug == from_listing.info.event_slug
+    assert by_id.info.sports_market_type == from_listing.info.sports_market_type
+    assert by_id.info.condition_id == from_listing.info.condition_id
+    assert by_id.info.game_start_at == from_listing.info.game_start_at
+
+
+def test_fid_by_id_closed_market_carries_final_prices() -> None:
+    obs = _mapped_by_id(_by_id("7008995"))
+    assert obs.closed is True
+    assert obs.uma_resolution_status == "resolved"
+    assert obs.outcome_prices == (Decimal("1"), Decimal("0"))
+    assert obs.info.event_slug == "nba-dal-phx-2026-11-27"
+    assert obs.info.game_id == "20023949"
+
+
+def test_fid_every_fixture_market_maps() -> None:
+    for market in _by_id_markets():
+        _mapped_by_id(market)
+
+
+@pytest.mark.parametrize("events", ["absent", "empty", "null", "not_objects"])
+def test_fid_by_id_market_without_a_parent_event_is_missing_field(events: str) -> None:
+    market = copy.deepcopy(_by_id("7086116"))
+    if events == "absent":
+        del market["events"]
+    elif events == "empty":
+        market["events"] = []
+    elif events == "null":
+        market["events"] = None
+    else:
+        market["events"] = ["nba-was-cha-2026-11-30"]
+    result = map_by_id_market(market, league=NBA, cfg=CFG)
+    assert isinstance(result, Rejected)
+    assert result.reason == "missing_field"
+    assert result.market_id == "7086116"
+
+
+def test_fid_by_id_map_does_not_mutate_its_input() -> None:
+    market = _by_id("7086116")
+    before = copy.deepcopy(market)
+    map_by_id_market(market, league=NBA, cfg=CFG)
+    assert market == before

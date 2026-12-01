@@ -37,7 +37,8 @@ def test_defaults_table() -> None:
     assert c.watch_lead == 48 * H
     assert c.entry_lead == 12 * H
     assert c.poll_interval == H
-    assert c.resolution_timeout == 7 * D
+    assert c.resolution_timeout == 24 * H
+    assert c.stale_after == 24 * H
     assert c.rehydrate_lookback == 30 * D
     assert c.listing_end_slack == D
     assert c.versions == ("v1", "v2")
@@ -187,3 +188,12 @@ def test_empty_league_code_rejected() -> None:
 def test_entry_lead_equal_to_watch_lead_accepted() -> None:
     c = DiscoveryConfig.model_validate({"entry_lead": "PT48H", "watch_lead": "PT48H"})
     assert c.entry_lead == c.watch_lead
+
+
+@pytest.mark.parametrize("value", ["PT0S", "-PT1H"])
+def test_stale_after_must_be_positive(value: str) -> None:
+    _bad(stale_after=value)
+
+
+def test_stale_after_is_configurable() -> None:
+    assert DiscoveryConfig.model_validate({"stale_after": "PT6H"}).stale_after == 6 * H

@@ -16,19 +16,24 @@ Test names carry the acceptance criterion (``test_s12_cN_...``).
 
 from __future__ import annotations
 
+import copy
+import json
 import logging
 import re
-from datetime import timedelta
-from typing import cast
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 
 import pytest
 
 from polymake.contracts.bus import BusClosedError
 from polymake.discovery.config import DiscoveryConfig, LeagueConfig
-from polymake.discovery.gamma_parse import parse_page
-from polymake.discovery.mapping import extract_observations
-from polymake.discovery.model import DiscoveryState, Final, LeagueRef, Track
-from polymake.discovery.resolution import derive_resolution
+from polymake.discovery.gamma_client import GammaError
+from polymake.discovery.gamma_parse import parse_markets_page, parse_page
+from polymake.discovery.lifecycle import KICKOFF_CHANGED
+from polymake.discovery.mapping import UNPARSEABLE_KICKOFF, extract_observations, map_market
+from polymake.discovery.model import DiscoveryState, LeagueRef, MarketObservation, Track
+from polymake.discovery.rehydrate import rehydrate
 from polymake.discovery.service import DiscoveryConfigError, DiscoveryService
 from polymake.events import (
     EventBase,
@@ -40,8 +45,10 @@ from polymake.events import (
 )
 from tests.conftest import FixedClock
 from tests.discovery.service_helpers import (
+    EMPTY_MARKETS,
     NOW,
     AdvancingClock,
+    Listings,
     RecordingBus,
     ScriptedGammaSource,
     expected_poll,
@@ -67,17 +74,22 @@ def _make(
     bus: RecordingBus | None = None,
     state: DiscoveryState | None = None,
     stamp: bool = True,
-    markets_text: str = "[]",
+    markets_text: str = EMPTY_MARKETS,
+    markets_error: GammaError | None = None,
+    listings_edit: Callable[[Listings], Listings] | None = None,
     sports_failures: int = 0,
     failing_tags: set[int] | None = None,
 ) -> tuple[DiscoveryService, ScriptedGammaSource, RecordingBus, FixedClock]:
     sports_text, listings = fixture_listings(cfg)
+    if listings_edit is not None:
+        listings = listings_edit(listings)
     fixed = clock if isinstance(clock, FixedClock) else FixedClock(NOW)
     the_clock = clock if clock is not None else fixed
     source = ScriptedGammaSource(
         sports_text=sports_text,
         listings=listings,
         markets_text=markets_text,
+        markets_error=markets_error,
         stamp=fixed.now if stamp else None,
         sports_failures=sports_failures,
         failing_tags=failing_tags,
@@ -293,30 +305,627 @@ async def test_s12_c6_a_full_listing_is_not_truncated() -> None:
 # --- criterion 7 and 8: tracked markets missing from the listing ----------------------------------
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="F-ID unsettled")
-async def test_s12_c7_a_missing_tracked_market_closed_with_final_prices_is_resolved() -> None:
-    league = LeagueRef(code="nba", sport=Sport.NBA, tag_id=NBA_TAG)
-    items = parse_page(read_fixture("closed_nba.json")).items
-    final_obs = [
-        o
-        for o in extract_observations(items, league=league, cfg=CFG).observations
-        if isinstance(derive_resolution(o), Final)
+def _by_id_text() -> str:
+    return read_fixture("markets_by_id.json")
+
+
+def _by_id_market(market_id: str) -> dict[str, Any]:
+    markets = cast("list[dict[str, Any]]", json.loads(_by_id_text())["markets"])
+    return dict(next(m for m in markets if m["id"] == market_id))
+
+
+def _by_id_obs(market_id: str) -> MarketObservation:
+    """The observation of a market of ``markets_by_id.json``, mapped with ``events[0]``."""
+    market = _by_id_market(market_id)
+    result = map_market(
+        market,
+        event=market["events"][0],
+        league=LeagueRef(code="nba", sport=Sport.NBA, tag_id=NBA_TAG),
+        cfg=CFG,
+    )
+    assert isinstance(result, MarketObservation), result
+    return result
+
+
+def _lifecycle_of(bus: RecordingBus, market_id: str) -> list[MarketLifecycleChanged]:
+    return [
+        e
+        for e in bus.events
+        if isinstance(e, MarketLifecycleChanged) and e.payload.market_id == market_id
     ]
-    assert final_obs
-    obs = final_obs[0]
+
+
+def test_fid_scripted_source_default_by_id_body_is_a_realistic_envelope() -> None:
+    sports_text, listings = fixture_listings(CFG)
+    source = ScriptedGammaSource(sports_text=sports_text, listings=listings)
+    assert source.markets_text != "[]"
+    assert parse_markets_page(source.markets_text) == ()
+
+
+async def test_s12_c7_a_missing_tracked_market_closed_with_final_prices_is_resolved() -> None:
+    # 7008995 (nba-dal-phx-2026-11-27, a finished game) is not in the open listing; the by-id
+    # body (F-ID, spike run 2) returns it closed with outcomePrices ["1","0"] and "resolved".
+    obs = _by_id_obs("7008995")
     track = synthetic_track(
         obs.info.market_id, state=S.IN_PLAY, kickoff=obs.info.game_start_at
     ).model_copy(update={"info": obs.info})
-    body = "[" + obs.raw + "]"  # by-id envelope: F-ID unsettled, a bare list is a guess
-    service, _, bus, _ = _make(state=state_of(track), markets_text=body)
+    service, source, bus, _ = _make(state=state_of(track), markets_text=_by_id_text())
+    report = await service.poll()
+    assert len(report.errors) == 0
+    assert any("7008995" in c.market_ids for c in source.of_kind("get_markets"))
+    resolved = [e for e in _lifecycle_of(bus, "7008995") if e.payload.to_state is S.RESOLVED]
+    assert len(resolved) == 1
+    payload = resolved[0].payload
+    assert payload.resolution_kind is ResolutionKind.NORMAL
+    assert payload.winning_outcome == "Mavericks"
+    assert payload.winning_token_id == obs.info.outcomes[0].token_id
+    assert payload.from_state is S.IN_PLAY
+
+
+async def test_s12_c7_the_winner_is_read_by_index_for_a_reversed_outcome_order() -> None:
+    # 7375146 lists ["Suns","Mavericks"] with prices ["0","1"]: Mavericks won.
+    obs = _by_id_obs("7375146")
+    track = synthetic_track(
+        obs.info.market_id, state=S.IN_PLAY, kickoff=obs.info.game_start_at
+    ).model_copy(update={"info": obs.info})
+    service, _, bus, _ = _make(state=state_of(track), markets_text=_by_id_text())
     await service.poll()
-    resolved = [
-        e
-        for e in bus.events
-        if isinstance(e, MarketLifecycleChanged) and e.payload.to_state is S.RESOLVED
+    resolved = [e for e in _lifecycle_of(bus, "7375146") if e.payload.to_state is S.RESOLVED]
+    assert [e.payload.winning_outcome for e in resolved] == ["Mavericks"]
+    assert resolved[0].payload.winning_token_id == obs.info.outcomes[1].token_id
+
+
+async def test_fid_a_refetched_market_that_is_still_open_gets_an_observation_driven_step() -> None:
+    # 7086116 is in the open listing, so use a copy of it under a fresh id that the listing does
+    # not have; the by-id body returns it with closed: false. Its kickoff moved against the track,
+    # which only an observation can reveal (a clock-only step has no raw and no kickoff change).
+    twin_id = "7086116-twin"
+    market = _by_id_market("7086116")
+    market["id"] = twin_id
+    assert market["closed"] is False
+    obs = map_market(
+        market,
+        event=market["events"][0],
+        league=LeagueRef(code="nba", sport=Sport.NBA, tag_id=NBA_TAG),
+        cfg=CFG,
+    )
+    assert isinstance(obs, MarketObservation)
+    assert obs.info.game_start_at is not None
+    old_kickoff = obs.info.game_start_at + timedelta(hours=1)
+    track = synthetic_track(twin_id, state=S.WATCHING, kickoff=old_kickoff).model_copy(
+        update={"info": obs.info}
+    )
+    body = json.dumps({"markets": [market]})
+    service, source, bus, _ = _make(state=state_of(track), markets_text=body)
+    report = await service.poll()
+    assert len(report.errors) == 0
+    assert any(twin_id in c.market_ids for c in source.of_kind("get_markets"))
+    events = _lifecycle_of(bus, twin_id)
+    assert [(e.payload.reason, e.payload.to_state) for e in events] == [
+        (KICKOFF_CHANGED, S.WATCHING)
     ]
-    assert [e.payload.market_id for e in resolved] == [obs.info.market_id]
-    assert resolved[0].payload.resolution_kind is ResolutionKind.NORMAL
+    only = events[0].payload
+    assert only.raw is not None
+    assert only.previous_game_start_at == old_kickoff
+    assert only.new_game_start_at == obs.info.game_start_at
+    assert only.resolution_kind is None
+
+
+async def test_fid_an_id_omitted_from_the_by_id_response_still_gets_a_clock_only_step() -> None:
+    ghost = synthetic_track(
+        "nba-ghost-1", state=S.WATCHING, kickoff=NOW + timedelta(hours=6), league="nba"
+    )
+    # EMPTY_MARKETS: the id is unknown to Gamma, which omits it silently (no error).
+    service, source, bus, _ = _make(state=state_of(ghost))
+    report = await service.poll()
+    assert len(report.errors) == 0
+    assert any("nba-ghost-1" in c.market_ids for c in source.of_kind("get_markets"))
+    events = _lifecycle_of(bus, "nba-ghost-1")
+    assert [(e.payload.from_state, e.payload.to_state) for e in events] == [
+        (S.WATCHING, S.ENTRY_WINDOW)
+    ]
+    assert events[0].payload.raw is None
+
+
+async def test_fid_omitted_and_returned_ids_in_one_batch_are_handled_independently() -> None:
+    obs = _by_id_obs("7008995")
+    final = synthetic_track("7008995", state=S.IN_PLAY, kickoff=obs.info.game_start_at).model_copy(
+        update={"info": obs.info}
+    )
+    ghost = synthetic_track(
+        "nba-ghost-1", state=S.WATCHING, kickoff=NOW + timedelta(hours=6), league="nba"
+    )
+    service, source, bus, _ = _make(state=state_of(final, ghost), markets_text=_by_id_text())
+    report = await service.poll()
+    assert len(report.errors) == 0
+    batches = [c.market_ids for c in source.of_kind("get_markets")]
+    assert len(batches) == 1 and set(batches[0]) >= {"7008995", "nba-ghost-1"}
+    assert [e.payload.to_state for e in _lifecycle_of(bus, "7008995")] == [S.RESOLVED]
+    assert [e.payload.to_state for e in _lifecycle_of(bus, "nba-ghost-1")] == [S.ENTRY_WINDOW]
+
+
+# --- F-ID review round: truncation, league scoping, listed-but-rejected, failure paths ----------
+
+NBA_REF = LeagueRef(code="nba", sport=Sport.NBA, tag_id=NBA_TAG)
+
+
+def _twin(market_id: str, **changes: Any) -> dict[str, Any]:
+    """The open market 7086116 under another id (the listing does not have it), with edits."""
+    market = _by_id_market("7086116")
+    market["id"] = market_id
+    market.update(changes)
+    return market
+
+
+def _final(market_id: str) -> dict[str, Any]:
+    return _twin(
+        market_id,
+        closed=True,
+        outcomePrices='["1","0"]',
+        umaResolutionStatus="resolved",
+        acceptingOrders=False,
+    )
+
+
+def _body(*markets: dict[str, Any], next_cursor: str | None = None) -> str:
+    data: dict[str, Any] = {"markets": list(markets)}
+    if next_cursor is not None:
+        data["next_cursor"] = next_cursor
+    return json.dumps(data)
+
+
+def _twin_track(market_id: str, market: dict[str, Any], *, state: LifecycleState, shift: int = 0):
+    obs = map_market(market, event=market["events"][0], league=NBA_REF, cfg=CFG)
+    assert isinstance(obs, MarketObservation)
+    assert obs.info.game_start_at is not None
+    return synthetic_track(
+        market_id, state=state, kickoff=obs.info.game_start_at + timedelta(hours=shift)
+    ).model_copy(update={"info": obs.info})
+
+
+def _ghost(market_id: str = "nba-ghost-1") -> Track:
+    return synthetic_track(market_id, state=S.WATCHING, kickoff=NOW + timedelta(hours=6))
+
+
+def _clock_only(bus: RecordingBus, market_id: str) -> bool:
+    events = _lifecycle_of(bus, market_id)
+    return (
+        len(events) == 1
+        and events[0].payload.raw is None
+        and events[0].payload.to_state is S.ENTRY_WINDOW
+    )
+
+
+async def test_fid_a_truncated_by_id_page_is_one_error_and_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The page for 3 asked ids holds 2 markets and a next_cursor: 7008995 (final) and a twin
+    # (open, kickoff moved). The third id (the ghost) is not returned.
+    paged = cast("dict[str, Any]", json.loads(read_fixture("markets_by_id_paged.json")))
+    assert paged["next_cursor"]
+    final = copy.deepcopy(paged["markets"][0])
+    twin = _twin("7086116-twin")
+    body = _body(final, twin, next_cursor=paged["next_cursor"])
+    tracks = [
+        _twin_track("7008995", final, state=S.IN_PLAY),
+        _twin_track("7086116-twin", twin, state=S.WATCHING, shift=1),
+        _ghost(),
+    ]
+    service, source, bus, _ = _make(state=state_of(*tracks), markets_text=body)
+    with caplog.at_level(logging.WARNING, logger="polymake.discovery"):
+        report = await service.poll()
+    assert [len(c.market_ids) for c in source.of_kind("get_markets")] == [3]
+    assert len(report.errors) == 1
+    assert any(
+        r.levelno == logging.WARNING and r.name.startswith("polymake.discovery")
+        for r in caplog.records
+    )
+    assert [e.payload.to_state for e in _lifecycle_of(bus, "7008995")] == [S.RESOLVED]
+    twin_events = _lifecycle_of(bus, "7086116-twin")
+    assert [e.payload.reason for e in twin_events] == [KICKOFF_CHANGED]
+    assert twin_events[0].payload.raw is not None
+    assert _clock_only(bus, "nba-ghost-1")
+
+
+@pytest.mark.parametrize("league", [None, "xyz"], ids=["no-league", "league-not-configured"])
+async def test_fid_a_tracked_market_of_an_unconfigured_league_is_not_refetched(
+    league: str | None,
+) -> None:
+    odd = _ghost("odd-1")
+    odd = odd.model_copy(update={"info": odd.info.model_copy(update={"league": league})})
+    service, source, bus, _ = _make(state=state_of(odd, _ghost()))
+    report = await service.poll()
+    asked = {i for c in source.of_kind("get_markets") for i in c.market_ids}
+    assert asked == {"nba-ghost-1"}
+    assert report.warnings["refetch_league_unconfigured"] == 1
+    assert _clock_only(bus, "odd-1")
+    assert len(report.errors) == 0
+
+
+async def test_fid_a_market_listed_but_rejected_is_not_refetched() -> None:
+    def break_listed(listings: Listings) -> Listings:
+        pages = {k: dict(v) for k, v in listings.items()}
+        text = pages[NBA_TAG][None]
+        data = cast("dict[str, Any]", json.loads(text))
+        hits = 0
+        for event in data["events"]:
+            for market in event["markets"]:
+                if market["id"] == "7086116":
+                    del market["conditionId"]
+                    hits += 1
+        assert hits == 1
+        pages[NBA_TAG][None] = json.dumps(data)
+        return pages
+
+    baseline, _, _, _ = _make()
+    base_report = await baseline.poll()
+    obs = _by_id_obs("7086116")
+    track = synthetic_track("7086116", state=S.WATCHING, kickoff=obs.info.game_start_at).model_copy(
+        update={"info": obs.info}
+    )
+    service, source, _, _ = _make(
+        state=state_of(track), markets_text=_by_id_text(), listings_edit=break_listed
+    )
+    report = await service.poll()
+    assert report.rejected["missing_field"] == base_report.rejected["missing_field"] + 1
+    asked = {i for c in source.of_kind("get_markets") for i in c.market_ids}
+    assert "7086116" not in asked
+    assert len(report.errors) == 0
+
+
+async def test_fid_a_get_markets_gamma_error_is_one_error_per_batch_with_clock_only_steps() -> None:
+    service, _, bus, _ = _make(
+        state=state_of(_ghost("nba-ghost-1"), _ghost("nba-ghost-2")),
+        markets_error=GammaError("scripted by-id failure"),
+    )
+    report = await service.poll()
+    assert len(report.errors) == 1
+    assert _clock_only(bus, "nba-ghost-1") and _clock_only(bus, "nba-ghost-2")
+
+
+async def test_fid_get_markets_errors_are_counted_per_batch() -> None:
+    far = NOW + timedelta(days=3)
+    tracks = [
+        synthetic_track(f"tracked-{i:03d}", state=S.DISCOVERED, kickoff=far) for i in range(150)
+    ]
+    service, _, _, _ = _make(
+        state=state_of(*tracks), markets_error=GammaError("scripted by-id failure")
+    )
+    report = await service.poll()
+    assert len(report.errors) == 2
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["[]", '{"error":"bad id","type":"validation"}', "not json", '{"markets": null}'],
+)
+async def test_fid_an_unparseable_by_id_body_is_one_error_and_clock_only_steps(body: str) -> None:
+    service, _, bus, _ = _make(state=state_of(_ghost()), markets_text=body)
+    report = await service.poll()
+    assert len(report.errors) == 1
+    assert _clock_only(bus, "nba-ghost-1")
+
+
+async def test_fid_an_id_that_was_not_asked_for_is_ignored() -> None:
+    # 7008995 is neither tracked nor asked for, so it creates no track and no discovery.
+    service, _, bus, _ = _make(state=state_of(_ghost()), markets_text=_by_id_text())
+    report = await service.poll()
+    assert len(report.errors) == 0
+    assert not [e for e in bus.events if market_id_of(e) == "7008995"]
+    assert _clock_only(bus, "nba-ghost-1")
+
+
+async def test_fid_an_id_that_was_not_asked_for_is_ignored_even_if_tracked_as_resolved() -> None:
+    done = synthetic_track("7008995", state=S.RESOLVED, kickoff=NOW - timedelta(days=3))
+    service, _, bus, _ = _make(state=state_of(done, _ghost()), markets_text=_by_id_text())
+    await service.poll()
+    assert not [e for e in bus.events if market_id_of(e) == "7008995"]
+
+
+@pytest.mark.parametrize("final_first", [True, False], ids=["final-first", "open-first"])
+async def test_fid_a_duplicate_id_in_the_response_first_one_wins(final_first: bool) -> None:
+    final, open_ = _final("dup-1"), _twin("dup-1")
+    markets = (final, open_) if final_first else (open_, final)
+    track = _twin_track("dup-1", open_, state=S.WATCHING if not final_first else S.IN_PLAY, shift=1)
+    service, _, bus, _ = _make(state=state_of(track), markets_text=_body(*markets))
+    await service.poll()
+    events = _lifecycle_of(bus, "dup-1")
+    if final_first:
+        assert [e.payload.to_state for e in events] == [S.RESOLVED]
+    else:
+        assert [e.payload.reason for e in events] == [KICKOFF_CHANGED]
+        assert not [e for e in events if e.payload.to_state is S.RESOLVED]
+
+
+async def test_fid_a_by_id_market_the_mapper_rejects_is_counted_and_clock_only() -> None:
+    good = _twin("rej-1")
+    track = _twin_track("rej-1", good, state=S.WATCHING)
+    track = track.model_copy(update={"game_start_at": NOW + timedelta(hours=6)})
+    broken = dict(good)
+    del broken["conditionId"]
+    base, _, _, _ = _make(state=state_of(track))
+    base_report = await base.poll()
+    service, _, bus, _ = _make(state=state_of(track), markets_text=_body(broken))
+    report = await service.poll()
+    assert report.rejected["missing_field"] == base_report.rejected["missing_field"] + 1
+    assert len(report.errors) == 0
+    assert _clock_only(bus, "rej-1")
+
+
+async def test_fid_an_unparseable_kickoff_of_a_refetched_market_is_counted() -> None:
+    bad = _twin("kick-1", gameStartTime="tomorrow evening")
+    track = _twin_track("kick-1", _twin("kick-1"), state=S.WATCHING)
+    base, _, _, _ = _make(state=state_of(track))
+    base_report = await base.poll()
+    service, _, _, _ = _make(state=state_of(track), markets_text=_body(bad))
+    report = await service.poll()
+    assert report.warnings[UNPARSEABLE_KICKOFF] == base_report.warnings[UNPARSEABLE_KICKOFF] + 1
+
+
+async def test_fid_markets_seen_excludes_refetched_markets() -> None:
+    base, _, _, _ = _make()
+    base_report = await base.poll()
+    final = _final("seen-1")
+    track = _twin_track("seen-1", final, state=S.IN_PLAY)
+    service, _, bus, _ = _make(state=state_of(track), markets_text=_body(final))
+    report = await service.poll()
+    assert [e.payload.to_state for e in _lifecycle_of(bus, "seen-1")] == [S.RESOLVED]
+    assert report.markets_seen == base_report.markets_seen
+
+
+# --- OD18: staleness timeout (poll only) ------------------------------------------------------
+# Interface: ``lifecycle.STALE_UNOBSERVED``; ``DiscoveryConfig.stale_after`` (24h); the service
+# tells ``step`` a market is unobservable (``step(..., unobservable=True)``) when it was missing
+# from the listing and its re-fetch omitted it, rejected it or skipped it (league unconfigured).
+
+STALE = timedelta(hours=24)
+KICK = NOW
+STALE_UNOBSERVED = "stale_unobserved"  # literal on purpose: a missing constant fails one test
+
+
+def _stale_track(
+    market_id: str = "nba-stale-1",
+    *,
+    state: LifecycleState = S.IN_PLAY,
+    kickoff: datetime | None = KICK,
+) -> Track:
+    return synthetic_track(market_id, state=state, kickoff=kickoff)
+
+
+def _resolved_events(bus: RecordingBus, market_id: str) -> list[MarketLifecycleChanged]:
+    return [e for e in _lifecycle_of(bus, market_id) if e.payload.to_state is S.RESOLVED]
+
+
+def _assert_stale_resolved(bus: RecordingBus, market_id: str) -> None:
+    resolved = _resolved_events(bus, market_id)
+    assert len(resolved) == 1
+    p = resolved[0].payload
+    assert p.from_state is S.IN_PLAY
+    assert p.resolution_kind is ResolutionKind.UNKNOWN
+    assert p.reason == STALE_UNOBSERVED
+    assert p.accepting_orders is False
+    assert p.winning_token_id is None and p.winning_outcome is None
+    assert p.raw is None
+
+
+async def test_od18_an_in_play_track_omitted_by_the_refetch_is_stale_resolved_at_24h() -> None:
+    service, _, bus, clock = _make(state=state_of(_stale_track()))
+    clock.set(KICK + STALE)
+    report = await service.poll()
+    assert len(report.errors) == 0
+    _assert_stale_resolved(bus, "nba-stale-1")
+
+
+async def test_od18_one_minute_before_24h_there_is_no_resolution() -> None:
+    service, _, bus, clock = _make(state=state_of(_stale_track()))
+    clock.set(KICK + STALE - timedelta(minutes=1))
+    await service.poll()
+    assert _resolved_events(bus, "nba-stale-1") == []
+    assert all(e.payload.raw is None for e in _lifecycle_of(bus, "nba-stale-1"))
+
+
+async def test_od18_a_mapper_rejected_refetch_past_24h_is_stale_resolved() -> None:
+    good = _twin("rej-stale-1")
+    track = _twin_track("rej-stale-1", good, state=S.IN_PLAY)
+    broken = dict(good)
+    del broken["conditionId"]
+    service, _, bus, clock = _make(state=state_of(track), markets_text=_body(broken))
+    clock.set(cast("Any", track.game_start_at) + STALE)
+    report = await service.poll()
+    assert report.rejected["missing_field"] >= 1
+    _assert_stale_resolved(bus, "rej-stale-1")
+
+
+@pytest.mark.parametrize("league", [None, "xyz"], ids=["no-league", "league-not-configured"])
+async def test_od18_an_unconfigured_league_market_past_24h_is_stale_resolved(
+    league: str | None,
+) -> None:
+    odd = _stale_track("odd-stale-1")
+    odd = odd.model_copy(update={"info": odd.info.model_copy(update={"league": league})})
+    service, source, bus, clock = _make(state=state_of(odd))
+    clock.set(KICK + STALE)
+    await service.poll()
+    assert "odd-stale-1" not in {i for c in source.of_kind("get_markets") for i in c.market_ids}
+    _assert_stale_resolved(bus, "odd-stale-1")
+
+
+@pytest.mark.parametrize(
+    "kind", ["gamma-error", "unparseable-list", "unparseable-error-body", "truncated"]
+)
+async def test_od18_a_failed_unparseable_or_truncated_refetch_never_stale_resolves(
+    kind: str,
+) -> None:
+    kwargs: dict[str, Any] = {}
+    if kind == "gamma-error":
+        kwargs["markets_error"] = GammaError("scripted by-id failure")
+    elif kind == "unparseable-list":
+        kwargs["markets_text"] = "[]"
+    elif kind == "unparseable-error-body":
+        kwargs["markets_text"] = '{"error":"bad","type":"validation"}'
+    else:
+        kwargs["markets_text"] = _body(next_cursor="more")
+    service, _, bus, clock = _make(state=state_of(_stale_track()), **kwargs)
+    clock.set(KICK + 5 * STALE)
+    report = await service.poll()
+    assert len(report.errors) == 1
+    assert _resolved_events(bus, "nba-stale-1") == []
+
+
+async def test_od18_a_market_present_in_the_refetch_past_24h_is_never_stale_resolved() -> None:
+    open_ = _twin("present-1")
+    track = _twin_track("present-1", open_, state=S.IN_PLAY)
+    service, _, bus, clock = _make(state=state_of(track), markets_text=_body(open_))
+    clock.set(cast("Any", track.game_start_at) + 5 * STALE)
+    await service.poll()
+    assert _resolved_events(bus, "present-1") == []
+
+
+async def test_od18_a_market_present_in_the_listing_past_24h_is_never_stale_resolved() -> None:
+    obs = _by_id_obs("7086116")  # 7086116 is in the open NBA listing
+    track = synthetic_track("7086116", state=S.IN_PLAY, kickoff=obs.info.game_start_at).model_copy(
+        update={"info": obs.info}
+    )
+    service, source, bus, clock = _make(state=state_of(track))
+    assert obs.info.game_start_at is not None
+    clock.set(obs.info.game_start_at + 5 * STALE)
+    await service.poll()
+    assert _resolved_events(bus, "7086116") == []
+    assert "7086116" not in {i for c in source.of_kind("get_markets") for i in c.market_ids}
+
+
+async def test_od18_a_track_without_a_kickoff_is_never_stale_resolved() -> None:
+    service, _, bus, clock = _make(state=state_of(_stale_track(kickoff=None)))
+    clock.set(KICK + 30 * STALE)
+    await service.poll()
+    assert _resolved_events(bus, "nba-stale-1") == []
+
+
+@pytest.mark.parametrize("state", [S.WATCHING, S.ENTRY_WINDOW])
+async def test_od18_a_track_that_is_not_in_play_is_never_stale_resolved(state: S) -> None:
+    service, _, bus, clock = _make(state=state_of(_stale_track(state=state)))
+    clock.set(KICK + STALE)
+    await service.poll()
+    assert _resolved_events(bus, "nba-stale-1") == []
+
+
+async def test_od18_evaluate_never_stale_resolves() -> None:
+    service, source, bus, clock = _make(state=state_of(_stale_track()))
+    clock.set(KICK + 2 * STALE)
+    await service.evaluate()
+    assert _resolved_events(bus, "nba-stale-1") == []
+    assert source.calls == []
+
+
+async def test_od18_after_a_stale_resolution_a_restart_and_a_later_poll_publish_nothing() -> None:
+    def drop_listed(listings: Listings) -> Listings:
+        pages = {k: dict(v) for k, v in listings.items()}
+        data = cast("dict[str, Any]", json.loads(pages[NBA_TAG][None]))
+        for event in data["events"]:
+            event["markets"] = [m for m in event["markets"] if m["id"] != "7086116"]
+        pages[NBA_TAG][None] = json.dumps(data)
+        return pages
+
+    kickoff = datetime(2026, 12, 1, tzinfo=UTC)  # gameStartTime of 7086116
+    first, _, bus1, _ = _make()
+    await first.poll()
+    assert [
+        e
+        for e in bus1.events
+        if isinstance(e, MarketDiscovered) and e.payload.market.market_id == "7086116"
+    ]
+    state1, _ = rehydrate(bus1.events)
+
+    bus2 = RecordingBus()
+    second, _, _, clock2 = _make(state=state1, bus=bus2, listings_edit=drop_listed)
+    clock2.set(kickoff + timedelta(hours=1))
+    await second.poll()  # clock-only: now in play
+    clock2.set(kickoff + STALE)
+    await second.poll()
+    _assert_stale_resolved(bus2, "7086116")
+
+    state2, _ = rehydrate([*bus1.events, *bus2.events])
+    bus3 = RecordingBus()
+    third, source3, _, clock3 = _make(state=state2, bus=bus3, listings_edit=drop_listed)
+    clock3.set(kickoff + 2 * STALE)
+    await third.poll()
+    assert [e for e in bus3.events if market_id_of(e) == "7086116"] == []
+    assert "7086116" not in {i for c in source3.of_kind("get_markets") for i in c.market_ids}
+
+
+# --- OD18b and OD18c ----------------------------------------------------------------------------
+
+NARROWED = DiscoveryConfig(market_types=frozenset({"moneyline", "totals"}))  # no spreads
+LISTED_SPREADS_ID = "7429582"  # nba-lal-mem-2026-11-29, in events_nba_p1.json, kickoff 21:00Z
+
+
+def _listed_spreads_track() -> Track:
+    event, market = next(
+        (e, m)
+        for e in cast(
+            "list[dict[str, Any]]", json.loads(read_fixture("events_nba_p1.json"))["events"]
+        )
+        for m in e["markets"]
+        if m["id"] == LISTED_SPREADS_ID
+    )
+    obs = map_market(market, event=event, league=NBA_REF, cfg=CFG)
+    assert isinstance(obs, MarketObservation)
+    return synthetic_track(
+        LISTED_SPREADS_ID, state=S.IN_PLAY, kickoff=obs.info.game_start_at
+    ).model_copy(update={"info": obs.info})
+
+
+async def test_od18b_a_listed_market_rejected_as_type_excluded_is_stale_resolved_at_24h() -> None:
+    track = _listed_spreads_track()
+    assert track.game_start_at is not None
+    service, source, bus, clock = _make(cfg=NARROWED, state=state_of(track))
+    clock.set(track.game_start_at + STALE - timedelta(microseconds=1))
+    report = await service.poll()
+    assert report.rejected["market_type_excluded"] >= 1
+    assert _resolved_events(bus, LISTED_SPREADS_ID) == []  # one microsecond early
+    clock.set(track.game_start_at + STALE)
+    await service.poll()
+    _assert_stale_resolved(bus, LISTED_SPREADS_ID)
+    assert LISTED_SPREADS_ID not in {i for c in source.of_kind("get_markets") for i in c.market_ids}
+
+
+async def test_od18b_only_market_type_excluded_counts_a_missing_field_rejection_does_not() -> None:
+    def break_listed(listings: Listings) -> Listings:
+        pages = {k: dict(v) for k, v in listings.items()}
+        data = cast("dict[str, Any]", json.loads(pages[NBA_TAG][None]))
+        for event in data["events"]:
+            for market in event["markets"]:
+                if market["id"] == "7086116":
+                    del market["conditionId"]
+        pages[NBA_TAG][None] = json.dumps(data)
+        return pages
+
+    obs = _by_id_obs("7086116")
+    track = synthetic_track("7086116", state=S.IN_PLAY, kickoff=obs.info.game_start_at).model_copy(
+        update={"info": obs.info}
+    )
+    assert obs.info.game_start_at is not None
+    service, _, bus, clock = _make(state=state_of(track), listings_edit=break_listed)
+    clock.set(obs.info.game_start_at + 5 * STALE)
+    report = await service.poll()
+    assert report.rejected["missing_field"] >= 1
+    assert _resolved_events(bus, "7086116") == []
+
+
+async def test_od18c_a_closed_pending_market_omitted_by_the_refetch_is_not_stale_resolved() -> None:
+    closed_at = KICK + timedelta(hours=1)
+    pending = _stale_track().model_copy(
+        update={"closed_since": closed_at, "accepting_orders": False}
+    )
+    service, _, bus, clock = _make(state=state_of(pending))
+    clock.set(KICK + STALE + timedelta(minutes=30))  # past kickoff + 24h, before closed + 24h
+    await service.poll()
+    assert _resolved_events(bus, "nba-stale-1") == []
+    clock.set(closed_at + timedelta(hours=24))  # default resolution_timeout is 24h
+    await service.poll()
+    resolved = _resolved_events(bus, "nba-stale-1")
+    assert len(resolved) == 1
+    assert resolved[0].payload.reason == "resolution_timeout"
+    assert resolved[0].payload.resolution_kind is ResolutionKind.UNKNOWN
 
 
 async def test_s12_c8_150_missing_tracked_markets_are_refetched_in_batches_of_100_and_50() -> None:

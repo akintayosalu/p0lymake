@@ -24,17 +24,33 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 from polymake.contracts.bus import BusClosedError, EventBus
 from polymake.contracts.clock import Clock
 from polymake.discovery.config import DiscoveryConfig
 from polymake.discovery.emit import build_events
 from polymake.discovery.gamma_client import MAX_MARKET_IDS, GammaError, GammaSource
-from polymake.discovery.gamma_parse import GammaParseError, parse_page, parse_sports
+from polymake.discovery.gamma_parse import (
+    GammaParseError,
+    parse_markets_body,
+    parse_page,
+    parse_sports,
+)
 from polymake.discovery.lifecycle import WARN_UNPARSEABLE_KICKOFF, StepResult, step
-from polymake.discovery.mapping import extract_observations
-from polymake.discovery.model import DiscoveryState, LeagueRef, MarketObservation, Track
+from polymake.discovery.mapping import (
+    UNPARSEABLE_KICKOFF,
+    extract_observations,
+    gamma_id_str,
+    map_by_id_market,
+)
+from polymake.discovery.model import (
+    DiscoveryState,
+    LeagueRef,
+    MarketObservation,
+    Rejected,
+    Track,
+)
 from polymake.discovery.rehydrate import rehydrate
 from polymake.discovery.schedule import next_boundary
 from polymake.events.base import EventBase
@@ -46,6 +62,9 @@ logger = logging.getLogger(__name__)
 
 WARN_NON_OBJECT_EVENT = "non_object_event"
 """A listing page held an ``events`` entry that was not a JSON object (dropped)."""
+
+WARN_REFETCH_LEAGUE_UNCONFIGURED = "refetch_league_unconfigured"
+"""A tracked market missing from the listing has no configured league, so it is not re-fetched."""
 
 Sleep = Callable[[float], Awaitable[None]]
 
@@ -125,6 +144,19 @@ class _Listing:
 
     observations: dict[str, MarketObservation]
     failed_leagues: frozenset[str]
+    seen_ids: frozenset[str] = frozenset()
+    """Every market id in the listings, mapped or rejected: none of them is re-fetched."""
+    type_excluded_ids: frozenset[str] = frozenset()
+    """Listed ids rejected as ``market_type_excluded``: unobservable for OD18 (OD18b)."""
+
+
+@dataclass(frozen=True)
+class _Refetch:
+    """The outcome of re-fetching the tracked markets the listing did not return."""
+
+    observations: dict[str, MarketObservation]
+    unobservable: frozenset[str]
+    """Tracked markets this poll could not observe at all (OD18)."""
 
 
 class DiscoveryService:
@@ -300,8 +332,12 @@ class DiscoveryService:
                 work = self._clock_only_work(now)
             else:
                 listing = await self._list_leagues(leagues, now=now, tally=tally)
-                await self._refetch_missing(listing, tally=tally)
-                work = self._poll_work(listing, now=now)
+                refetch = await self._refetch_missing(listing, leagues=leagues, tally=tally)
+                work = self._poll_work(
+                    {**listing.observations, **refetch.observations},
+                    unobservable=refetch.unobservable,
+                    now=now,
+                )
             await self._publish(work, now=now, tally=tally)
             return tally.freeze()
 
@@ -353,6 +389,8 @@ class DiscoveryService:
         end_date_max = now + self._cfg.horizon + self._cfg.listing_end_slack
         observations: dict[str, MarketObservation] = {}
         failed: set[str] = set()
+        seen: set[str] = set()
+        type_excluded: set[str] = set()
         for league in leagues:
             try:
                 items = await self._list_league(league, end_date_max=end_date_max, tally=tally)
@@ -363,13 +401,20 @@ class DiscoveryService:
                 failed.add(league.code)
                 continue
             # One call over every page of the league, so duplicates dedup across pages.
+            seen.update(_listed_ids(items))
             extracted = extract_observations(items, league=league, cfg=self._cfg)
             tally.rejected.update(extracted.rejected)
+            type_excluded.update(extracted.type_excluded_ids)
             tally.warnings.update(extracted.warnings)
             for obs in extracted.observations:
                 observations.setdefault(obs.info.market_id, obs)
         tally.markets_seen = len(observations)
-        return _Listing(observations=observations, failed_leagues=frozenset(failed))
+        return _Listing(
+            observations=observations,
+            failed_leagues=frozenset(failed),
+            seen_ids=frozenset(seen),
+            type_excluded_ids=frozenset(type_excluded - observations.keys()),
+        )
 
     async def _list_league(
         self, league: LeagueRef, *, end_date_max: datetime, tally: _Tally
@@ -400,38 +445,108 @@ class DiscoveryService:
                 return items
             cursor = page.next_cursor
 
-    async def _refetch_missing(self, listing: _Listing, *, tally: _Tally) -> None:
-        """Re-fetch tracked, non-resolved markets the listing did not return.
+    async def _refetch_missing(
+        self, listing: _Listing, *, leagues: Sequence[LeagueRef], tally: _Tally
+    ) -> _Refetch:
+        """Re-fetch tracked, non-resolved markets the listing did not return (F-ID, R5).
 
-        F-ID (the by-id response shape) is unsettled, so the response is not
-        parsed yet: these markets get clock-only steps (plan R5). Markets of a
-        league whose listing failed are not re-fetched.
+        Each returned market is mapped with its parent ``events[0]`` and the tracked
+        market's league. Markets that cannot be observed get clock-only steps: ids Gamma
+        omits (unknown, no error), markets the mapper rejects, markets of an unconfigured
+        league (not fetched; counted in ``refetch_league_unconfigured``), and every market
+        of a batch whose fetch or body fails (one error per batch). A truncated page
+        (``next_cursor`` set) adds one error; its returned markets are still observed.
+        Ids that come back unasked are ignored. Markets seen in the listing (mapped or
+        rejected) and markets of a league whose listing failed are not re-fetched.
+
+        ``unobservable`` (OD18) holds the omitted, rejected and unconfigured-league
+        markets, and tracked markets the listing rejected as ``market_type_excluded``
+        (OD18b); a failed, unparseable or truncated batch adds none of its markets.
         """
-        missing = sorted(
-            mid
-            for mid, track in self._tracks.items()
-            if track.state is not LifecycleState.RESOLVED
-            and mid not in listing.observations
-            and track.info.league not in listing.failed_leagues
-        )
+        refs = {league.code: league for league in leagues}
+        missing: list[str] = []
+        unobservable: set[str] = set()
+        for mid, track in sorted(self._tracks.items()):
+            if track.state is LifecycleState.RESOLVED:
+                continue
+            if mid in listing.seen_ids:
+                if mid in listing.type_excluded_ids:
+                    unobservable.add(mid)
+                continue
+            if track.info.league is None or track.info.league not in refs:
+                tally.warnings[WARN_REFETCH_LEAGUE_UNCONFIGURED] += 1
+                unobservable.add(mid)
+                continue
+            if track.info.league in listing.failed_leagues:
+                continue
+            missing.append(mid)
+        observations: dict[str, MarketObservation] = {}
         for start in range(0, len(missing), MAX_MARKET_IDS):
             batch = missing[start : start + MAX_MARKET_IDS]
             tally.gamma_calls += 1
             try:
-                await self._source.get_markets(market_ids=batch)
-            except GammaError as exc:
+                response = await self._source.get_markets(market_ids=batch)
+                page = parse_markets_body(response.text)
+            except (GammaError, GammaParseError) as exc:
                 message = f"re-fetch of {len(batch)} tracked markets failed: {exc}"
                 logger.warning("discovery: %s", message)
                 tally.error(message)
-            # TODO(F-ID): parse the by-id body into observations once spike run 2
-            # settles its envelope (S12 criterion 7).
+                continue
+            asked = set(batch)
+            for market in page.items:
+                obs = self._map_refetched(market, asked=asked, refs=refs, tally=tally)
+                if obs is not None:
+                    observations.setdefault(obs.info.market_id, obs)
+            if page.next_cursor is not None:
+                message = (
+                    f"re-fetch of {len(batch)} tracked markets returned a truncated page "
+                    f"({len(page.items)} markets and a next_cursor)"
+                )
+                logger.warning("discovery: %s", message)
+                tally.error(message)
+                continue
+            unobservable.update(mid for mid in batch if mid not in observations)
+        return _Refetch(observations=observations, unobservable=frozenset(unobservable))
 
-    def _poll_work(self, listing: _Listing, *, now: datetime) -> list[_Work]:
-        ids = set(listing.observations) | {
+    def _map_refetched(
+        self,
+        market: Mapping[str, Any],
+        *,
+        asked: Collection[str],
+        refs: Mapping[str, LeagueRef],
+        tally: _Tally,
+    ) -> MarketObservation | None:
+        """The observation of one re-fetched market, or ``None`` if it is not usable."""
+        market_id = gamma_id_str(market.get("id"))
+        if market_id is None or market_id not in asked:
+            return None
+        track = self._tracks.get(market_id)
+        league = refs.get(track.info.league or "") if track is not None else None
+        if league is None:
+            return None
+        result = map_by_id_market(market, league=league, cfg=self._cfg)
+        if isinstance(result, Rejected):
+            tally.rejected[result.reason] += 1
+            return None
+        if result.kickoff_unparseable:
+            # ``_publish`` leaves this warning to the mapper's caller.
+            tally.warnings[UNPARSEABLE_KICKOFF] += 1
+        return result
+
+    def _poll_work(
+        self,
+        observations: Mapping[str, MarketObservation],
+        *,
+        unobservable: Collection[str],
+        now: datetime,
+    ) -> list[_Work]:
+        ids = set(observations) | {
             mid for mid, t in self._tracks.items() if t.state is not LifecycleState.RESOLVED
         }
         return self._step_all(
-            ((mid, self._tracks.get(mid), listing.observations.get(mid)) for mid in ids), now=now
+            ((mid, self._tracks.get(mid), observations.get(mid)) for mid in ids),
+            now=now,
+            unobservable=unobservable,
         )
 
     def _clock_only_work(
@@ -451,10 +566,25 @@ class DiscoveryService:
         markets: Iterable[tuple[str, Track | None, MarketObservation | None]],
         *,
         now: datetime,
+        unobservable: Collection[str] = frozenset(),
     ) -> list[_Work]:
-        """Step every market, then order by (kickoff, market_id), unknown kickoffs last."""
+        """Step every market, then order by (kickoff, market_id), unknown kickoffs last.
+
+        A market in ``unobservable`` (poll only, OD18) has no observation by construction.
+        """
         work = [
-            _Work(mid, track, obs, step(track, obs, now=now, cfg=self._cfg))
+            _Work(
+                mid,
+                track,
+                obs,
+                step(
+                    track,
+                    obs,
+                    now=now,
+                    cfg=self._cfg,
+                    unobservable=obs is None and mid in unobservable,
+                ),
+            )
             for mid, track, obs in markets
         ]
         work.sort(key=_order_key)
@@ -485,6 +615,21 @@ class DiscoveryService:
                 await self._bus.publish(event)
                 tally.events_published += 1
                 self._tracks[item.market_id] = _committed(item, events, index)
+
+
+def _listed_ids(event_items: Iterable[Mapping[str, Any]]) -> set[str]:
+    """Every market id in a league's listing, whether the mapper accepts it or not."""
+    ids: set[str] = set()
+    for event in event_items:
+        markets = event.get("markets")
+        if not isinstance(markets, list):
+            continue
+        for market in cast("list[object]", markets):
+            if isinstance(market, dict):
+                mid = gamma_id_str(cast("dict[str, Any]", market).get("id"))
+                if mid is not None:
+                    ids.add(mid)
+    return ids
 
 
 def _order_key(item: _Work) -> tuple[bool, datetime, str]:

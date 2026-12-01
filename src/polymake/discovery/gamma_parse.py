@@ -19,10 +19,13 @@ from typing import Any, cast
 
 __all__ = [
     "GammaParseError",
+    "MarketsPage",
     "Page",
     "parse_decimal_str",
     "parse_json_list",
     "parse_kickoff",
+    "parse_markets_body",
+    "parse_markets_page",
     "parse_page",
     "parse_sports",
 ]
@@ -129,6 +132,48 @@ def parse_page(text: str) -> Page:
     if cursor is not None and not isinstance(cursor, str):
         raise GammaParseError(f"page: 'next_cursor' is not a string: {type(cursor).__name__}")
     return Page(items=tuple(items), next_cursor=cursor or None, skipped=skipped)
+
+
+@dataclass(frozen=True, slots=True)
+class MarketsPage:
+    """One by-id page (F-ID): its markets and the cursor Gamma gave, if any."""
+
+    items: tuple[Mapping[str, Any], ...]
+    next_cursor: str | None
+    """Set only when the asked ids exceed ``limit``: the page is truncated."""
+
+
+def parse_markets_body(text: str) -> MarketsPage:
+    """Parse a by-id body of ``GET /markets/keyset`` (F-ID, settled by spike run 2).
+
+    The body is ``{"markets": [...], "next_cursor": ...}``. The object items of
+    ``markets`` are returned in order; non-object items are dropped. An absent, ``null``
+    or ``""`` cursor gives ``next_cursor=None``. Anything else (a bare list, a missing or
+    non-list ``markets``, a non-string cursor, an error body, invalid JSON) raises
+    ``GammaParseError``.
+    """
+    data = _loads(text, "markets page")
+    if not isinstance(data, dict):
+        raise GammaParseError(f"markets page: expected an object, got {type(data).__name__}")
+    body = cast("dict[str, object]", data)
+    markets = body.get("markets")
+    if not isinstance(markets, list):
+        raise GammaParseError("markets page: 'markets' is missing or not a list")
+    items = cast("list[object]", markets)
+    cursor = body.get("next_cursor")
+    if cursor is not None and not isinstance(cursor, str):
+        raise GammaParseError(
+            f"markets page: 'next_cursor' is not a string: {type(cursor).__name__}"
+        )
+    return MarketsPage(
+        items=tuple(cast("dict[str, Any]", item) for item in items if isinstance(item, dict)),
+        next_cursor=cursor or None,
+    )
+
+
+def parse_markets_page(text: str) -> tuple[Mapping[str, Any], ...]:
+    """The markets of a by-id body (see ``parse_markets_body``), ignoring ``next_cursor``."""
+    return parse_markets_body(text).items
 
 
 def parse_sports(text: str) -> Mapping[str, int]:

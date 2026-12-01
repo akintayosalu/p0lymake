@@ -1,6 +1,6 @@
 """Discovery configuration.
 
-Plan: docs/plans/phase1-discovery.md step S3 (decisions OD1 to OD5, OD7, OD9, OD10).
+Plan: docs/plans/phase1-discovery.md step S3 (decisions OD1 to OD5, OD7, OD9, OD10, OD18).
 No environment variables are read here.
 """
 
@@ -60,8 +60,11 @@ class DiscoveryConfig(BaseModel):
     """OD5."""
     poll_interval: timedelta = timedelta(hours=1)
     """OD4."""
-    resolution_timeout: timedelta = timedelta(days=7)
-    """OD7."""
+    resolution_timeout: timedelta = timedelta(hours=24)
+    """OD7; the default is 24 h (OD18c): a closed market whose prices have not settled
+    within a day of closing resolves ``UNKNOWN``."""
+    stale_after: timedelta = timedelta(hours=24)
+    """OD18: an unobservable ``IN_PLAY`` market resolves ``UNKNOWN`` this long after kickoff."""
     rehydrate_lookback: timedelta = timedelta(days=30)
     """OD10."""
     listing_end_slack: timedelta = timedelta(days=1)
@@ -100,6 +103,8 @@ def _config_problems(c: DiscoveryConfig) -> list[str]:
         problems.append(f"poll_interval must be >= {MIN_POLL_INTERVAL}")
     if c.resolution_timeout <= zero:
         problems.append("resolution_timeout must be > 0")
+    if c.stale_after <= zero:
+        problems.append("stale_after must be > 0")
     if c.listing_end_slack < zero:
         problems.append("listing_end_slack must be >= 0")
     if c.rehydrate_lookback < c.horizon + c.resolution_timeout:
