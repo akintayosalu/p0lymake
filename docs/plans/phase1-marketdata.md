@@ -153,38 +153,47 @@ No new `contracts/` Protocol is needed. `WsTransport` is used only inside `marke
 
 ```python
 class FeedName(StrEnum):
-    CLOB_MARKET = "clob_market"          # later feeds (sports WS) add members
+    CLOB_MARKET = "clob_market"  # later feeds (sports WS) add members
 
 
 class FeedStatusKind(StrEnum):
-    STARTED = "started"                  # a market-data run began (run_id is new)
-    CONNECTED = "connected"              # connection open; token_ids = everything it subscribes on connect
-    SUBSCRIBED = "subscribed"            # tokens added mid-stream on an open connection
-    RESYNC_REQUESTED = "resync_requested"  # tokens declared untrusted; a fresh snapshot is requested
-    UNSUBSCRIBED = "unsubscribed"        # tokens removed (lifecycle or scope)
-    DISCONNECTED = "disconnected"        # connection lost or closed; all its tokens are in a gap
-    STOPPED = "stopped"                  # the run ended cleanly
+    STARTED = "started"  # a market-data run began (run_id is new)
+    CONNECTED = "connected"  # connection open; token_ids = everything it subscribes on connect
+    SUBSCRIBED = "subscribed"  # tokens added mid-stream on an open connection
+    RESYNC_REQUESTED = (
+        "resync_requested"  # tokens declared untrusted; a fresh snapshot is requested
+    )
+    UNSUBSCRIBED = "unsubscribed"  # tokens removed (lifecycle or scope)
+    DISCONNECTED = "disconnected"  # connection lost or closed; all its tokens are in a gap
+    STOPPED = "stopped"  # the run ended cleanly
 
 
 class FeedReason(StrEnum):
     # DISCONNECTED
-    SERVER_CLOSE = "server_close"; CLIENT_CLOSE = "client_close"; ERROR = "error"
-    PING_TIMEOUT = "ping_timeout"; SHUTDOWN = "shutdown"
+    SERVER_CLOSE = "server_close"
+    CLIENT_CLOSE = "client_close"
+    ERROR = "error"
+    PING_TIMEOUT = "ping_timeout"
+    SHUTDOWN = "shutdown"
     # RESYNC_REQUESTED
-    BBO_MISMATCH = "bbo_mismatch"; CROSSED_BOOK = "crossed_book"; PARSE_ERROR = "parse_error"
-    BACKPRESSURE = "backpressure"; SNAPSHOT_TIMEOUT = "snapshot_timeout"
+    BBO_MISMATCH = "bbo_mismatch"
+    CROSSED_BOOK = "crossed_book"
+    PARSE_ERROR = "parse_error"
+    BACKPRESSURE = "backpressure"
+    SNAPSHOT_TIMEOUT = "snapshot_timeout"
     # UNSUBSCRIBED
-    LIFECYCLE = "lifecycle"; SCOPE = "scope"
+    LIFECYCLE = "lifecycle"
+    SCOPE = "scope"
 
 
-class FeedStatusPayload(BaseModel):   # frozen, extra="forbid"
+class FeedStatusPayload(BaseModel):  # frozen, extra="forbid"
     feed: FeedName = FeedName.CLOB_MARKET
     run_id: UUID
     kind: FeedStatusKind
-    connection_id: str | None = None   # e.g. "s3.c2": shard 3, connection attempt 2; informational
-    token_ids: tuple[str, ...] = ()    # the per-token scope (CF1); sorted ascending, no duplicates
+    connection_id: str | None = None  # e.g. "s3.c2": shard 3, connection attempt 2; informational
+    token_ids: tuple[str, ...] = ()  # the per-token scope (CF1); sorted ascending, no duplicates
     reason: FeedReason | None = None
-    detail: str | None = None          # informational, e.g. a close code "1006"; never branched on
+    detail: str | None = None  # informational, e.g. a close code "1006"; never branched on
 
 
 class FeedStatus(EventBase):
@@ -218,8 +227,8 @@ How CF1's wording maps onto the kinds:
 class TickSizeChangedPayload(BaseModel):  # frozen, extra="forbid"
     token_id: str
     condition_id: str
-    old_tick_size: Price      # > 0 (validator)
-    new_tick_size: Price      # > 0
+    old_tick_size: Price  # > 0 (validator)
+    new_tick_size: Price  # > 0
     exchange_timestamp_ms: int | None = Field(default=None, ge=0, strict=True)
     raw: str | None = None
 
@@ -264,12 +273,12 @@ class WsClosed(Exception):
 
 class WsConnection(Protocol):
     async def send(self, text: str) -> None: ...
-    async def recv(self) -> str: ...        # raises WsClosed when the connection ends
-    async def close(self) -> None: ...      # idempotent
+    async def recv(self) -> str: ...  # raises WsClosed when the connection ends
+    async def close(self) -> None: ...  # idempotent
 
 
 class WsTransport(Protocol):
-    async def connect(self, url: str) -> WsConnection: ...   # raises OSError or WsClosed on failure
+    async def connect(self, url: str) -> WsConnection: ...  # raises OSError or WsClosed on failure
 ```
 
 - **`stats.py`:** `MarketDataStats`, plain counters:
