@@ -89,7 +89,7 @@ How the draft's labels map to the picks:
 
 ### 0.3 Carry-forward notes (binding on later plans)
 
-- **CF13, how gaps are read from the store (resolves CF1 for replay and backtest).** For a token T, within one market-data run (between a `feed.status` `STARTED` and the next `STARTED`), T's recorded book is **valid** from a `book.snapshot` for T until the first of these:
+- **CF13, how gaps are read from the store (resolves CF1 for replay and backtest).** Every `feed.status` below is one **for the same `feed`** as T's book events (`clob_market`); other feeds' statuses never affect CLOB book validity. For a token T, within one market-data run (between a `feed.status` `STARTED` and the next `STARTED` of that feed), T's recorded book is **valid** from a `book.snapshot` for T until the first of these:
   - a `feed.status` whose `token_ids` contains T and whose `kind` is `RESYNC_REQUESTED`, `UNSUBSCRIBED` or `DISCONNECTED`
   - a `feed.status` `STOPPED` or `STARTED`
   - a `local_seq` discontinuity for T: the next book event's `local_seq` is not the previous one plus 1. This catches events lost after publishing, for example `failed` or `abandoned` in the recorder (CF7).
@@ -702,6 +702,8 @@ Acceptance criteria (tokens `a` and `b` are the two `session_nba_ml.jsonl` token
 17. Over 24 simulated hours of ticks with no mismatches and no awaiting tokens, nothing is resynced (there is no periodic resync).
 18. CF13: for every published sequence in criteria 1 to 17, the S14 helper's gap rule gives "valid" from each snapshot to the next `RESYNC_REQUESTED`, `DISCONNECTED` or `UNSUBSCRIBED` for that token.
 19. Every `feed.status` built satisfies FS1 to FS5.
+20. **Empty scope publishes nothing (added 2026-11-30 after the S1 review).** `on_stop`, `on_disconnected`, `on_overflow` and any resync publish no `feed.status` when the token set they would report is empty. For example, after every token of a shard is removed (`UNSUBSCRIBED` already ended their validity), stopping or disconnecting that shard publishes nothing and raises nothing.
+21. **Parse-error tokens are cleaned (added 2026-11-30).** The asset ids taken from a `Malformed` frame are intersected with this core's current token set and de-duplicated with `tuple(sorted(set(...)))` before a `RESYNC_REQUESTED(PARSE_ERROR)`. Repeated ids give one entry. Ids this core does not hold are ignored, so another shard's tokens are never marked as in a gap. An empty result means no resync.
 
 ### S11. marketdata: connection runner (async: reader, pinger, processor, reconnect)
 Files: `src/polymake/marketdata/connection.py`, `tests/marketdata/test_connection.py`, `tests/marketdata/fakes.py` (test-only `ScriptedWsTransport`)

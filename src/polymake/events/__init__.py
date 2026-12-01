@@ -1,6 +1,13 @@
 """Typed event models shared by every component (plan section 2)."""
 
 from polymake.events.base import EventBase
+from polymake.events.feed import (
+    FeedName,
+    FeedReason,
+    FeedStatus,
+    FeedStatusKind,
+    FeedStatusPayload,
+)
 from polymake.events.market import (
     LifecyclePayload,
     MarketDiscovered,
@@ -17,6 +24,8 @@ from polymake.events.marketdata import (
     BookSnapshotPayload,
     LevelChange,
     PriceLevel,
+    TickSizeChanged,
+    TickSizeChangedPayload,
     TradeObserved,
     TradePayload,
 )
@@ -53,6 +62,11 @@ __all__ = [
     "BookSnapshotPayload",
     "Component",
     "EventBase",
+    "FeedName",
+    "FeedReason",
+    "FeedStatus",
+    "FeedStatusKind",
+    "FeedStatusPayload",
     "LevelChange",
     "LifecyclePayload",
     "LifecycleState",
@@ -68,6 +82,8 @@ __all__ = [
     "Side",
     "Size",
     "Sport",
+    "TickSizeChanged",
+    "TickSizeChangedPayload",
     "TradeObserved",
     "TradePayload",
     "UnknownEventTypeError",

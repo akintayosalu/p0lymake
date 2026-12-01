@@ -1,6 +1,7 @@
 """Event type registry and the canonical JSON codec.
 
-Plan: docs/plans/phase1-foundation.md section 2.4 (decisions O7, O10).
+Plan: docs/plans/phase1-foundation.md section 2.4 (decisions O7, O10);
+docs/plans/phase1-marketdata.md section 2.3.
 """
 
 from __future__ import annotations
@@ -13,8 +14,9 @@ from typing import Annotated, Final
 from pydantic import Field, TypeAdapter, ValidationError
 
 from polymake.events.base import EventBase
+from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
-from polymake.events.marketdata import BookDelta, BookSnapshot, TradeObserved
+from polymake.events.marketdata import BookDelta, BookSnapshot, TickSizeChanged, TradeObserved
 
 __all__ = [
     "EVENT_TYPES",
@@ -27,7 +29,13 @@ __all__ = [
 ]
 
 AnyEvent = Annotated[
-    MarketDiscovered | MarketLifecycleChanged | BookSnapshot | BookDelta | TradeObserved,
+    MarketDiscovered
+    | MarketLifecycleChanged
+    | BookSnapshot
+    | BookDelta
+    | TradeObserved
+    | FeedStatus
+    | TickSizeChanged,
     Field(discriminator="type"),
 ]
 """Discriminated union (on ``type``) of every defined event class."""
@@ -51,6 +59,8 @@ _EVENT_CLASSES: Final[tuple[type[EventBase], ...]] = (
     BookSnapshot,
     BookDelta,
     TradeObserved,
+    FeedStatus,
+    TickSizeChanged,
 )
 
 EVENT_TYPES: Final[Mapping[str, type[EventBase]]] = MappingProxyType(
@@ -58,8 +68,9 @@ EVENT_TYPES: Final[Mapping[str, type[EventBase]]] = MappingProxyType(
 )
 """Read-only map from ``type`` string to event class."""
 
-RESERVED_EVENT_TYPES: Final[frozenset[str]] = frozenset({"feed.status"})
-"""Names held for types defined by later plans (O10, CF1). Not parseable yet."""
+RESERVED_EVENT_TYPES: Final[frozenset[str]] = frozenset()
+"""Names held for types defined by later plans (O10). Empty since market-data S1 defined
+``feed.status``; reserved names are not parseable."""
 
 _ADAPTER: Final[TypeAdapter[AnyEvent]] = TypeAdapter(AnyEvent)
 

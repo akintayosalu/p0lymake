@@ -19,8 +19,9 @@ from pydantic import BaseModel, ValidationError
 
 import polymake.events as events_pkg
 from polymake.events.base import EventBase
+from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
-from polymake.events.marketdata import BookDelta, BookSnapshot, TradeObserved
+from polymake.events.marketdata import BookDelta, BookSnapshot, TickSizeChanged, TradeObserved
 from polymake.events.registry import (
     EVENT_TYPES,
     RESERVED_EVENT_TYPES,
@@ -51,6 +52,11 @@ EXPECTED_CLASS: dict[str, type[EventBase]] = {
     "book.snapshot.json": BookSnapshot,
     "book.delta.json": BookDelta,
     "trade.observed.json": TradeObserved,
+    "feed.status.started.json": FeedStatus,
+    "feed.status.connected.json": FeedStatus,
+    "feed.status.resync_requested.json": FeedStatus,
+    "feed.status.disconnected.json": FeedStatus,
+    "book.tick_size_changed.json": TickSizeChanged,
 }
 GOLDEN_NAMES = sorted(EXPECTED_CLASS)
 
@@ -90,6 +96,8 @@ def test_event_types_exact() -> None:
         "book.snapshot",
         "book.delta",
         "trade.observed",
+        "feed.status",
+        "book.tick_size_changed",
     }
 
 
@@ -100,10 +108,31 @@ def test_event_types_maps_to_classes_and_is_read_only() -> None:
         EVENT_TYPES["x"] = TradeObserved  # type: ignore[index]  # pyright: ignore
 
 
-def test_feed_status_reserved_not_defined() -> None:
-    assert "feed.status" in RESERVED_EVENT_TYPES
-    assert "feed.status" not in EVENT_TYPES
+def test_feed_status_registered_and_nothing_reserved() -> None:
+    assert not RESERVED_EVENT_TYPES
     assert isinstance(RESERVED_EVENT_TYPES, frozenset)
+    assert EVENT_TYPES["feed.status"] is FeedStatus
+    assert EVENT_TYPES["book.tick_size_changed"] is TickSizeChanged
+    assert "feed.status" not in RESERVED_EVENT_TYPES
+
+
+def test_golden_event_ids_are_unique() -> None:
+    ids = [json.loads((GOLDEN / n).read_text())["event_id"] for n in GOLDEN_NAMES]
+    assert len(set(ids)) == len(ids)
+    new = {
+        n: json.loads((GOLDEN / n).read_text())["event_id"]
+        for n in GOLDEN_NAMES
+        if n.startswith("feed.status.") or n == "book.tick_size_changed.json"
+    }
+    assert sorted(UUID(v).int for v in new.values()) == [11, 12, 13, 14, 15]
+
+
+def test_sample_stream_still_round_trips() -> None:
+    path = GOLDEN.parent / "phase1_sample_stream.jsonl"
+    lines = path.read_text().splitlines()
+    assert len(lines) == 33
+    for line in lines:
+        assert dump_event(parse_event(line)) == line
 
 
 @pytest.mark.parametrize("name", GOLDEN_NAMES)
@@ -180,10 +209,43 @@ def test_unknown_type_raises() -> None:
     assert issubclass(UnknownEventTypeError, ValueError)
 
 
-def test_reserved_feed_status_is_unknown_type() -> None:
+def test_parse_feed_status_body_returns_feed_status() -> None:
+    e = parse_event((GOLDEN / "feed.status.connected.json").read_text())
+    assert isinstance(e, FeedStatus)
+    assert e.payload.token_ids == ("tokA", "tokB")
+
+
+def test_feed_status_type_without_payload_is_validation_error_not_unknown() -> None:
     body = json.dumps({"type": "feed.status", "schema_version": 1})
-    with pytest.raises(UnknownEventTypeError):
+    with pytest.raises(ValidationError) as ei:
         parse_event(body)
+    assert not isinstance(ei.value, UnknownEventTypeError)
+
+
+def test_feed_status_schema_version_2_rejected() -> None:
+    data: dict[str, Any] = json.loads((GOLDEN / "feed.status.started.json").read_text())
+    data["schema_version"] = 2
+    with pytest.raises(ValidationError):
+        parse_event(json.dumps(data))
+
+
+def test_feed_status_unsorted_token_ids_rejected_by_parse() -> None:
+    data: dict[str, Any] = json.loads((GOLDEN / "feed.status.connected.json").read_text())
+    data["payload"]["token_ids"] = ["tokB", "tokA"]
+    with pytest.raises(ValidationError):
+        parse_event(json.dumps(data))
+
+
+def test_tick_size_json_number_rejected_by_parse() -> None:
+    data: dict[str, Any] = json.loads((GOLDEN / "book.tick_size_changed.json").read_text())
+    data["payload"]["new_tick_size"] = 0.001
+    with pytest.raises(ValidationError):
+        parse_event(json.dumps(data))
+
+
+def test_unknown_type_still_unknown() -> None:
+    with pytest.raises(UnknownEventTypeError):
+        parse_event(json.dumps({"type": "feed.statuz", "schema_version": 1}))
 
 
 def test_schema_version_2_rejected() -> None:
@@ -242,6 +304,14 @@ PUBLIC_NAMES = [
     "BookDeltaPayload",
     "TradeObserved",
     "TradePayload",
+    # market data S1
+    "FeedStatus",
+    "FeedStatusPayload",
+    "FeedStatusKind",
+    "FeedReason",
+    "FeedName",
+    "TickSizeChanged",
+    "TickSizeChangedPayload",
     # 2.4
     "AnyEvent",
     "EVENT_TYPES",
