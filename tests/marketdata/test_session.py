@@ -42,6 +42,7 @@ from polymake.marketdata.mapping import SeqCounter, map_message
 from polymake.marketdata.protocol import subscribe_frames, unsubscribe_frames
 from polymake.marketdata.session import Actions, SessionCore
 from polymake.marketdata.stats import MarketDataStats
+from tests.integration.gaps import gap_validity
 
 from ..conftest import T0, FixedClock, StepClock
 from .ws_helpers import CAVS, HEAT, lines
@@ -196,40 +197,6 @@ def statuses(actions: Actions | Iterable[EventBase]) -> list[FeedStatusPayload]:
 
 def resyncs(actions: Actions | Iterable[EventBase]) -> list[FeedStatusPayload]:
     return [p for p in statuses(actions) if p.kind is FeedStatusKind.RESYNC_REQUESTED]
-
-
-# --- CF13 gap rule (test-only; the S14 helper is not available here) ---------------------
-
-
-def gap_validity(events: Sequence[EventBase]) -> tuple[list[bool], list[str]]:
-    """Per book event: was its token inside a valid window? Plus ``local_seq`` breaks."""
-    valid: dict[str, bool] = {}
-    last: dict[str, int] = {}
-    out: list[bool] = []
-    breaks: list[str] = []
-    for ev in events:
-        if isinstance(ev, BookSnapshot | BookDelta):
-            p = ev.payload
-            prev = last.get(p.token_id)
-            if prev is not None and p.local_seq != prev + 1:
-                breaks.append(f"{p.token_id[:6]}: {prev} -> {p.local_seq}")
-                valid[p.token_id] = False
-            last[p.token_id] = p.local_seq
-            if isinstance(ev, BookSnapshot):
-                valid[p.token_id] = True
-            out.append(valid.get(p.token_id, False))
-        elif isinstance(ev, FeedStatus):
-            fp = ev.payload
-            if fp.kind in (FeedStatusKind.STARTED, FeedStatusKind.STOPPED):
-                valid = dict.fromkeys(valid, False)
-            elif fp.kind in (
-                FeedStatusKind.RESYNC_REQUESTED,
-                FeedStatusKind.UNSUBSCRIBED,
-                FeedStatusKind.DISCONNECTED,
-            ):
-                for token in fp.token_ids:
-                    valid[token] = False
-    return out, breaks
 
 
 # --- fixtures ----------------------------------------------------------------------------
