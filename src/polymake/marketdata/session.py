@@ -16,7 +16,8 @@ Every method returns ``Actions``: frames to send and events to publish, in order
   ``max_snapshot_retries`` the core returns ``Actions(fatal=...)`` from then on (MD12).
 - While disconnected every token counts as awaiting and frames are ignored; ``on_connected``
   starts every token afresh (new book, backstop, retry and parse-error counts).
-- ``stats.resyncs_by_reason`` counts once per ``RESYNC_REQUESTED`` event, not per token.
+- ``stats.resyncs_by_reason`` counts once per ``RESYNC_REQUESTED`` event, not per token;
+  ``stats.frames_by_type`` counts every parsed message by its exchange ``event_type`` (S11 c19).
 - A ``FeedStatus`` whose token set would be empty is never published (criterion 20).
 """
 
@@ -41,7 +42,19 @@ from polymake.events import (
 from polymake.events.base import EventBase
 from polymake.marketdata.book import Crossed, DriftBackstop, Mismatch, TokenBook, check, diff_levels
 from polymake.marketdata.config import MarketDataConfig
-from polymake.marketdata.frames import BookMsg, Malformed, Msg
+from polymake.marketdata.frames import (
+    BestBidAskMsg,
+    BookMsg,
+    LastTradeMsg,
+    Malformed,
+    MarketResolvedMsg,
+    Msg,
+    NewMarketMsg,
+    Pong,
+    PriceChangeMsg,
+    TickSizeMsg,
+    UnknownMsg,
+)
 from polymake.marketdata.mapping import MapResult, SeqCounter, map_message
 from polymake.marketdata.protocol import opening_frames, subscribe_frames, unsubscribe_frames
 from polymake.marketdata.stats import MarketDataStats
@@ -52,6 +65,18 @@ _log = logging.getLogger(__name__)
 
 _BOOK_EVENT_TYPES = frozenset({"book", "price_change"})
 """``Malformed`` messages of these types resync their asset ids (S10 parse errors)."""
+
+_MSG_TYPES: dict[type, str] = {
+    BookMsg: "book",
+    PriceChangeMsg: "price_change",
+    LastTradeMsg: "last_trade_price",
+    TickSizeMsg: "tick_size_change",
+    BestBidAskMsg: "best_bid_ask",
+    NewMarketMsg: "new_market",
+    MarketResolvedMsg: "market_resolved",
+    Pong: "pong",
+}
+"""The exchange ``event_type`` of each parsed message class (``frames_by_type`` keys)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +102,13 @@ class _Token:
 
 def _bump(counts: dict[str, int], key: str, n: int = 1) -> None:
     counts[key] = counts.get(key, 0) + n
+
+
+def _msg_type(msg: Msg) -> str:
+    """The ``frames_by_type`` key: the exchange ``event_type``, ``pong`` or ``malformed``."""
+    if isinstance(msg, UnknownMsg | Malformed):
+        return msg.event_type or "malformed"
+    return _MSG_TYPES[type(msg)]
 
 
 def _parse_errors(msg: Msg, result: MapResult) -> tuple[str, set[str]]:
@@ -180,6 +212,8 @@ class SessionCore:
     # --- frames -----------------------------------------------------------------------------
 
     def on_frame(self, msgs: Sequence[Msg]) -> Actions:
+        for msg in msgs:
+            _bump(self._stats.frames_by_type, _msg_type(msg))
         if self._conn_id is None:
             return Actions()
         if self._fatal is not None:
