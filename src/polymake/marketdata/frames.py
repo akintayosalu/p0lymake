@@ -1,16 +1,20 @@
 """Parsed CLOB market-channel messages (internal to ``marketdata/``).
 
-Plan: docs/plans/phase1-marketdata.md section 2.4. Types only; the parser is S4.
+Plan: docs/plans/phase1-marketdata.md section 2.4 (types, S3) and S4 (``parse_frame``).
 Decimal fields accept only ``str`` or ``Decimal``, must be finite and keep their exponent
 (O9). They are deliberately not range-checked: the parser does not range-check (S4), and the
 mapper drops out-of-range values per entry (S5).
-``raw`` is the verbatim source text of the message (CF3, MD10).
+``raw`` is the verbatim source text of the message (CF3, MD10): the whole frame for an
+object frame, and the element's exact substring for an element of an array frame.
 """
 
 from __future__ import annotations
 
+import json
+import re
+from collections.abc import Callable
 from decimal import Decimal
-from typing import Annotated, TypeAlias
+from typing import Annotated, TypeAlias, cast
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
@@ -32,6 +36,7 @@ __all__ = [
     "TickSizeMsg",
     "TimestampMs",
     "UnknownMsg",
+    "parse_frame",
 ]
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
@@ -185,3 +190,306 @@ Msg: TypeAlias = (
     | Malformed
 )
 """Every value the frame parser can produce."""
+
+
+# --- parser (S4) -------------------------------------------------------------
+
+_JSON_WS = " \t\n\r"
+_DECODER = json.JSONDecoder()
+_DECIMAL_TEXT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", re.ASCII)
+"""ASCII digits only (``re.ASCII``): Arabic-Indic or full-width digits do not match."""
+
+_SIDES = frozenset(side.value for side in Side)
+
+_Obj: TypeAlias = dict[str, object]
+
+
+class _FieldError(ValueError):
+    """A required field is missing or has the wrong type or form."""
+
+
+def parse_frame(text: str) -> tuple[Msg, ...]:
+    """Parse one WS text frame into messages. Pure; never raises on bad input.
+
+    ``"PONG"`` gives ``(Pong(),)``. A JSON object gives one message with ``raw == text``
+    (CF3). A top-level JSON array gives one message per element, in order, each with the
+    element's exact substring of ``text`` as ``raw`` (MD10). Anything that cannot be read
+    gives ``Malformed``. Values are not range-checked here (S5 does that).
+
+    A syntactically broken array (bad separators, data after the closing ``]``, or no
+    closing ``]`` at all) gives a single ``Malformed`` for the whole frame with no
+    ``event_type`` and no asset ids, even if some elements were readable. S10 cannot tell
+    which tokens it was for, so it recovers through ``snapshot_timeout``. A well-formed
+    array with one bad element gives ``Malformed`` for that element only.
+    """
+    if text == "PONG":
+        return (Pong(),)
+    try:
+        if text.lstrip(_JSON_WS).startswith("["):
+            return tuple(_parse_message(value, raw) for value, raw in _split_array(text))
+        return (_parse_message(json.loads(text), text),)
+    except (ValueError, ArithmeticError, RecursionError) as exc:  # JSONDecodeError: ValueError
+        return (_malformed(f"invalid JSON frame: {exc}", text, None, ()),)
+
+
+def _skip_ws(text: str, pos: int) -> int:
+    while pos < len(text) and text[pos] in _JSON_WS:
+        pos += 1
+    return pos
+
+
+def _split_array(text: str) -> list[tuple[object, str]]:
+    """Decode a top-level JSON array into ``(value, verbatim element text)`` pairs."""
+    out: list[tuple[object, str]] = []
+    pos = _skip_ws(text, _skip_ws(text, 0) + 1)  # past "[" and any whitespace
+    if text.startswith("]", pos):
+        return _after_array(text, pos, out)
+    while True:
+        value, end = _DECODER.raw_decode(text, pos)
+        out.append((cast(object, value), text[pos:end]))
+        pos = _skip_ws(text, end)
+        if text.startswith("]", pos):
+            return _after_array(text, pos, out)
+        if not text.startswith(",", pos):
+            raise _FieldError(f"expected ',' or ']' at offset {pos}")
+        pos = _skip_ws(text, pos + 1)
+
+
+def _after_array(text: str, close: int, out: list[tuple[object, str]]) -> list[tuple[object, str]]:
+    if _skip_ws(text, close + 1) != len(text):
+        raise _FieldError(f"unexpected data after the array at offset {close + 1}")
+    return out
+
+
+def _malformed(
+    error: str, raw: str, event_type: str | None, asset_ids: tuple[str, ...]
+) -> Malformed:
+    return Malformed(error=error, raw=raw, event_type=event_type, asset_ids=asset_ids)
+
+
+def _parse_message(value: object, raw: str) -> Msg:
+    if not isinstance(value, dict):
+        return _malformed("message is not a JSON object", raw, None, ())
+    obj = cast(_Obj, value)
+    event_type = obj.get("event_type")
+    if not isinstance(event_type, str):
+        return _malformed("missing or non-string event_type", raw, None, _asset_ids(obj))
+    builder = _BUILDERS.get(event_type)
+    if builder is None:
+        return UnknownMsg(event_type=event_type, raw=raw)
+    try:
+        return builder(obj, raw)
+    except (ValueError, ArithmeticError) as exc:  # _FieldError, ValidationError, decimal errors
+        return _malformed(str(exc), raw, event_type, _asset_ids(obj))
+
+
+def _asset_ids(obj: _Obj) -> tuple[str, ...]:
+    """Best-effort asset ids of a message that failed to parse, de-duplicated in order."""
+    found: list[str] = []
+    asset_id = obj.get("asset_id")
+    if isinstance(asset_id, str):
+        found.append(asset_id)
+    for key, sub_key in (("assets_ids", None), ("price_changes", "asset_id")):
+        items = obj.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in cast(list[object], items):
+            if sub_key is not None and isinstance(item, dict):
+                item = cast(_Obj, item).get(sub_key)
+            if isinstance(item, str):
+                found.append(item)
+    return tuple(dict.fromkeys(found))
+
+
+# --- field readers -----------------------------------------------------------
+
+
+def _str(obj: _Obj, key: str) -> str:
+    value = obj.get(key)
+    if not isinstance(value, str):
+        raise _FieldError(f"{key!r} must be a string")
+    return value
+
+
+def _opt_str(obj: _Obj, key: str) -> str | None:
+    value = obj.get(key)
+    if value is None or isinstance(value, str):
+        return value
+    raise _FieldError(f"{key!r} must be a string or null")
+
+
+def _decimal(value: object, key: str) -> Decimal:
+    """A finite decimal from an ASCII JSON string only; JSON numbers are rejected (O9).
+
+    Exponents beyond ``decimal``'s limits (``"1E+1000000000000000000"``) raise
+    ``InvalidOperation`` in ``Decimal()``; they are reported as a field error.
+    """
+    if not isinstance(value, str) or _DECIMAL_TEXT.fullmatch(value) is None:
+        raise _FieldError(f"{key!r} must be a decimal string")
+    try:
+        result = Decimal(value)
+    except ArithmeticError as exc:  # decimal.InvalidOperation is an ArithmeticError
+        raise _FieldError(f"{key!r} is out of the decimal range") from exc
+    if not result.is_finite():
+        raise _FieldError(f"{key!r} must be finite")
+    return result
+
+
+def _req_decimal(obj: _Obj, key: str) -> Decimal:
+    return _decimal(obj.get(key), key)
+
+
+def _opt_decimal(obj: _Obj, key: str) -> Decimal | None:
+    """Missing, null or ``""`` gives ``None`` (criterion 8)."""
+    value = obj.get(key)
+    if value is None or value == "":
+        return None
+    return _decimal(value, key)
+
+
+def _timestamp_ms(obj: _Obj) -> int | None:
+    value = obj.get("timestamp")
+    if value is None:
+        return None
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        return int(value)
+    raise _FieldError("'timestamp' must be a string of epoch milliseconds")
+
+
+def _side(value: object) -> Side:
+    if isinstance(value, str) and value in _SIDES:
+        return Side(value)
+    raise _FieldError("'side' must be 'BUY' or 'SELL'")
+
+
+def _opt_side(obj: _Obj, key: str) -> Side | None:
+    value = obj.get(key)
+    return None if value is None or value == "" else _side(value)
+
+
+def _list(obj: _Obj, key: str) -> list[object]:
+    value = obj.get(key)
+    if not isinstance(value, list):
+        raise _FieldError(f"{key!r} must be a list")
+    return cast(list[object], value)
+
+
+def _object(value: object, key: str) -> _Obj:
+    if not isinstance(value, dict):
+        raise _FieldError(f"each item of {key!r} must be an object")
+    return cast(_Obj, value)
+
+
+def _str_tuple(obj: _Obj, key: str) -> tuple[str, ...]:
+    items = _list(obj, key)
+    if not all(isinstance(item, str) for item in items):
+        raise _FieldError(f"{key!r} must be a list of strings")
+    return tuple(cast(list[str], items))
+
+
+def _levels(obj: _Obj, key: str) -> tuple[Level, ...]:
+    levels: list[Level] = []
+    for item in _list(obj, key):
+        level = _object(item, key)
+        levels.append((_req_decimal(level, "price"), _req_decimal(level, "size")))
+    return tuple(levels)
+
+
+# --- message builders --------------------------------------------------------
+
+
+def _book(obj: _Obj, raw: str) -> BookMsg:
+    return BookMsg(
+        market=_str(obj, "market"),
+        asset_id=_str(obj, "asset_id"),
+        timestamp_ms=_timestamp_ms(obj),
+        hash=_opt_str(obj, "hash"),
+        bids=_levels(obj, "bids"),
+        asks=_levels(obj, "asks"),
+        raw=raw,
+    )
+
+
+def _price_change_entry(item: object) -> PriceChangeEntry:
+    entry = _object(item, "price_changes")
+    return PriceChangeEntry(
+        asset_id=_str(entry, "asset_id"),
+        price=_req_decimal(entry, "price"),
+        size=_req_decimal(entry, "size"),
+        side=_side(entry.get("side")),
+        hash=_opt_str(entry, "hash"),
+        best_bid=_opt_decimal(entry, "best_bid"),
+        best_ask=_opt_decimal(entry, "best_ask"),
+    )
+
+
+def _price_change(obj: _Obj, raw: str) -> PriceChangeMsg:
+    return PriceChangeMsg(
+        market=_str(obj, "market"),
+        timestamp_ms=_timestamp_ms(obj),
+        entries=tuple(_price_change_entry(item) for item in _list(obj, "price_changes")),
+        raw=raw,
+    )
+
+
+def _last_trade(obj: _Obj, raw: str) -> LastTradeMsg:
+    return LastTradeMsg(
+        market=_str(obj, "market"),
+        asset_id=_str(obj, "asset_id"),
+        price=_req_decimal(obj, "price"),
+        size=_req_decimal(obj, "size"),
+        side=_opt_side(obj, "side"),
+        fee_rate_bps=_opt_str(obj, "fee_rate_bps"),
+        timestamp_ms=_timestamp_ms(obj),
+        transaction_hash=_opt_str(obj, "transaction_hash"),
+        raw=raw,
+    )
+
+
+def _tick_size(obj: _Obj, raw: str) -> TickSizeMsg:
+    return TickSizeMsg(
+        market=_str(obj, "market"),
+        asset_id=_str(obj, "asset_id"),
+        old_tick_size=_req_decimal(obj, "old_tick_size"),
+        new_tick_size=_req_decimal(obj, "new_tick_size"),
+        timestamp_ms=_timestamp_ms(obj),
+        raw=raw,
+    )
+
+
+def _best_bid_ask(obj: _Obj, raw: str) -> BestBidAskMsg:
+    """Sentinel values (``best_bid "0"``, ``best_ask "1"``) are kept literally (W-SENTINEL)."""
+    return BestBidAskMsg(
+        market=_str(obj, "market"),
+        asset_id=_str(obj, "asset_id"),
+        best_bid=_opt_decimal(obj, "best_bid"),
+        best_ask=_opt_decimal(obj, "best_ask"),
+        timestamp_ms=_timestamp_ms(obj),
+        raw=raw,
+    )
+
+
+def _new_market(obj: _Obj, raw: str) -> NewMarketMsg:
+    return NewMarketMsg(
+        market=_str(obj, "market"), assets_ids=_str_tuple(obj, "assets_ids"), raw=raw
+    )
+
+
+def _market_resolved(obj: _Obj, raw: str) -> MarketResolvedMsg:
+    return MarketResolvedMsg(
+        market=_str(obj, "market"),
+        assets_ids=_str_tuple(obj, "assets_ids"),
+        winning_asset_id=_opt_str(obj, "winning_asset_id"),
+        raw=raw,
+    )
+
+
+_BUILDERS: dict[str, Callable[[_Obj, str], Msg]] = {
+    "book": _book,
+    "price_change": _price_change,
+    "last_trade_price": _last_trade,
+    "tick_size_change": _tick_size,
+    "best_bid_ask": _best_bid_ask,
+    "new_market": _new_market,
+    "market_resolved": _market_resolved,
+}
