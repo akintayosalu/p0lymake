@@ -138,6 +138,8 @@ class Recorder:
         self._reader: asyncio.Task[None] | None = None
         self._writer: asyncio.Task[None] | None = None
         self._ended: asyncio.Event | None = None
+        self._tasks: tuple[asyncio.Task[None], ...] = ()
+        """Both tasks, kept after ``stop()`` so ``wait_finished()`` still works."""
         self._started = False
         self._failed = 0
         self._abandoned = 0
@@ -186,6 +188,19 @@ class Recorder:
         self._reader = asyncio.create_task(
             self._guard_reader(self._read_loop(self._subscription, self._buffer, self._ended))
         )
+        self._tasks = (self._writer, self._reader)
+
+    async def wait_finished(self) -> None:
+        """Return once the reader and writer tasks have both ended, for any reason.
+
+        That is the normal end after ``bus.close(drain=True)``, a trip (CF7) or a task
+        error. Never raises the outcome; ``stop()`` still reports it. Safe to call
+        concurrently, and cancelling a waiter does not affect the recorder. Raises
+        ``RuntimeError`` if called before ``start()``.
+        """
+        if not self._started:
+            raise RuntimeError("Recorder.wait_finished() called before start()")
+        await asyncio.wait(self._tasks)
 
     async def stop(self) -> None:
         """Wait until every event delivered to the recorder has been written.
