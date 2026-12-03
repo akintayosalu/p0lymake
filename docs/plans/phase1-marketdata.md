@@ -829,6 +829,11 @@ Acceptance criteria:
 11. Rate log: with the clock advanced 1 h after the `session_nba_ml.jsonl` script runs, exactly one INFO line is logged. Its per-type counts equal `stats` and equal the number of events of each type the fake bus received.
 12. Architecture: `polymake.marketdata.service` imports nothing from `polymake.discovery`, `polymake.store`, `polymake.bus` or `polymake.execution`.
 13. **Stop on fatal (MD12, added 2026-12-02).** When any shard's core returns `Actions(fatal=detail)`, the service logs one CRITICAL line with the detail, stops every connection, publishes `DISCONNECTED(ERROR, detail)` for each connected shard's tokens and then `STOPPED`, and does not reconnect. Discovery is unaffected.
+14. **Batching and small details (added 2026-12-03, settled while writing S13 tests).**
+    - The service applies every event already waiting on its subscription before it reconciles once. So markets that arrive in one discovery burst are ranked together, and the top N by liquidity win whatever their arrival order (stickiness only then protects them). No timer or debounce.
+    - Logs use `logging.getLogger(__name__)`. The hourly rate line is one INFO record listing `<type>=<count>` for the last hour; the window resets after each line.
+    - On MD12 fatal every shard gets the same `DISCONNECTED(ERROR, detail)`, and `STOPPED` carries no reason. After a fatal stop, `stop()` is a no-op. `stop()` before `start()` is a no-op.
+15. **Never stall the bus (added 2026-12-03 after the S13 review).** The task that reads the `marketdata.universe` subscription only folds events into the universe and sets a flag; it never awaits `bus.publish`. A separate task waits for the flag and reconciles (a burst is folded before it runs, which gives criterion 14's batching). A `stop()` that arrives while `start()` is publishing `STARTED` makes `start()` return without subscribing or opening shards. A shard task that ends with any exception other than cancellation takes the fatal path with detail `"<Type>: <message>"`.
 
 ### S14. integration: market data through the real bus, recorder and SQLite store (tests only)
 Files: `tests/integration/test_marketdata_record.py`, `tests/integration/gaps.py` (the test-only CF13 helper)

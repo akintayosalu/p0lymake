@@ -1,0 +1,652 @@
+"""S13: market data service (plan docs/plans/phase1-marketdata.md, S13, MD1-MD4, MD11, MD12).
+
+Interface under test (``polymake.marketdata.service``), assumed from the plan:
+
+- ``MarketDataService(bus, clock, cfg, transport, *, universe=None, sleep=, rng=, run_id=)``
+  with ``async start()``, ``async stop()`` and a ``stats: MarketDataStats`` attribute.
+- ``start()`` subscribes with ``name="marketdata.universe"``, policy ``BLOCK``, and the two
+  discovery event types; ``stop()`` closes that subscription.
+- Connection ids are ``s{shard}.c{n}``; shards open in ascending id.
+- Rate log (criterion 14): one INFO record on ``polymake.marketdata.service`` per hour of the
+  injected ``sleep``/clock, listing ``<type>=<count>``; the CRITICAL line contains the detail.
+
+``VTime`` (tests/marketdata/fakes.py) is clock and sleep; ``auto=False`` so every sleep waits
+for ``advance``. ``FakeBus`` (tests/marketdata/fake_bus.py) records publishes.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import contextlib
+import json
+import logging
+import re
+from collections import Counter
+from collections.abc import AsyncGenerator, Sequence
+from dataclasses import dataclass, field
+from datetime import timedelta
+from pathlib import Path
+from typing import Any, cast
+from uuid import UUID
+
+import pytest
+
+from polymake.bus.inprocess import InProcessBus
+from polymake.contracts import BackpressurePolicy, BusClosedError
+from polymake.events import (
+    Component,
+    FeedReason,
+    FeedStatus,
+    FeedStatusKind,
+    FeedStatusPayload,
+    MarketDiscovered,
+    MarketInfo,
+    MarketLifecycleChanged,
+    ResolutionKind,
+)
+from polymake.marketdata.config import MarketDataConfig
+from polymake.marketdata.service import MarketDataService
+from polymake.marketdata.universe import Universe, rehydrate_universe
+
+from ..conftest import FixedClock, t
+from ._universe_helpers import discovered, info, lifecycle
+from .fake_bus import FakeBus
+from .fakes import AwaitSend, Close, Recv, ScriptedConnection, ScriptedWsTransport, Step, VTime
+from .ws_helpers import CAVS, HEAT, recv_data
+
+RUN_ID = UUID(int=13)
+K = FeedStatusKind
+SRC = Path(__file__).resolve().parents[2] / "src" / "polymake" / "marketdata" / "service.py"
+OPEN: list[Step] = [AwaitSend(lambda s: s != "PING")]
+"""A script that waits for the opening frame, then stays silent."""
+
+
+def tokens(m: MarketInfo) -> tuple[str, str]:
+    a, b = (o.token_id for o in m.outcomes)
+    return a, b
+
+
+def uni(*markets: MarketInfo) -> Universe:
+    events: list[Any] = []
+    for m in markets:
+        events += watching(m)
+    return rehydrate_universe(events)[0]
+
+
+def watching(m: MarketInfo) -> list[Any]:
+    return [
+        discovered(m),
+        lifecycle(m.market_id, from_state=None, to_state="discovered"),
+        lifecycle(m.market_id, from_state="discovered", to_state="watching"),
+    ]
+
+
+def ops(conn: ScriptedConnection) -> list[tuple[str, frozenset[str]]]:
+    """Sent frames as (operation, token ids); the opening frame is ``"open"``."""
+    out: list[tuple[str, frozenset[str]]] = []
+    for text in conn.sent:
+        if text == "PING":
+            continue
+        o = cast("dict[str, Any]", json.loads(text))
+        op = "open" if o.get("type") == "market" else str(o["operation"])
+        out.append((op, frozenset(cast("list[str]", o["assets_ids"]))))
+    return out
+
+
+def wire_tokens(transport: ScriptedWsTransport) -> set[str]:
+    """Tokens on the wire: opened or subscribed, minus unsubscribed, over all connections."""
+    live: set[str] = set()
+    for conn in transport.conns:
+        for op, toks in ops(conn):
+            live = live - toks if op == "unsubscribe" else live | toks
+    return live
+
+
+@dataclass
+class Rig:
+    svc: MarketDataService
+    bus: FakeBus
+    vt: VTime
+    transport: ScriptedWsTransport
+    cfg: MarketDataConfig
+    events: list[Any] = field(default_factory=lambda: list[Any]())
+
+    async def start(self) -> None:
+        await asyncio.wait_for(self.svc.start(), 2)
+        await self.vt.settle()
+
+    async def feed(self, *events: Any) -> None:
+        for e in events:
+            self.bus.feed(e)
+        await self.vt.settle()
+
+    def statuses(self, *kinds: FeedStatusKind) -> list[FeedStatusPayload]:
+        out = [e.payload for e in self.bus.published if isinstance(e, FeedStatus)]
+        return [p for p in out if not kinds or p.kind in kinds]
+
+    def subscribed(self) -> set[str]:
+        return wire_tokens(self.transport)
+
+
+@contextlib.asynccontextmanager
+async def service(
+    scripts: Sequence[Sequence[Step]],
+    *markets: MarketInfo,
+    cfg: MarketDataConfig | None = None,
+    clock: FixedClock | None = None,
+) -> AsyncGenerator[Rig]:
+    the_cfg = cfg or MarketDataConfig()
+    vt = VTime()
+    vt.auto = False
+    bus = FakeBus()
+    transport = ScriptedWsTransport(scripts, vt)
+    svc = MarketDataService(
+        bus.as_bus(),
+        clock or vt,
+        the_cfg,
+        transport,
+        universe=uni(*markets) if markets else None,
+        sleep=vt.sleep,
+        rng=lambda: 0.5,
+        run_id=RUN_ID,
+    )
+    rig = Rig(svc, bus, vt, transport, the_cfg)
+    try:
+        yield rig
+    finally:
+        with contextlib.suppress(BusClosedError):
+            await asyncio.wait_for(svc.stop(), 2)
+
+
+def bad_book(token: str) -> str:
+    """A book whose only bid is out of range: a parse error for the token."""
+    return json.dumps(
+        {
+            "market": "0xc-m1",
+            "asset_id": token,
+            "timestamp": "1795983219481",
+            "hash": "b0246412b564a4f377338d6e287352146e5875aa",
+            "bids": [{"price": "1.5", "size": "10"}],
+            "asks": [{"price": "0.51", "size": "100"}],
+            "event_type": "book",
+        }
+    )
+
+
+def small_cfg(**kw: Any) -> MarketDataConfig:
+    return MarketDataConfig(max_tokens_per_connection=4, max_tokens_per_frame=4, **kw)
+
+
+def m(n: int, **kw: Any) -> MarketInfo:
+    return info(f"m{n}", game_id=str(n), **kw)
+
+
+# --- 1, 2 ---------------------------------------------------------------------------------
+
+
+async def test_c1_started_first_once_and_double_start_raises() -> None:
+    async with service([OPEN], m(1)) as r:
+        await r.start()
+        first = r.bus.published[0]
+        assert isinstance(first, FeedStatus)
+        assert (first.payload.kind, first.payload.run_id) == (K.STARTED, RUN_ID)
+        assert len(r.statuses(K.STARTED)) == 1
+        (sub,) = r.bus.subs
+        assert sub.name == "marketdata.universe"
+        assert sub.policy is BackpressurePolicy.BLOCK
+        assert set(sub.types) == {MarketDiscovered, MarketLifecycleChanged}
+        with pytest.raises(RuntimeError):
+            await r.svc.start()
+
+
+async def test_c2_hydrated_universe_opens_one_connection_with_all_tokens() -> None:
+    async with service([OPEN], m(1), m(2)) as r:
+        await r.start()
+        want = frozenset((*tokens(m(1)), *tokens(m(2))))
+        assert len(r.transport.conns) == 1
+        assert ops(r.transport.conns[0]) == [("open", want)]
+        (connected,) = r.statuses(K.CONNECTED)
+        assert set(connected.token_ids) == want
+
+
+# --- 3, 4 ---------------------------------------------------------------------------------
+
+
+async def test_c3_new_market_on_bus_subscribes_on_existing_connection() -> None:
+    async with service([OPEN], m(1), m(2)) as r:
+        await r.start()
+        await r.feed(*watching(m(3)))
+        assert len(r.transport.conns) == 1
+        assert ops(r.transport.conns[0])[1:] == [("subscribe", frozenset(tokens(m(3))))]
+        (sub,) = r.statuses(K.SUBSCRIBED)
+        assert sub.token_ids == tuple(sorted(tokens(m(3))))
+
+
+async def test_c4_suspend_resume_and_resolve_for_one_market() -> None:
+    m3 = m(3)
+    toks = frozenset(tokens(m3))
+    async with service([OPEN], m(1), m(2)) as r:
+        await r.start()
+        await r.feed(*watching(m3))
+        await r.feed(
+            lifecycle("m3", from_state="watching", to_state="watching", accepting_orders=False)
+        )
+        await r.feed(
+            lifecycle("m3", from_state="watching", to_state="watching", accepting_orders=True)
+        )
+        await r.feed(
+            lifecycle(
+                "m3",
+                from_state="watching",
+                to_state="resolved",
+                resolution_kind=ResolutionKind.FIFTY_FIFTY,
+                accepting_orders=False,
+            )
+        )
+        sent = ops(r.transport.conns[0])[1:]
+        assert sent == [
+            ("subscribe", toks),
+            ("unsubscribe", toks),
+            ("subscribe", toks),
+            ("unsubscribe", toks),
+        ]
+        unsub = r.statuses(K.UNSUBSCRIBED)
+        assert [(p.reason, set(p.token_ids)) for p in unsub] == [
+            (FeedReason.LIFECYCLE, set(toks))
+        ] * 2
+        # Later events for the resolved market change nothing.
+        await r.feed(
+            discovered(m3),
+            lifecycle("m3", from_state="watching", to_state="watching", accepting_orders=True),
+        )
+        assert ops(r.transport.conns[0])[1:] == sent
+
+
+# --- 5, 6 ---------------------------------------------------------------------------------
+
+
+async def test_c5_full_connection_opens_a_second_one() -> None:
+    async with service([OPEN, OPEN], m(1), m(2), cfg=small_cfg()) as r:
+        await r.start()
+        await r.feed(*watching(m(3)))
+        ids = [p.connection_id for p in r.statuses(K.CONNECTED)]
+        assert len(ids) == 2
+        assert ids[0] is not None and ids[0].startswith("s0.")
+        assert ids[1] is not None and ids[1].startswith("s1.")
+        assert ops(r.transport.conns[1])[0] == ("open", frozenset(tokens(m(3))))
+
+
+async def test_c6_md1_top_lines_then_sticky_over_the_bus() -> None:
+    def spread(n: int, liq: str) -> MarketInfo:
+        return info(f"sp{n}", game_id="g", sports_market_type="spreads", liquidity=liq)
+
+    first = [info("ml", game_id="g")] + [spread(n, str(700 - 100 * n)) for n in range(1, 7)]
+    async with service(
+        [OPEN],
+    ) as r:
+        await r.start()
+        for market in first:
+            r.bus.feed(watching(market)[0])
+            for ev in watching(market)[1:]:
+                r.bus.feed(ev)
+        await r.vt.settle()
+        assert len(r.subscribed()) == 10  # moneyline plus the 4 highest spreads
+        await r.feed(*watching(spread(7, "9000")))
+        assert len(r.subscribed()) == 12
+        assert all(op != "unsubscribe" for conn in r.transport.conns for op, _ in ops(conn))
+
+
+async def test_c14_burst_is_ranked_together_whatever_the_arrival_order() -> None:
+    def spread(n: int) -> MarketInfo:
+        return info(f"sp{n}", game_id="g", sports_market_type="spreads", liquidity=str(n * 100))
+
+    burst = [info("ml", game_id="g"), *(spread(n) for n in range(1, 7))]  # ascending liquidity
+    async with service([OPEN]) as r:
+        await r.start()
+        for market in burst:
+            for ev in watching(market):
+                r.bus.feed(ev)  # no await: the whole burst is queued before the service drains
+        await r.vt.settle()
+        want = {tok for mk in (burst[0], *burst[3:]) for tok in tokens(mk)}
+        assert r.subscribed() == want  # moneyline plus sp3..sp6
+
+
+async def test_c14_stop_before_start_is_a_noop() -> None:
+    async with service([OPEN], m(1)) as r:
+        await asyncio.wait_for(r.svc.stop(), 2)
+        assert r.bus.published == [] and r.transport.attempts == 0
+
+
+# --- 7, 8 ---------------------------------------------------------------------------------
+
+
+async def test_c7_stop_disconnects_every_connection_then_stopped_and_is_idempotent() -> None:
+    async with service([OPEN, OPEN], m(1), m(2), m(3), cfg=small_cfg()) as r:
+        await r.start()
+        await asyncio.wait_for(r.svc.stop(), 2)
+        tail = r.statuses()[-3:]
+        assert [p.kind for p in tail] == [K.DISCONNECTED, K.DISCONNECTED, K.STOPPED]
+        assert [p.reason for p in tail] == [FeedReason.SHUTDOWN] * 3
+        assert r.bus.subs[0].closed
+        n = len(r.bus.published)
+        await r.feed(lifecycle("m1", from_state="watching", to_state="in_play"))
+        await asyncio.wait_for(r.svc.stop(), 2)
+        assert len(r.bus.published) == n
+
+
+async def test_c8_bus_closing_ends_the_service_cleanly() -> None:
+    async with service([OPEN], m(1)) as r:
+        await r.start()
+        n = len(r.bus.published)
+        await r.bus.close()
+        await r.vt.settle()
+        await asyncio.wait_for(r.svc.stop(), 2)
+        assert len(r.bus.published) == n
+
+
+# --- 9, 10 --------------------------------------------------------------------------------
+
+
+async def test_c9_event_ts_never_goes_backwards() -> None:
+    clock = FixedClock(t(5))
+    async with service([OPEN], m(1), clock=clock) as r:
+        await r.start()
+        clock.set(t(3))
+        await r.feed(
+            lifecycle("m1", from_state="watching", to_state="watching", accepting_orders=False)
+        )
+        unsub = [
+            e
+            for e in r.bus.published
+            if isinstance(e, FeedStatus) and e.payload.kind is K.UNSUBSCRIBED
+        ]
+        assert [e.ts for e in unsub] == [t(5)]
+        assert all(e.ts >= t(5) for e in r.bus.published)
+
+
+async def test_c10_every_event_has_marketdata_source() -> None:
+    frames = recv_data("session_nba_ml.jsonl")[:30]
+    heat = info("heat", tokens=(HEAT, CAVS))
+    async with service([[*OPEN, *(Recv(f) for f in frames)]], heat) as r:
+        await r.start()
+        assert len(r.bus.published) > 3
+        assert {e.source for e in r.bus.published} == {Component.MARKETDATA}
+
+
+# --- 11 -----------------------------------------------------------------------------------
+
+
+async def test_c11_hourly_rate_log_matches_stats_and_published_events(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    frames = recv_data("session_nba_ml.jsonl")
+    cfg = MarketDataConfig(pong_timeout=timedelta(hours=2))
+    heat = info("heat", tokens=(HEAT, CAVS))
+    async with service([[*OPEN, *(Recv(f) for f in frames)]], heat, cfg=cfg) as r:
+        await r.start()
+        caplog.set_level(logging.INFO)
+        caplog.clear()
+        await r.vt.advance(3600)
+        lines = [
+            rec
+            for rec in caplog.records
+            if rec.levelno == logging.INFO and rec.name == "polymake.marketdata.service"
+        ]
+        assert len(lines) == 1
+        text = lines[0].getMessage()
+        got = Counter(e.type for e in r.bus.published)
+        assert got["book.snapshot"] > 0
+        assert dict(got) == r.svc.stats.events_by_type
+        for typ, n in got.items():
+            assert re.search(rf"{re.escape(typ)}={n}\b", text), (typ, n, text)
+
+
+# --- 12 -----------------------------------------------------------------------------------
+
+
+def test_c12_service_imports_no_other_component() -> None:
+    assert SRC.is_file()
+    mods: list[str] = []
+    for node in ast.walk(ast.parse(SRC.read_text())):
+        if isinstance(node, ast.Import):
+            mods += [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            mods += [node.module or "", *(f"{node.module}.{a.name}" for a in node.names)]
+    bad = ("polymake.discovery", "polymake.store", "polymake.bus", "polymake.execution")
+    assert [x for x in mods if any(x == b or x.startswith(b + ".") for b in bad)] == []
+
+
+# --- 13 -----------------------------------------------------------------------------------
+
+
+async def test_c13_persistent_parse_errors_stop_the_service(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    token = tokens(m(1))[0]
+    bad = bad_book(token)
+    script = [*OPEN, *(Recv(bad) for _ in range(4))]  # the 4th consecutive failure is fatal
+    async with service([script, script], m(1), m(2), m(3), cfg=small_cfg()) as r:
+        caplog.set_level(logging.INFO)
+        await r.start()
+        await r.vt.advance(600)
+        crit = [rec for rec in caplog.records if rec.levelno == logging.CRITICAL]
+        assert len(crit) == 1
+        tail = r.statuses()[-3:]
+        assert [p.kind for p in tail] == [K.DISCONNECTED, K.DISCONNECTED, K.STOPPED]
+        assert {p.reason for p in tail[:2]} == {FeedReason.ERROR}
+        assert tail[2].reason is None
+        (detail,) = {p.detail for p in tail[:2]}
+        assert detail is not None and token in detail and "book" in detail
+        assert detail in crit[0].getMessage()
+        assert r.transport.attempts == 2  # no reconnect
+        assert not r.bus.closed  # discovery is unaffected
+        n = len(r.bus.published)
+        await asyncio.wait_for(r.svc.stop(), 2)  # a no-op after a fatal stop
+        assert len(r.bus.published) == n
+
+
+# --- 15. never stall the bus --------------------------------------------------------------
+
+
+class TinyBus(InProcessBus):
+    """The real in-process bus, but every subscription holds one event."""
+
+    def subscribe(self, *event_types: Any, name: str, maxsize: int = 1024, **kw: Any) -> Any:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return super().subscribe(*event_types, name=name, maxsize=1, **kw)
+
+
+@contextlib.asynccontextmanager
+async def real_service(
+    scripts: Sequence[Sequence[Step]], *markets: MarketInfo, cfg: MarketDataConfig | None = None
+) -> AsyncGenerator[tuple[MarketDataService, TinyBus, VTime, ScriptedWsTransport]]:
+    vt = VTime()
+    vt.auto = False
+    bus, transport = TinyBus(), ScriptedWsTransport(scripts, vt)
+    svc = MarketDataService(
+        bus,
+        vt,
+        cfg or MarketDataConfig(),
+        transport,
+        universe=uni(*markets) if markets else None,
+        sleep=vt.sleep,
+        rng=lambda: 0.5,
+        run_id=RUN_ID,
+    )
+    try:
+        yield svc, bus, vt, transport
+    finally:
+        with contextlib.suppress(BusClosedError):
+            await asyncio.wait_for(svc.stop(), 2)
+
+
+async def publish_all(bus: TinyBus, events: Sequence[Any]) -> None:
+    for e in events:
+        await bus.publish(e)
+
+
+async def test_c15_burst_larger_than_the_subscription_does_not_deadlock() -> None:
+    async with real_service([OPEN], m(1)) as (svc, bus, vt, transport):
+        await svc.start()
+        await vt.settle()
+        burst = [ev for n in range(2, 6) for ev in watching(m(n))]  # 12 events, queue holds 1
+        await asyncio.wait_for(publish_all(bus, burst), 5)
+        await vt.settle()
+        want = {tok for n in range(1, 6) for tok in tokens(m(n))}
+        assert wire_tokens(transport) == want
+
+
+@pytest.mark.parametrize("how", ["stop", "fatal"])
+async def test_c15_publishing_after_stop_does_not_block(how: str) -> None:
+    token = tokens(m(1))[0]
+    script = [*OPEN, *(Recv(bad_book(token)) for _ in range(4))]
+    async with real_service([script], m(1)) as (svc, bus, vt, _):
+        await svc.start()
+        if how == "stop":
+            await asyncio.wait_for(svc.stop(), 2)
+        else:
+            await vt.advance(600)
+        more = [
+            lifecycle("m1", from_state="watching", to_state="watching", accepting_orders=a)
+            for a in (False, True, False)
+        ]
+        await asyncio.wait_for(publish_all(bus, more), 2)
+
+
+class GatedBus(FakeBus):
+    """The first ``publish`` waits for ``gate``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+        self._first = True
+
+    async def publish(self, event: Any) -> None:
+        if self._first:
+            self._first = False
+            await self.gate.wait()
+        await super().publish(event)
+
+
+async def test_c15_stop_while_start_publishes_started() -> None:
+    vt = VTime()
+    vt.auto = False
+    bus, transport = GatedBus(), ScriptedWsTransport([OPEN], vt)
+    svc = MarketDataService(
+        bus.as_bus(),
+        vt,
+        MarketDataConfig(),
+        transport,
+        universe=uni(m(1)),
+        sleep=vt.sleep,
+        run_id=RUN_ID,
+    )
+    starting = asyncio.create_task(svc.start())
+    await vt.settle()
+    assert not starting.done()
+    stopping = asyncio.create_task(svc.stop())
+    await vt.settle()
+    bus.gate.set()
+    await asyncio.wait_for(asyncio.gather(starting, stopping), 2)
+    await vt.settle()
+    kinds = [e.payload.kind for e in bus.published if isinstance(e, FeedStatus)]
+    assert kinds[-1] is K.STOPPED and kinds.count(K.STOPPED) == 1
+    assert K.CONNECTED not in kinds and transport.attempts == 0
+    assert all(sub.closed for sub in bus.subs)
+
+
+class BoomBus(FakeBus):
+    """Publishing a server-close DISCONNECTED raises, which escapes that shard's task."""
+
+    async def publish(self, event: Any) -> None:
+        if isinstance(event, FeedStatus) and event.payload.reason is FeedReason.SERVER_CLOSE:
+            raise RuntimeError("boom")
+        await super().publish(event)
+
+
+async def test_c15_unexpected_shard_exception_takes_the_fatal_path(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    vt = VTime()
+    vt.auto = False
+    bus = BoomBus()
+    transport = ScriptedWsTransport([[*OPEN, Close(1006, "")], OPEN], vt)
+    svc = MarketDataService(
+        bus.as_bus(),
+        vt,
+        small_cfg(),
+        transport,
+        universe=uni(m(1), m(2), m(3)),
+        sleep=vt.sleep,
+        run_id=RUN_ID,
+    )
+    caplog.set_level(logging.INFO)
+    await svc.start()
+    await vt.settle()
+    crit = [r for r in caplog.records if r.levelno == logging.CRITICAL]
+    assert len(crit) == 1 and "RuntimeError: boom" in crit[0].getMessage()
+    sts = [e.payload for e in bus.published if isinstance(e, FeedStatus)]
+    assert sts[-1].kind is K.STOPPED
+    errs = [p for p in sts if p.kind is K.DISCONNECTED and p.reason is FeedReason.ERROR]
+    assert errs and all(p.detail == "RuntimeError: boom" for p in errs)
+    assert transport.attempts == 2  # no reconnect
+    await asyncio.wait_for(svc.stop(), 2)
+
+
+async def test_c15_closed_shard_id_is_reused_with_a_fresh_connection() -> None:
+    async with service([OPEN, OPEN, OPEN], m(1), m(2), m(3), cfg=small_cfg()) as r:
+        await r.start()
+        assert r.transport.attempts == 2  # m3 is alone on shard 1
+        await r.feed(
+            lifecycle(
+                "m3",
+                from_state="watching",
+                to_state="resolved",
+                resolution_kind=ResolutionKind.FIFTY_FIFTY,
+                accepting_orders=False,
+            )
+        )
+        assert [p.reason for p in r.statuses(K.UNSUBSCRIBED)] == [FeedReason.LIFECYCLE]
+        assert r.transport.conns[1].closed
+        await r.feed(*watching(m(4)))
+        assert r.transport.attempts == 3
+        assert r.statuses(K.CONNECTED)[-1].connection_id == "s1.c1"
+        assert ops(r.transport.conns[2]) == [("open", frozenset(tokens(m(4))))]
+
+
+class GateBus(TinyBus):
+    """Once armed, every publish by market data waits for ``gate`` (a slow store)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+        self.armed = False
+
+    async def publish(self, event: Any) -> None:
+        if self.armed and event.source is Component.MARKETDATA:
+            await self.gate.wait()
+        await super().publish(event)
+
+
+async def test_c15_universe_reader_drains_while_own_publishes_are_blocked() -> None:
+    vt = VTime()
+    vt.auto = False
+    bus, transport = GateBus(), ScriptedWsTransport([OPEN], vt)
+    svc = MarketDataService(
+        bus, vt, MarketDataConfig(), transport, universe=uni(m(1)), sleep=vt.sleep, run_id=RUN_ID
+    )
+    await svc.start()
+    await vt.settle()
+    bus.armed = True
+    try:
+        for n in range(2, 6):  # 12 events through a one-event subscription
+            for ev in watching(m(n)):
+                await asyncio.wait_for(bus.publish(ev), 2)
+                await vt.settle()
+        bus.gate.set()
+        await vt.settle()
+        assert wire_tokens(transport) == {tok for n in range(1, 6) for tok in tokens(m(n))}
+    finally:
+        bus.gate.set()
+        with contextlib.suppress(BusClosedError):
+            await asyncio.wait_for(svc.stop(), 2)
