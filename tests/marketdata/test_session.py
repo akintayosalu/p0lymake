@@ -1379,3 +1379,15 @@ def test_c25_remove_all_then_add_after_nonempty_connect_is_a_subscribe(
     rig.take(rig.core.remove_tokens({A, B}, FeedReason.SCOPE))
     actions = rig.take(rig.core.add_tokens({C}))
     assert actions.send == subscribe_frames([C], rig.cfg)
+
+
+# --- 19. frames_by_type (added 2026-12-02) ---------------------------------------------
+
+
+def test_c19_frames_by_type_counts_parsed_messages(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    rig.connect()
+    rig.frame(book_frame(A))
+    rig.frame(book_frame(B))
+    rig.frame(match_delta(A))
+    assert rig.stats.frames_by_type == {"book": 2, "price_change": 1}
