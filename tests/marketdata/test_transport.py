@@ -7,6 +7,7 @@ runtime isinstance.
 from __future__ import annotations
 
 import asyncio
+import ssl
 from typing import Any
 
 import pytest
@@ -367,3 +368,19 @@ async def test_s12_send_on_closed_connection_raises_ws_closed() -> None:
     with pytest.raises(WsClosed) as info:
         await conn.send("PING")
     assert info.value.code == 1006
+
+
+async def test_tls_wss_passes_certifi_verifying_ssl_context() -> None:
+    transport, connect = _transport(FakeWsLibConnection())
+    await transport.connect(URL)
+    ctx = connect.calls[0][1]["ssl"]
+    assert isinstance(ctx, ssl.SSLContext)
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+    assert ctx.cert_store_stats()["x509_ca"] > 0  # certifi bundle loaded
+
+
+async def test_tls_ws_url_passes_no_ssl_context() -> None:
+    transport, connect = _transport(FakeWsLibConnection())
+    await transport.connect("ws://example.invalid/ws/market")
+    assert connect.calls[0][1].get("ssl") is None

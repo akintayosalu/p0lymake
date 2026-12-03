@@ -4,15 +4,18 @@ Plan: docs/plans/phase1-marketdata.md section 2.4. The Protocols live here (S3);
 ``websockets`` adapter is S12. The adapter only does I/O through the injected
 ``connect_fn``; it sends no auth headers or cookies and reads no environment variables,
 proxies included (``proxy=None`` stops the library reading proxy env vars or OS proxy
-settings).
+settings). For ``wss://`` URLs it verifies TLS against the ``certifi`` CA bundle, because
+python.org Python on macOS has no system CA store (CERTIFICATE_VERIFY_FAILED otherwise).
 """
 
 from __future__ import annotations
 
+import ssl
 from collections.abc import Awaitable, Callable
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Protocol
 
+import certifi
 from websockets.asyncio.client import connect as _ws_connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
@@ -124,12 +127,14 @@ class WebsocketsTransport:
     Library pings are off (``ping_interval=None``) because the app-level ``PING`` is used
     (W-PING). ``proxy=None`` means no environment variables are read, proxies included.
     A handshake failure (``WebSocketException``) becomes ``WsClosed(None, str(exc))``;
-    ``OSError`` propagates unchanged.
+    ``OSError`` propagates unchanged. ``wss://`` URLs get an SSL context built from the
+    ``certifi`` CA bundle; ``ws://`` URLs get no ``ssl`` argument.
     """
 
     def __init__(self, cfg: MarketDataConfig, *, connect_fn: ConnectFn = _ws_connect) -> None:
         self._cfg = cfg
         self._connect_fn = connect_fn
+        self._ssl_context = ssl.create_default_context(cafile=certifi.where())
 
     async def connect(self, url: str) -> WsConnection:
         kwargs: dict[str, Any] = {
@@ -140,6 +145,8 @@ class WebsocketsTransport:
             "user_agent_header": USER_AGENT,
             "proxy": None,
         }
+        if url.startswith("wss://"):
+            kwargs["ssl"] = self._ssl_context
         try:
             conn = await self._connect_fn(url, **kwargs)
         except WebSocketException as exc:
