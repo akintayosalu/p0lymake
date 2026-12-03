@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, TypeVar, cast
 from uuid import UUID
 
@@ -35,7 +36,7 @@ from polymake.store._common import (
     utc_bound,
 )
 
-__all__ = ["STORE_FORMAT_VERSION", "SqliteEventStore"]
+__all__ = ["STORE_FORMAT_VERSION", "SqliteEventStore", "WrittenStats"]
 
 STORE_FORMAT_VERSION = "1"
 
@@ -148,10 +149,20 @@ def _page_params(
     return params
 
 
+@dataclass(frozen=True, slots=True)
+class WrittenStats:
+    """Rows inserted for one event type by one store instance, and their ``len(body)`` sum."""
+
+    events: int
+    body_chars: int
+
+
 @dataclass(frozen=True)
 class _WriteResult:
     seqs: list[int]
     conflicts: list[tuple[UUID, int]]
+    inserted: list[tuple[str, int]]
+    """(type, len(body)) of each row actually inserted."""
 
 
 def _uuid_text(value: UUID | None) -> str | None:
@@ -218,6 +229,7 @@ class _Db:
         con = self.con
         seqs: list[int] = []
         conflicts: list[tuple[UUID, int]] = []
+        inserted: list[tuple[str, int]] = []
         con.execute("BEGIN IMMEDIATE")
         try:
             for event in events:
@@ -249,12 +261,13 @@ class _Db:
                 if seq is None:
                     raise RuntimeError("SQLite returned no rowid for an insert")
                 seqs.append(seq)
+                inserted.append((event.type, len(body)))
             con.execute("COMMIT")
         except BaseException:
             if con.in_transaction:
                 con.execute("ROLLBACK")
             raise
-        return _WriteResult(seqs=seqs, conflicts=conflicts)
+        return _WriteResult(seqs=seqs, conflicts=conflicts, inserted=inserted)
 
     def fetch_page(
         self,
@@ -293,6 +306,7 @@ class SqliteEventStore:
         self._db = db
         self._executor = executor
         self._conflicts = 0
+        self._written: dict[str, WrittenStats] = {}
         self._closed = False
 
     @classmethod
@@ -315,6 +329,14 @@ class SqliteEventStore:
     def duplicate_conflicts(self) -> int:
         return self._conflicts
 
+    @property
+    def written_by_type(self) -> Mapping[str, WrittenStats]:
+        """Read-only snapshot: rows this instance inserted since ``open``, by event type.
+
+        Duplicates, conflicts and rolled-back batches are not counted (RN6).
+        """
+        return MappingProxyType(dict(self._written))
+
     async def append(self, event: EventBase) -> int:
         (seq,) = await self.append_many([event])
         return seq
@@ -330,6 +352,9 @@ class SqliteEventStore:
         for event_id, seq in result.conflicts:
             self._conflicts += 1
             log_conflict(event_id, seq)
+        for type_name, chars in result.inserted:
+            old = self._written.get(type_name, WrittenStats(events=0, body_chars=0))
+            self._written[type_name] = WrittenStats(old.events + 1, old.body_chars + chars)
         return result.seqs
 
     def replay(
