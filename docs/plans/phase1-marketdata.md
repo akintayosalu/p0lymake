@@ -63,6 +63,7 @@ Inherited and binding: O1 to O12 and CF1 to CF7 (foundation, with CF3 as amended
 | MD10 | **Operator decision (2026-11-30): A. This amends foundation CF3 for array frames.** When a WS frame is a top-level JSON array, each element is its own message. Its events' `raw` is the **exact verbatim substring** of that element in the frame, the bytes as received with no re-serialisation. Single-object frames, including multi-asset `price_change`, keep the whole frame, as CF3 says. | S4, S5; foundation CF3 |
 | MD11 | **Operator decision (2026-11-30): A.** At startup, market data rebuilds its universe by folding past `market.discovered` and `market.lifecycle_changed` events, using the same pattern as discovery's OD10. It is a pure function over an iterable of events, and market data never imports the store. The runner feeds it the same replay it feeds discovery (CF14). | S7, S13 |
 | MD3b | **Operator decision (2026-12-02): considered and dropped.** "Remember prior picks" (restoring a game's earlier selections when it reopens after a game-wide stop of `accepting_orders`) is not built. Known limit: after such a stop and reopen, scope re-ranks from scratch, so a line that was only sticky can stop being recorded. Lines that merely go quiet (e.g. close spreads in a blowout) still accept orders and stay recorded. Revisit if the first live run shows lines dropping out. | S8 |
+| MD12 | **Operator decision (2026-12-02): stop market data on persistent parse errors.** A one-off bad frame still recovers through one `PARSE_ERROR` resync. A true format change must fail loudly: when a token's parse errors persist (more than `max_snapshot_retries` consecutive parse-error resyncs with no clean snapshot in between), market data stops every connection, logs one CRITICAL line naming the event type and asset, and publishes `DISCONNECTED(ERROR, detail)` per shard and then `STOPPED`. Discovery keeps running. The parse-error resync loop is bounded by the same count. No new event type or reason. | S10, S13 |
 
 ### 0.2 Open decisions
 
@@ -709,6 +710,12 @@ Acceptance criteria (tokens `a` and `b` are the two `session_nba_ml.jsonl` token
 19. Every `feed.status` built satisfies FS1 to FS5.
 20. **Empty scope publishes nothing (added 2026-11-30 after the S1 review).** `on_stop`, `on_disconnected`, `on_overflow` and any resync publish no `feed.status` when the token set they would report is empty. For example, after every token of a shard is removed (`UNSUBSCRIBED` already ended their validity), stopping or disconnecting that shard publishes nothing and raises nothing.
 21. **Parse-error tokens are cleaned (added 2026-11-30).** The asset ids taken from a `Malformed` frame are intersected with this core's current token set and de-duplicated with `tuple(sorted(set(...)))` before a `RESYNC_REQUESTED(PARSE_ERROR)`. Repeated ids give one entry. Ids this core does not hold are ignored, so another shard's tokens are never marked as in a gap. An empty result means no resync.
+22. **Parse-error loop is bounded (MD12, added 2026-12-02).** Each token counts consecutive parse-error resyncs; a snapshot for it with no parse error resets the count to 0. A parse error on a token that is already awaiting:
+    - from a `book` (a `Malformed` book, or a snapshot with an `invalid_level`) counts and resyncs again, because it is the failed reply
+    - from a `price_change` neither counts nor resyncs, because the token is already in a gap
+23. **Fail loudly (MD12).** When a token's count would exceed `max_snapshot_retries` (default 3, so on the 4th consecutive failure), `on_frame` sends no further resync for it and returns `Actions(fatal=<detail>)`, where the detail names the event type and the token. `Actions.fatal` is `None` otherwise. The core publishes nothing extra; S13 stops the service.
+24. **Frames after disconnect are ignored (added 2026-12-02).** `on_frame` while not connected returns empty `Actions` and uses no `local_seq`, so nothing is published after `DISCONNECTED`.
+25. **Opening frame is never skipped (added 2026-12-02).** If `on_connected` ran with an empty token set (no opening frame sent), the next `add_tokens` sends `opening_frames` (with `type: market` and `custom_feature_enabled: true`, MD5) instead of a bare subscribe frame.
 
 ### S11. marketdata: connection runner (async: reader, pinger, processor, reconnect)
 Files: `src/polymake/marketdata/connection.py`, `tests/marketdata/test_connection.py`, `tests/marketdata/fakes.py` (test-only `ScriptedWsTransport`)
@@ -811,6 +818,7 @@ Acceptance criteria:
 10. Every published event's `source == MARKETDATA`.
 11. Rate log: with the clock advanced 1 h after the `session_nba_ml.jsonl` script runs, exactly one INFO line is logged. Its per-type counts equal `stats` and equal the number of events of each type the fake bus received.
 12. Architecture: `polymake.marketdata.service` imports nothing from `polymake.discovery`, `polymake.store`, `polymake.bus` or `polymake.execution`.
+13. **Stop on fatal (MD12, added 2026-12-02).** When any shard's core returns `Actions(fatal=detail)`, the service logs one CRITICAL line with the detail, stops every connection, publishes `DISCONNECTED(ERROR, detail)` for each connected shard's tokens and then `STOPPED`, and does not reconnect. Discovery is unaffected.
 
 ### S14. integration: market data through the real bus, recorder and SQLite store (tests only)
 Files: `tests/integration/test_marketdata_record.py`, `tests/integration/gaps.py` (the test-only CF13 helper)
