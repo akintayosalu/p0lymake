@@ -1,0 +1,14 @@
+# Phase 1 runner config (docs/plans/phase1-runner.md, RN1). No credentials belong here.
+# Everything not set here uses the RunnerConfig defaults in src/polymake/runner.py.
+config_version = 1
+
+# Store, logs, run reports and the lock file. Move this to an external disk later (RN1).
+data_dir = "~/polymake-data"
+
+# Refuse to start, and stop cleanly, below this much free space (RN8). A string: Decimal.
+min_free_disk_gb = "20"
+
+[recorder]
+# Raw book payloads are kept for the first run (MD9). After about 24 h, stop the run,
+# set this to false and restart (RN7 B).
+retain_raw_book_events = true
