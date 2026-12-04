@@ -6,6 +6,7 @@ So far it holds:
 - RN1: ``RunnerConfig`` and ``load_config`` (TOML via ``tomllib``, ``config_version = 1``).
 - RN2: ``configure_logging`` (one rotating file plus stderr, UTC, run id on every line).
 - RN3: pure measurement functions (``fold_feed``, ``report_row``, ``format_line``).
+- RN4: ``SessionDeps`` and ``run_session`` (startup, monitor, faults and shutdown).
 
 The runner reads no process settings from outside its config file, and the config has no
 credential fields.
@@ -13,11 +14,18 @@ credential fields.
 
 from __future__ import annotations
 
+import asyncio
+import fcntl
+import json
 import logging
+import os
+import shutil
+import sqlite3
 import sys
 import time
 import tomllib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
 from logging.handlers import RotatingFileHandler
@@ -25,25 +33,45 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from polymake.bus import InProcessBus
+from polymake.contracts.bus import BackpressurePolicy, Subscription
+from polymake.contracts.clock import Clock
+from polymake.contracts.store import StoreFormatError
 from polymake.discovery.config import DiscoveryConfig
-from polymake.events import FeedStatus, FeedStatusKind, UtcDatetime
+from polymake.discovery.gamma_client import GammaSource
+from polymake.discovery.rehydrate import rehydrate
+from polymake.discovery.service import DiscoveryService
+from polymake.events import (
+    FeedStatus,
+    FeedStatusKind,
+    MarketDiscovered,
+    MarketLifecycleChanged,
+    UtcDatetime,
+)
 from polymake.events.feed import FeedReason
 from polymake.events.primitives import ExactDecimal
 from polymake.marketdata.config import MarketDataConfig
-from polymake.store.recorder import RecorderConfig
+from polymake.marketdata.service import MarketDataService
+from polymake.marketdata.transport import WsTransport
+from polymake.marketdata.universe import rehydrate_universe
+from polymake.store.recorder import Recorder, RecorderConfig
+from polymake.store.sqlite import SqliteEventStore
 
 __all__ = [
     "ConfigError",
     "FeedView",
     "RunnerConfig",
     "Sample",
+    "SessionDeps",
+    "SystemClock",
     "configure_logging",
     "fold_feed",
     "format_line",
     "load_config",
     "report_row",
+    "run_session",
 ]
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
@@ -108,6 +136,15 @@ class RunnerConfig(BaseModel):
         if v <= timedelta(0):
             raise ValueError(f"must be > 0, got {v}")
         return v
+
+    @model_validator(mode="after")
+    def _disk_check_within_report(self) -> RunnerConfig:
+        if self.disk_check_interval > self.report_interval:
+            raise ValueError(
+                f"disk_check_interval ({self.disk_check_interval}) must be <= "
+                f"report_interval ({self.report_interval})"
+            )
+        return self
 
 
 def load_config(path: Path | None) -> RunnerConfig:
@@ -397,8 +434,11 @@ def report_row(
     }
 
 
+_BYTES_PER_GB = Decimal(10**9)
+
+
 def _gb(n: int | None) -> str:
-    return "n/a" if n is None else f"{Decimal(n) / Decimal(10**9):.2f}GB"
+    return "n/a" if n is None else f"{Decimal(n) / _BYTES_PER_GB:.2f}GB"
 
 
 def format_line(row: Mapping[str, Any]) -> str:
@@ -418,3 +458,381 @@ def format_line(row: Mapping[str, Any]) -> str:
         f"rec_abandoned={row['recorder_abandoned']} stalls={row['bus_stalls']} "
         f"feed_dropped={row['feed_dropped']} raw={row['raw_book_events']}"
     )
+
+
+# --------------------------------------------------------------------------- RN4 session
+
+Sleep = Callable[[float], Awaitable[None]]
+StopReason = Literal[
+    "signal", "low_disk", "recorder_failed", "discovery_failed", "startup_failed", "runner_failed"
+]
+"""``stop_reason`` of the final row. The last two (not in the plan) cover a failed startup and
+a dead monitor or feed watcher."""
+
+_log = logging.getLogger(__name__)
+
+_DB_FILE = "events.sqlite"
+_LOCK_FILE = "polymake.lock"
+_FEED_SUBSCRIPTION = "runner.feed"
+
+
+class SystemClock:
+    """Wall-clock UTC. Safe from any thread (the store reads it on its worker thread)."""
+
+    def now(self) -> datetime:
+        return datetime.now(UTC)
+
+
+@dataclass(frozen=True, kw_only=True)
+class SessionDeps:
+    """What ``run_session`` needs from outside (RN4a). The caller owns and closes ``gamma``."""
+
+    run_id: UUID
+    clock: Clock
+    gamma: GammaSource
+    ws: WsTransport
+    stop: asyncio.Event
+    """Set by the caller (signal handler) to stop the session cleanly."""
+    sleep: Sleep = asyncio.sleep
+    """Drives the monitor, discovery and market-data timers. Shutdown never waits on it."""
+    disk_free: Callable[[Path], int] = lambda path: shutil.disk_usage(path).free
+    """Free bytes on the volume of a path (RN8)."""
+
+
+async def run_session(cfg: RunnerConfig, deps: SessionDeps) -> int:
+    """Record until ``deps.stop`` is set or a fault occurs (RN4a, RN4b), in the plan's order.
+
+    Returns 0 after a clean stop, 1 after any fault (including a shutdown stage that failed or
+    timed out) and 2 when startup is refused (lock, disk, ``run.json`` or store).
+    """
+    lock_path = cfg.data_dir / _LOCK_FILE
+    _log.info("startup: lock %s", lock_path)
+    fd = _take_lock(lock_path)
+    if fd is None:
+        return 2
+    try:
+        prepared = await _prepare(cfg, deps)
+        return 2 if prepared is None else await _Session(cfg, deps, *prepared).run()
+    finally:
+        _log.info("shutdown: lock released")
+        _release_lock(fd)
+
+
+def _take_lock(path: Path) -> int | None:
+    """``flock`` the lock file and write our pid into it; None (fd closed) on any failure."""
+    fd = -1
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = os.read(fd, 32).decode("ascii", "replace").strip() or "unknown"
+            _log.error("refusing to start: %s is held by pid %s", path, holder)
+        else:
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+            return fd
+    except OSError as e:
+        _log.error("refusing to start: cannot take the lock %s: %s", path, e)
+    if fd >= 0:
+        os.close(fd)
+    return None
+
+
+def _release_lock(fd: int) -> None:
+    """Empty the lock file (no stale pid), unlock and close."""
+    try:
+        os.ftruncate(fd, 0)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _low_disk(cfg: RunnerConfig, free: int) -> str | None:
+    """RN8: a message if below ``min_free_disk_gb`` (GB = 10^9 bytes), else None; 0 is off."""
+    if cfg.min_free_disk_gb > 0 and Decimal(free) < cfg.min_free_disk_gb * _BYTES_PER_GB:
+        return (
+            f"{_gb(free)} free on {cfg.data_dir} ({free} bytes), "
+            f"below min_free_disk_gb={cfg.min_free_disk_gb} GB (RN8)"
+        )
+    return None
+
+
+async def _prepare(cfg: RunnerConfig, deps: SessionDeps) -> tuple[Path, SqliteEventStore] | None:
+    """Startup stages 2 to 4: disk check, ``run.json``, open the store. None means refused."""
+    _log.info("startup: disk")
+    try:
+        free = deps.disk_free(cfg.data_dir)
+    except Exception as e:
+        _log.error("refusing to start: cannot read free disk space on %s: %s", cfg.data_dir, e)
+        return None
+    if (low := _low_disk(cfg, free)) is not None:
+        _log.error("refusing to start: %s", low)
+        return None
+    _log.info("startup: run.json")
+    started = deps.clock.now()
+    run_dir = cfg.data_dir / "runs" / f"{started.astimezone(UTC):%Y%m%dT%H%M%SZ}_{deps.run_id}"
+    meta = {
+        "run_id": str(deps.run_id),
+        "pid": os.getpid(),
+        "started_at": _iso_z(started),
+        "config": cfg.model_dump(mode="json"),
+    }
+    try:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "run.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    except OSError as e:
+        _log.error("refusing to start: cannot write %s: %s", run_dir / "run.json", e)
+        return None
+    _log.info("startup: store")
+    db = cfg.data_dir / _DB_FILE
+    try:
+        store = await SqliteEventStore.open(db, clock=deps.clock)
+    except (StoreFormatError, sqlite3.Error, OSError) as e:
+        _log.error("refusing to start: cannot open the store %s: %s", db, e)
+        return None
+    return run_dir, store
+
+
+def _file_size(path: Path) -> int:
+    return path.stat().st_size if path.exists() else 0
+
+
+async def _cancel_all(tasks: Iterable[asyncio.Task[Any] | None], timeout: float | None) -> int:
+    """Cancel unfinished ``tasks``, wait (bounded), log errors; return the number cancelled."""
+    tasks = [t for t in tasks if t is not None]
+    pending = [t for t in tasks if not t.done()]
+    for t in pending:
+        t.cancel()
+    if pending:
+        await asyncio.wait(pending, timeout=timeout)
+    for t in tasks:
+        if t.done() and not t.cancelled() and (exc := t.exception()) is not None:
+            _log.error("task %s ended with an error: %r", t.get_name(), exc, exc_info=exc)
+    return len(pending)
+
+
+class _Session:
+    """One session from the open store onward: services, monitor and shutdown."""
+
+    def __init__(
+        self, cfg: RunnerConfig, deps: SessionDeps, run_dir: Path, store: SqliteEventStore
+    ) -> None:
+        self.cfg, self.deps, self.run_dir, self.store = cfg, deps, run_dir, store
+        self.bus = InProcessBus()
+        # The recorder keeps real-time retry backoff (50 ms steps), not the injected sleep.
+        self.recorder = Recorder(self.bus, store, cfg.recorder)
+        self.feed: Subscription[FeedStatus] | None = None
+        self.view = FeedView(connections={}, stopped=False, last_error=None)
+        self.md: MarketDataService | None = None
+        self.discovery: DiscoveryService | None = None
+        self.feed_task: asyncio.Task[None] | None = None
+        self.discovery_task: asyncio.Task[None] | None = None
+        self.monitor_task: asyncio.Task[None] | None = None
+        self.history: list[Sample] = []
+        self.md_fatal: FeedStatus | None = None
+        """MD12: the fatal ``STOPPED``, or the ``DISCONNECTED(ERROR)`` just before it."""
+        self.fault = False
+        self.timeout = cfg.shutdown_timeout.total_seconds()
+
+    async def run(self) -> int:
+        reason: StopReason
+        try:
+            await self._start()
+        except Exception:
+            _log.exception("startup failed; shutting down")
+            self.fault = True
+            reason = "startup_failed"
+        else:
+            reason = await self._wait_for_stop()
+        await self._shutdown(reason)
+        return 1 if self.fault else 0
+
+    # --- startup (stages 5 to 10) ----------------------------------------------------------
+
+    async def _start(self) -> None:
+        cfg, deps, bus = self.cfg, self.deps, self.bus
+        _log.info("startup: recorder")
+        await self.recorder.start()
+        _log.info("startup: rehydrate")
+        since = deps.clock.now() - cfg.discovery.rehydrate_lookback
+        replay = self.store.replay(start=since, types=[MarketDiscovered, MarketLifecycleChanged])
+        past = [se.event async for se in replay]
+        state, _ = rehydrate(past)
+        universe, _ = rehydrate_universe(past)
+        counts = (len(state.tracks), len(universe.markets), len(past))
+        _log.info("rehydrate: discovery=%d marketdata=%d (events=%d)", *counts)
+        _log.info("startup: feed subscription %s", _FEED_SUBSCRIPTION)
+        # DROP_OLDEST: observability must never stall recording; STOPPED is always newest.
+        self.feed = bus.subscribe(
+            FeedStatus, name=_FEED_SUBSCRIPTION, policy=BackpressurePolicy.DROP_OLDEST
+        )
+        self.feed_task = asyncio.create_task(self._watch_feed(self.feed), name="feed watcher")
+        _log.info("startup: marketdata")
+        self.md = MarketDataService(
+            bus,
+            deps.clock,
+            cfg.marketdata,
+            deps.ws,
+            universe=universe,
+            sleep=deps.sleep,
+            run_id=deps.run_id,
+        )
+        await self.md.start()
+        _log.info("startup: discovery")
+        self.discovery = DiscoveryService(deps.gamma, bus, deps.clock, cfg.discovery, state=state)
+        self.discovery_task = asyncio.create_task(
+            self.discovery.run(sleep=deps.sleep), name="discovery"
+        )
+        _log.info("startup: monitor")
+        self._report(final=False, stop_reason=None)
+        self.monitor_task = asyncio.create_task(self._monitor(), name="monitor")
+
+    async def _watch_feed(self, feed: Subscription[FeedStatus]) -> None:
+        """Fold market data's feed status into ``view``; detect the MD12 fatal stop (RN4).
+
+        A ``STOPPED`` with a reason other than ``SHUTDOWN`` is fatal. Its detail is that of a
+        ``DISCONNECTED(ERROR)`` published just before it, never an older transient error.
+        """
+        cause: FeedStatus | None = None
+        """The previous event if it was a ``DISCONNECTED(ERROR)``."""
+        async for event in feed:
+            self.view = fold_feed(self.view, event)
+            p = event.payload
+            if p.kind is FeedStatusKind.STOPPED and p.reason is not FeedReason.SHUTDOWN:
+                self.md_fatal, self.fault = cause or event, True
+                _log.critical(
+                    "MD12: market data stopped on a fatal error (detail=%s); "
+                    "discovery keeps running and the exit code will be 1",
+                    self.md_fatal.payload.detail,
+                )
+            error = p.kind is FeedStatusKind.DISCONNECTED and p.reason is FeedReason.ERROR
+            cause = event if error else None
+
+    # --- running ---------------------------------------------------------------------------
+
+    async def _wait_for_stop(self) -> StopReason:
+        assert self.discovery_task and self.monitor_task and self.feed_task
+        discovery, monitor, feed = self.discovery_task, self.monitor_task, self.feed_task
+        stop = asyncio.create_task(self.deps.stop.wait())
+        recorder = asyncio.create_task(self.recorder.wait_finished())
+        try:
+            done, _ = await asyncio.wait(
+                {stop, recorder, discovery, monitor, feed}, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            await _cancel_all([stop, recorder], None)
+        if done == {stop}:
+            return "signal"
+        self.fault = True
+        if recorder in done:
+            _log.critical("recorder stopped while the bus is open (CF7); shutting down")
+            return "recorder_failed"
+        ended = discovery if discovery in done else feed if feed in done else monitor
+        exc = None if ended.cancelled() else ended.exception()
+        if ended is monitor and exc is None:
+            return "low_disk"  # the monitor logged it
+        _log.critical("%s stopped: %r; shutting down", ended.get_name(), exc, exc_info=exc)
+        return "discovery_failed" if ended is discovery else "runner_failed"
+
+    async def _monitor(self) -> None:
+        """Disk check every ``disk_check_interval``, a report row every ``report_interval``.
+
+        Returns only when the disk guard fires (RN8).
+        """
+        cfg, deps = self.cfg, self.deps
+        next_report = self.history[-1].at + cfg.report_interval
+        while True:
+            await deps.sleep(cfg.disk_check_interval.total_seconds())
+            free = deps.disk_free(cfg.data_dir)
+            if (low := _low_disk(cfg, free)) is not None:
+                _log.critical("low disk: %s; shutting down", low)
+                return
+            now = deps.clock.now()
+            if now >= next_report:
+                self._report(final=False, stop_reason=None)
+                while next_report <= now:
+                    next_report += cfg.report_interval
+
+    def _sample(self) -> Sample:
+        db = self.cfg.data_dir / _DB_FILE
+        md, rec, fatal = self.md, self.recorder, self.md_fatal
+        return Sample(
+            at=self.deps.clock.now(),
+            db_bytes=_file_size(db),
+            wal_bytes=_file_size(db.with_name(f"{_DB_FILE}-wal")),
+            free_disk_bytes=self.deps.disk_free(self.cfg.data_dir),
+            published_by_type=dict(md.stats.events_by_type) if md is not None else {},
+            written_by_type=dict(self.store.written_by_type),
+            tokens_subscribed=self.view.tokens_subscribed,
+            connections_open=self.view.connections_open,
+            marketdata_state="running" if fatal is None else "stopped_fatal",
+            marketdata_fatal_detail=None if fatal is None else fatal.payload.detail,
+            recorder_failed=rec.failed,
+            recorder_abandoned=rec.abandoned,
+            bus_stalls=self.bus.stalls,
+            feed_dropped=self.feed.dropped if self.feed is not None else 0,
+            raw_book_events=self.cfg.recorder.retain_raw_book_events,
+        )
+
+    def _report(self, *, final: bool, stop_reason: StopReason | None) -> None:
+        """Take a sample, append a row to ``measure.jsonl`` and log it (RN5)."""
+        history = self.history
+        history.append(self._sample())
+        # Growth looks back 24 h and rates need the previous sample; drop the rest.
+        while len(history) > 2 and history[0].at < history[-1].at - _DAY:
+            history.pop(0)
+        row = report_row(history, run_id=self.deps.run_id, final=final, stop_reason=stop_reason)
+        with (self.run_dir / "measure.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+        _log.info("measure: %s", format_line(row))
+
+    # --- shutdown --------------------------------------------------------------------------
+
+    async def _stage(self, name: str, work: Awaitable[object]) -> None:
+        """Await one shutdown step, bounded by ``shutdown_timeout``; never raises (RN4b)."""
+        try:
+            await asyncio.wait_for(work, self.timeout)
+        except TimeoutError:
+            self.fault = True
+            _log.warning("shutdown: %s timed out after %.3gs", name, self.timeout)
+        except Exception as e:
+            self.fault = True
+            _log.error("shutdown: %s failed: %s", name, e, exc_info=e)
+
+    async def _shutdown(self, reason: StopReason) -> None:
+        """CF6 order. The final row and ``store.close()`` run even if this is cancelled."""
+        _log.info("stopping the session: stop_reason=%s", reason)
+        try:
+            _log.info("shutdown: monitor")
+            await _cancel_all([self.monitor_task], self.timeout)
+            _log.info("shutdown: discovery")
+            if self.discovery is not None:
+                await self.discovery.stop(self.timeout)
+            _log.info("shutdown: marketdata")
+            if self.md is not None:
+                await self._stage("marketdata.stop", self.md.stop())
+            _log.info("shutdown: bus")
+            await self.bus.close(drain=True)
+            if self.feed_task is not None:
+                # Bounded: the watcher ends once its (drop-oldest) queue is drained.
+                await asyncio.wait({self.feed_task}, timeout=self.timeout)
+            if await _cancel_all([self.feed_task, self.discovery_task], self.timeout):
+                self.fault = True
+                _log.warning("shutdown: cancelled tasks that overran shutdown_timeout")
+            _log.info("shutdown: recorder")
+            await self._stage("recorder.stop", self.recorder.stop())
+        finally:
+            _log.info("shutdown: final report")
+            try:
+                self._report(final=True, stop_reason=reason)
+            except Exception:
+                self.fault = True
+                _log.exception("shutdown: final report failed")
+            _log.info("shutdown: store (duplicate_conflicts=%d)", self.store.duplicate_conflicts)
+            try:
+                await self.store.close()
+            except Exception:
+                self.fault = True
+                _log.exception("shutdown: store close failed")
