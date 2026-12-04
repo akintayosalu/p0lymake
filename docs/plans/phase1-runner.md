@@ -316,7 +316,15 @@ Acceptance criteria:
    - With `disk_free` dropping below the threshold at the second check, it logs CRITICAL, runs the normative shutdown, returns 1, and the final row has `stop_reason: "low_disk"`.
    - With `min_free_disk_gb = 0`, the guard never fires.
 5. **Timeout.** A WS connection whose `close()` never returns makes `marketdata.stop()` overrun. The runner logs WARNING `shutdown: marketdata.stop timed out`, still closes the bus and the store, and returns 1 within the hang guard.
-6. **No leaks.** No task leaks after any of criteria 1 to 5.
+6. **No leaks.** No task leaks after any of criteria 1 to 4. (Operator decision 2026-12-03: relaxed for criterion 5, since a close that never returns can leave market-data tasks behind; the real transport bounds close at 5 s and the process exits after.)
+7. **Review fixes (added 2026-12-03 after the RN4 review).**
+    - The store is always closed: `store.close()` and the final row run in a `finally` in shutdown, even if the session task is cancelled (RN11's forced exit), and `store.close` is not time-bounded.
+    - The lock file is emptied before unlock, so no stale pid is left after a clean exit. Any lock error closes the fd and returns 2. A `disk_free` error at startup returns 2.
+    - The MD12 detail is the `DISCONNECTED(ERROR)` detail published just before the fatal `STOPPED`, or `None`; an older transient error is never reported. MD12 is detected as `STOPPED` with a reason other than `SHUTDOWN`.
+    - If the feed watcher dies, it is logged and treated as a fault. Exceptions reaped during shutdown are logged.
+    - Config: `disk_check_interval` must be `<= report_interval`.
+    - RN4a criterion 4 is restated: market data's `marketdata.universe` subscription exists before discovery publishes (checked via the startup stage order), and market data subscribes the rehydrated universe's tokens. CONNECTED vs discovery seq order is not guaranteed (the WS handshake races the first Gamma poll).
+    - `gamma` is owned and closed by the caller (RN5), after `run_session` returns and so after the lock is released.
 
 ### RN5. runner: CLI, signals, entry point, runbook, live smoke
 Files: `src/polymake/runner.py`, `pyproject.toml` (`[project.scripts] polymake = "polymake.runner:main"`), `docs/runbook-phase1.md`, `tests/runner/test_main.py`, `tests/runner/test_live_runner.py`

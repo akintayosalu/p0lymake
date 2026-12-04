@@ -135,3 +135,9 @@ def test_runner_source_reads_no_environment() -> None:
     src = (REPO / "src" / "polymake" / "runner.py").read_text()
     assert "environ" not in src
     assert "getenv" not in src
+
+
+def test_disk_check_interval_must_not_exceed_report_interval(tmp_path: Path) -> None:
+    body = 'config_version = 1\nreport_interval = "PT5M"\ndisk_check_interval = "PT10M"\n'
+    with pytest.raises(ConfigError, match="disk_check_interval"):
+        load_config(_write(tmp_path, body))
