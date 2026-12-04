@@ -10,6 +10,9 @@ dependencies = [
   "websockets>=15",
 ]
 
+[project.scripts]
+polymake = "polymake.runner:main"
+
 [dependency-groups]
 dev = [
   "pytest>=8",

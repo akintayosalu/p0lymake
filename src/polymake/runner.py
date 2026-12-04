@@ -7,6 +7,7 @@ So far it holds:
 - RN2: ``configure_logging`` (one rotating file plus stderr, UTC, run id on every line).
 - RN3: pure measurement functions (``fold_feed``, ``report_row``, ``format_line``).
 - RN4: ``SessionDeps`` and ``run_session`` (startup, monitor, faults and shutdown).
+- RN5: ``main``, the ``polymake`` console entry point (CLI and signals).
 
 The runner reads no process settings from outside its config file, and the config has no
 credential fields.
@@ -14,12 +15,14 @@ credential fields.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import fcntl
 import json
 import logging
 import os
 import shutil
+import signal
 import sqlite3
 import sys
 import time
@@ -31,7 +34,7 @@ from decimal import ROUND_HALF_EVEN, Decimal
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol, runtime_checkable
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -40,7 +43,7 @@ from polymake.contracts.bus import BackpressurePolicy, Subscription
 from polymake.contracts.clock import Clock
 from polymake.contracts.store import StoreFormatError
 from polymake.discovery.config import DiscoveryConfig
-from polymake.discovery.gamma_client import GammaSource
+from polymake.discovery.gamma_client import GammaSource, HttpGammaClient
 from polymake.discovery.rehydrate import rehydrate
 from polymake.discovery.service import DiscoveryService
 from polymake.events import (
@@ -54,7 +57,7 @@ from polymake.events.feed import FeedReason
 from polymake.events.primitives import ExactDecimal
 from polymake.marketdata.config import MarketDataConfig
 from polymake.marketdata.service import MarketDataService
-from polymake.marketdata.transport import WsTransport
+from polymake.marketdata.transport import WebsocketsTransport, WsTransport
 from polymake.marketdata.universe import rehydrate_universe
 from polymake.store.recorder import Recorder, RecorderConfig
 from polymake.store.sqlite import SqliteEventStore
@@ -70,6 +73,7 @@ __all__ = [
     "fold_feed",
     "format_line",
     "load_config",
+    "main",
     "report_row",
     "run_session",
 ]
@@ -836,3 +840,86 @@ class _Session:
             except Exception:
                 self.fault = True
                 _log.exception("shutdown: store close failed")
+
+
+# --------------------------------------------------------------------------- RN5 entry point
+
+_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+_FORCED_EXIT = 130
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """The ``polymake`` command (RN5). Exit codes: 0, 1, 2 as ``run_session``; 130 forced."""
+    parser = argparse.ArgumentParser(prog="polymake", description="Phase 1 record-only runner.")
+    parser.add_argument("--config", type=Path, metavar="PATH", help="TOML runner config")
+    parser.add_argument(
+        "--check-config", action="store_true", help="print the effective config as JSON and exit"
+    )
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as e:
+        print(f"polymake: {e}", file=sys.stderr)
+        return 2
+    if args.check_config:
+        print(cfg.model_dump_json(indent=2))
+        return 0
+    run_id = uuid4()
+    log_dir = cfg.data_dir / "logs"
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        print(f"polymake: cannot create {log_dir}: {e}", file=sys.stderr)
+        return 2
+    teardown = configure_logging(cfg, log_dir=log_dir, run_id=run_id)
+    try:
+        _log.info("polymake: pid=%d run_id=%s data_dir=%s", os.getpid(), run_id, cfg.data_dir)
+        return asyncio.run(_run(cfg, run_id))
+    finally:
+        teardown()
+
+
+async def _run(cfg: RunnerConfig, run_id: UUID) -> int:
+    """Run one session under SIGINT/SIGTERM handlers; the caller-owned Gamma client closes last.
+
+    The first signal sets ``stop``; a second cancels the session (its ``finally`` still closes
+    the store) and gives 130 (RN11). The previous handlers are restored afterwards.
+    """
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    async with HttpGammaClient(cfg.discovery) as gamma:
+        deps = SessionDeps(
+            run_id=run_id,
+            clock=SystemClock(),
+            gamma=gamma,
+            ws=WebsocketsTransport(cfg.marketdata),
+            stop=stop,
+        )
+        session = asyncio.create_task(run_session(cfg, deps), name="session")
+        forced = False
+
+        def on_signal(sig: signal.Signals) -> None:
+            nonlocal forced
+            if not stop.is_set():
+                _log.warning("%s: stopping (send it again to force the exit)", sig.name)
+                stop.set()
+            elif not forced:
+                _log.warning("%s again: forcing the exit; the store is still closed", sig.name)
+                forced = True
+                session.cancel()
+
+        previous = {s: signal.getsignal(s) for s in _SIGNALS}
+        for s in _SIGNALS:
+            loop.add_signal_handler(s, on_signal, s)
+        try:
+            await asyncio.wait({session})
+        finally:
+            for s, handler in previous.items():
+                loop.remove_signal_handler(s)
+                if handler is not None:
+                    signal.signal(s, handler)
+        return _FORCED_EXIT if forced else session.result()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
