@@ -6,6 +6,7 @@ Reusable behavioural suites against real stores are S13, not here.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
+from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -13,9 +14,16 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from polymake.contracts.store import EventStore, StoredEvent, StoreFormatError
+from polymake.contracts.store import (
+    BookStore,
+    EventStore,
+    StoredEvent,
+    StoreFormatError,
+    WrittenStats,
+)
 from polymake.events.base import EventBase
-from polymake.events.marketdata import BookDelta, TradeObserved
+from polymake.events.book import BandEvent
+from polymake.events.marketdata import TradeObserved
 from tests.conftest import T0, make_trade, t
 
 GOLDEN = Path(__file__).resolve().parent.parent / "fixtures" / "events" / "golden"
@@ -57,6 +65,29 @@ class FakeStore:
         return None
 
 
+class FakeBookStore:
+    def read_book(
+        self,
+        token_id: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        batch_size: int = 1000,
+    ) -> AsyncIterator[BandEvent]:
+        return self._empty()
+
+    async def _empty(self) -> AsyncIterator[BandEvent]:
+        return
+        yield  # pragma: no cover
+
+    async def delete_book_before(self, cutoff: datetime, *, max_rows_per_step: int = 20_000) -> int:
+        return 0
+
+    @property
+    def book_duplicates(self) -> int:
+        return 0
+
+
 def test_stored_event_builds_and_is_frozen() -> None:
     trade = make_trade()
     se = StoredEvent(seq=1, recorded_at=t(5), event=trade)
@@ -86,11 +117,11 @@ def test_stored_event_recorded_at_converted_to_utc() -> None:
     assert se.recorded_at == t(5)
 
 
-def test_stored_event_json_decodes_book_delta() -> None:
-    body = (GOLDEN / "book.delta.json").read_text().strip()
+def test_stored_event_json_decodes_trade_observed() -> None:
+    body = (GOLDEN / "trade.observed.json").read_text().strip()
     js = f'{{"seq":3,"recorded_at":"2026-11-27T12:00:05+00:00","event":{body}}}'
     se = StoredEvent.model_validate_json(js)
-    assert isinstance(se.event, BookDelta)
+    assert isinstance(se.event, TradeObserved)
     assert se.seq == 3
 
 
@@ -142,3 +173,87 @@ def test_stored_event_recorded_at_rejects_unix_timestamps(bad: Any) -> None:
 def test_stored_event_seq_strict_int_at_least_one(seq: Any) -> None:
     with pytest.raises(ValidationError):
         StoredEvent.model_validate({"seq": seq, "recorded_at": T0, "event": make_trade()})
+
+
+def test_fake_book_store_assignable_to_protocol() -> None:
+    store: BookStore = FakeBookStore()
+    assert store.book_duplicates == 0
+
+
+async def test_fake_book_store_members_callable() -> None:
+    store: BookStore = FakeBookStore()
+    assert [x async for x in store.read_book("tokA", start=T0, end=t(5), batch_size=10)] == []
+    assert await store.delete_book_before(T0, max_rows_per_step=5) == 0
+
+
+def test_book_store_members_and_no_mutation_api() -> None:
+    for m in ["read_book", "delete_book_before", "book_duplicates"]:
+        assert hasattr(BookStore, m), m
+    for m in ["append", "update", "truncate"]:
+        assert not hasattr(BookStore, m), m
+
+
+def test_written_stats_fields() -> None:
+    assert [f.name for f in fields(WrittenStats)] == [
+        "events",
+        "body_chars",
+        "record_bytes",
+        "level_rows",
+    ]
+
+
+def test_event_store_docstring_states_band_routing() -> None:
+    doc = " ".join((EventStore.__doc__ or "").split())
+    lowered = doc.lower()
+    assert "same transaction" in lowered
+    assert "book table" in lowered
+    assert "`0`" in doc or "``0``" in doc
+    assert "ValueError" in doc
+    assert "replay" in doc
+    assert "refus" in lowered
+    assert "band" in lowered
+    assert "StoreFormatError" in doc
+    assert "unchanged" in lowered
+
+
+def _doc(obj: object) -> str:
+    return " ".join((getattr(obj, "__doc__", None) or "").split())
+
+
+def test_replay_docstring_states_band_never_replayed() -> None:
+    doc = _doc(EventStore.replay).lower()
+    assert "never" in doc
+    assert "band" in doc
+
+
+def test_append_docstring_states_band_dedup() -> None:
+    doc = _doc(EventStore.append)
+    assert "book key" in doc
+    assert "book_duplicates" in doc
+    assert "duplicate_conflicts" in doc
+
+
+def test_written_stats_record_bytes_is_required() -> None:
+    kwargs: dict[str, Any] = {"events": 1, "body_chars": 2}
+    with pytest.raises(TypeError):
+        WrittenStats(**kwargs)
+    ok = WrittenStats(events=1, body_chars=2, record_bytes=3)
+    assert ok.level_rows == 0
+
+
+def test_written_stats_docstring_semantics() -> None:
+    doc = _doc(WrittenStats)
+    assert "every row" in doc
+    assert "book_event" in doc
+    assert "book_level" in doc
+    assert "body_chars" in doc
+    assert "0 for band" in doc
+    assert "level_rows" in doc
+
+
+def test_delete_book_before_docstring() -> None:
+    doc = _doc(BookStore.delete_book_before)
+    assert "naive" in doc
+    assert "ValueError" in doc
+    assert "book_event" in doc
+    assert "max_rows_per_step" in doc

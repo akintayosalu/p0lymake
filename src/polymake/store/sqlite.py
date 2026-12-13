@@ -23,7 +23,7 @@ from typing import Any, TypeVar, cast
 from uuid import UUID
 
 from polymake.contracts.clock import Clock
-from polymake.contracts.store import StoredEvent, StoreFormatError
+from polymake.contracts.store import StoredEvent, StoreFormatError, WrittenStats
 from polymake.events.base import EventBase
 from polymake.events.registry import AnyEvent, dump_event, parse_event
 from polymake.store._common import (
@@ -147,14 +147,6 @@ def _page_params(
             params.extend(filter_params)
     params.append(limit)
     return params
-
-
-@dataclass(frozen=True, slots=True)
-class WrittenStats:
-    """Rows inserted for one event type by one store instance, and their ``len(body)`` sum."""
-
-    events: int
-    body_chars: int
 
 
 @dataclass(frozen=True)
@@ -353,8 +345,10 @@ class SqliteEventStore:
             self._conflicts += 1
             log_conflict(event_id, seq)
         for type_name, chars in result.inserted:
-            old = self._written.get(type_name, WrittenStats(events=0, body_chars=0))
-            self._written[type_name] = WrittenStats(old.events + 1, old.body_chars + chars)
+            old = self._written.get(type_name, WrittenStats(events=0, body_chars=0, record_bytes=0))
+            self._written[type_name] = WrittenStats(
+                old.events + 1, old.body_chars + chars, record_bytes=0
+            )
         return result.seqs
 
     def replay(
