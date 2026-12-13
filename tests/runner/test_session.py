@@ -195,6 +195,23 @@ async def test_c6_one_hourly_row_and_log_line_with_the_published_change(
     assert await rig.finish() == 0
 
 
+# 6b
+async def test_c6b_final_row_reports_the_last_live_feed_view_not_the_closed_one(
+    tmp_path: Path,
+) -> None:
+    data = tmp_path / "data"
+    await seed_store(data, seed_events())
+    cfg = quiet_config(data)
+    rig = make_rig(cfg, gamma=empty_gamma(cfg, lambda: NOW))
+    rig.start()
+    await rig.wait_started()
+    assert await rig.finish() == 0
+    final = rig.rows()[-1]
+    assert final["final"] is True and final["stop_reason"] == "signal"
+    assert final["tokens_subscribed"] == 2
+    assert final["connections_open"] == 1
+
+
 # 7
 async def test_c7_runs_until_stopped_with_one_row_per_hour_for_48_hours(
     tmp_path: Path,
