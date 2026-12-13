@@ -119,7 +119,7 @@ async def test_mutating_returned_mapping_does_not_affect_store(db: Path) -> None
         snap: Any = s.written_by_type
         expected = dict(snap)
         try:
-            snap["x"] = WrittenStats(events=1, body_chars=1)
+            snap["x"] = WrittenStats(events=1, body_chars=1, record_bytes=0)
             snap.pop("trade.observed", None)
             snap.clear()
         except TypeError:
