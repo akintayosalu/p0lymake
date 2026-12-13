@@ -114,7 +114,7 @@ def test_game_start_at_accepts_iso_str() -> None:
 
 # ---- Discovery plan S1 (OD8, OD9): new optional MarketInfo fields ----
 
-_NEW_FIELDS = ("league", "game_id", "sports_market_type", "protocol_version")
+_NEW_FIELDS = ("league", "game_id", "sports_market_type", "protocol_version", "neg_risk")
 
 
 def test_s1_c1_new_fields_default_none() -> None:
@@ -163,3 +163,65 @@ def test_s1_new_fields_dumped_as_null() -> None:
 
 def test_s1_c11_schema_version_is_one() -> None:
     assert _build().schema_version == 1
+
+
+# ---- book-storage plan E1 (BS24, criterion 7): MarketInfo.neg_risk ----
+
+
+def test_e1_neg_risk_defaults_to_none() -> None:
+    assert _build().payload.market.neg_risk is None
+
+
+@pytest.mark.parametrize("value", [True, False, None])
+def test_e1_neg_risk_kept(value: bool | None) -> None:
+    assert _build(neg_risk=value).payload.market.neg_risk is value
+
+
+def test_e1_neg_risk_rejects_non_bool_text() -> None:
+    with pytest.raises(ValidationError):
+        _build(neg_risk="maybe")
+
+
+def test_e1_factory_neg_risk() -> None:
+    from tests.conftest import make_discovered
+
+    assert make_discovered().payload.market.neg_risk is None
+    assert make_discovered(neg_risk=True).payload.market.neg_risk is True
+    assert make_discovered(neg_risk=False).payload.market.neg_risk is False
+
+
+def test_e1_neg_risk_dumped_between_market_id_and_outcomes() -> None:
+    import json
+
+    from polymake.events.registry import dump_event
+
+    text = dump_event(_build(neg_risk=False))
+    market = json.loads(text)["payload"]["market"]
+    assert market["neg_risk"] is False
+    assert list(market) == sorted(market)
+    assert '"neg_risk":false' in text
+
+
+def test_e1_updated_golden_round_trips_with_neg_risk() -> None:
+    from pathlib import Path
+
+    from polymake.events.registry import dump_event, parse_event
+
+    path = Path(__file__).resolve().parent.parent / "fixtures" / "events" / "golden"
+    text = (path / "market.discovered.json").read_text().rstrip("\n")
+    e = parse_event(text)
+    assert isinstance(e, MarketDiscovered)
+    assert e.payload.market.neg_risk is True
+    assert dump_event(e) == text
+
+
+def test_pre_e1_body_without_neg_risk_key_parses_to_none() -> None:
+    import json
+
+    from polymake.events.registry import dump_event, parse_event
+
+    data = json.loads(dump_event(_build()))
+    del data["payload"]["market"]["neg_risk"]
+    e = parse_event(json.dumps(data))
+    assert isinstance(e, MarketDiscovered)
+    assert e.payload.market.neg_risk is None

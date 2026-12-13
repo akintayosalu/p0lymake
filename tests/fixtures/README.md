@@ -57,3 +57,11 @@ Real Gamma responses curated from spike run `20261129T201328Z`. See `gamma/READM
 ## clob_ws/ (market-data plan S2)
 Real CLOB WebSocket frames curated from the operator's spike captures (`data/spike/`, git-ignored). Provenance, slices,
 measurements and the facts table are in `clob_ws/README.md`, which `tests/marketdata/test_clob_ws_fixtures.py` checks.
+
+## events/golden/book.band_snapshot.json, book.band_delta.json (book-storage plan E1)
+Hand-built from `docs/plans/phase1-book-storage.md` section 2.2 and the section 4 worked example (snapshot: the
+"before" book at `local_seq` 41; delta: frame 2, `local_seq` 43, with one entered level). Same canonical format and
+fixed `ts` as the other golden files. Unlike the other goldens, `event_id` is **derived**
+(`uuid5(BAND_NS, "tokA:<run_id>:<local_seq>")`, BS5) with `BAND_NS = uuid5(NAMESPACE_DNS, "band.polymake")`, pinned by
+`tests/events/test_book_band.py`; `run_id = UUID(int=100)`. `market.discovered.json` gained `"neg_risk":true` and the
+`market.discovered` line of `phase1_sample_stream.jsonl` gained `"neg_risk":null` (BS24).

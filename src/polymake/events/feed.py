@@ -1,6 +1,7 @@
 """Feed status events: connection and subscription state of a market-data feed.
 
-Plan: docs/plans/phase1-marketdata.md section 2.1 (resolves foundation CF1; rule CF13).
+Plan: docs/plans/phase1-marketdata.md section 2.1 (resolves foundation CF1; rule CF13,
+restated as CF21 by docs/plans/phase1-book-storage.md section 2.5).
 """
 
 from __future__ import annotations
@@ -60,6 +61,9 @@ class FeedReason(StrEnum):
     PARSE_ERROR = "parse_error"
     BACKPRESSURE = "backpressure"
     SNAPSHOT_TIMEOUT = "snapshot_timeout"
+    SEQ_GAP = "seq_gap"
+    """The exchange ``(epoch, seq)`` sequence gate failed for the asset (BS18, BS19);
+    ``detail`` is ``"gap"``, ``"epoch"`` or ``"unsequenced"``."""
     # UNSUBSCRIBED
     LIFECYCLE = "lifecycle"
     SCOPE = "scope"
@@ -80,6 +84,7 @@ _ALLOWED_REASONS: dict[FeedStatusKind, frozenset[FeedReason]] = {
             FeedReason.PARSE_ERROR,
             FeedReason.BACKPRESSURE,
             FeedReason.SNAPSHOT_TIMEOUT,
+            FeedReason.SEQ_GAP,
         }
     ),
     FeedStatusKind.UNSUBSCRIBED: frozenset({FeedReason.LIFECYCLE, FeedReason.SCOPE}),
@@ -159,33 +164,44 @@ def _feed_status_problems(p: FeedStatusPayload) -> list[str]:
 
 
 class FeedStatus(EventBase):
-    """Market-data feed status (CF1). How gaps are read from the store (CF13):
+    """Market-data feed status (CF1). How gaps are read from the store (CF21, which
+    restates CF13 for band events):
 
     Every feed status below is one **for the same** ``feed`` as T's book events
-    (``clob_market``); other feeds' statuses never affect CLOB book validity. For a
-    token T, within one market-data run (between a ``STARTED`` and the next
-    ``STARTED`` of that feed), T's recorded book is **valid** from a
-    ``book.snapshot`` for T until the first of these:
+    (``clob_market``) and the same market-data run R (its ``run_id``); other feeds'
+    statuses never affect CLOB book validity. For a token T and run R, T's recorded
+    book is **valid** from a ``book.band_snapshot`` of T in R until the first of these:
 
-    - a feed status whose ``token_ids`` contains T and whose ``kind`` is
-      ``RESYNC_REQUESTED``, ``UNSUBSCRIBED`` or ``DISCONNECTED``;
+    - a feed status of R whose ``token_ids`` contains T and whose ``kind`` is
+      ``RESYNC_REQUESTED`` (any reason, ``SEQ_GAP`` included), ``UNSUBSCRIBED`` or
+      ``DISCONNECTED``;
     - a feed status ``STOPPED`` or ``STARTED``;
-    - a ``local_seq`` discontinuity for T: the next book event's ``local_seq`` is not
-      the previous one plus 1. This catches events lost after publishing, for
-      example ``failed`` or ``abandoned`` in the recorder (CF7).
+    - a band event of T with another ``run_id``;
+    - a ``local_seq`` discontinuity among T's recorded band events in R: the next one's
+      ``local_seq`` is not the previous one plus 1. This catches events lost after
+      publishing, for example ``failed`` or ``abandoned`` in the recorder (CF7).
 
     At every other time T is **in a gap**. That includes the time between
     ``CONNECTED``/``SUBSCRIBED`` and T's first snapshot. Book events and trades
     recorded during a gap are still kept, but a book rebuilt from them is not
     trusted. A run with no ``STOPPED`` before the next ``STARTED`` ended in a crash.
+    Book rows and feed statuses are merged by ``ts``; at equal ``ts`` the feed status
+    sorts first.
 
-    "Valid" means "not inside a recorded gap". It does **not** mean "verified".
-    Under MD7 a book may disagree with the exchange's best bid/ask for up to
-    ``drift_backstop`` before a gap is recorded. Every ``book.delta`` keeps the
-    exchange's ``best_bid``/``best_ask``, so replay can find those intervals itself.
+    Exchange gaps are found live by market data's **sequence gate** (BS18, BS19): per
+    asset, every entry's exchange ``(epoch, seq)`` is checked against a cursor, and a
+    gap, an epoch change or a missing ``seq`` once the cursor is set is recorded as
+    ``RESYNC_REQUESTED(SEQ_GAP)``. Stored ``exchange_seq`` values have holes (changes
+    outside the band, and the sibling token's changes share the market's counter), so
+    stored ``exchange_seq`` must **not** be used as a gap test in replay.
+
+    "Valid" means "not inside a recorded gap". It does **not** mean "verified": every
+    band delta keeps the exchange's ``best_bid``/``best_ask``, so replay can check a
+    rebuilt book against them offline.
 
     There is no separate "resynced" event: ``RESYNC_REQUESTED`` is ended by the
-    token's next ``book.snapshot``, which is the authoritative end of the gap.
+    token's next snapshot, which is the authoritative end of the gap. Until E2 the
+    legacy ``book.snapshot``/``book.delta`` events follow the same rule (CF13).
     """
 
     type: Literal["feed.status"] = "feed.status"

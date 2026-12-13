@@ -19,6 +19,7 @@ from pydantic import BaseModel, ValidationError
 
 import polymake.events as events_pkg
 from polymake.events.base import EventBase
+from polymake.events.book import BandDelta, BandSnapshot
 from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
 from polymake.events.marketdata import BookDelta, BookSnapshot, TickSizeChanged, TradeObserved
@@ -31,6 +32,8 @@ from polymake.events.registry import (
     parse_event,
 )
 from tests.conftest import (
+    make_band_delta,
+    make_band_snapshot,
     make_delta,
     make_discovered,
     make_lifecycle,
@@ -51,6 +54,8 @@ EXPECTED_CLASS: dict[str, type[EventBase]] = {
     "market.lifecycle_changed.resolved_fifty_fifty.json": MarketLifecycleChanged,
     "book.snapshot.json": BookSnapshot,
     "book.delta.json": BookDelta,
+    "book.band_snapshot.json": BandSnapshot,
+    "book.band_delta.json": BandDelta,
     "trade.observed.json": TradeObserved,
     "feed.status.started.json": FeedStatus,
     "feed.status.connected.json": FeedStatus,
@@ -86,6 +91,13 @@ def _factory_events() -> list[EventBase]:
         make_delta(8, changes=(("BUY", "0.51", "12.00"), ("SELL", "0.52", "0"))),
         make_trade(9, price="0.500", size="10.50", causation_id=UUID(int=8), raw="{}"),
         make_trade(10, side=None),
+        make_discovered(11, neg_risk=True),
+        make_band_snapshot(local_seq=41),
+        make_band_snapshot(local_seq=44, bids=(), asks=(), exchange_epoch=None, exchange_seq=None),
+        make_band_delta(local_seq=43, entered=(("BUY", "0.44", "300"),)),
+        make_band_delta(
+            local_seq=45, best_bid="0", best_ask="1", exchange_epoch=None, exchange_seq=None
+        ),
     ]
 
 
@@ -95,15 +107,20 @@ def test_event_types_exact() -> None:
         "market.lifecycle_changed",
         "book.snapshot",
         "book.delta",
+        "book.band_snapshot",
+        "book.band_delta",
         "trade.observed",
         "feed.status",
         "book.tick_size_changed",
     }
+    assert len(EVENT_TYPES) == 9  # E1: 7 + 2 band types; E2 removes book.snapshot/book.delta (7)
 
 
 def test_event_types_maps_to_classes_and_is_read_only() -> None:
     assert EVENT_TYPES["trade.observed"] is TradeObserved
     assert EVENT_TYPES["book.delta"] is BookDelta
+    assert EVENT_TYPES["book.band_snapshot"] is BandSnapshot
+    assert EVENT_TYPES["book.band_delta"] is BandDelta
     with pytest.raises(TypeError):
         EVENT_TYPES["x"] = TradeObserved  # type: ignore[index]  # pyright: ignore
 
@@ -272,6 +289,8 @@ def test_json_number_price_rejected() -> None:
 def test_event_type_of() -> None:
     assert event_type_of(TradeObserved) == "trade.observed"
     assert event_type_of(BookSnapshot) == "book.snapshot"
+    assert event_type_of(BandSnapshot) == "book.band_snapshot"
+    assert event_type_of(BandDelta) == "book.band_delta"
     assert event_type_of(MarketLifecycleChanged) == "market.lifecycle_changed"
 
 
@@ -320,6 +339,16 @@ PUBLIC_NAMES = [
     "parse_event",
     "dump_event",
     "UnknownEventTypeError",
+    # book-storage E1
+    "BandSnapshot",
+    "BandSnapshotPayload",
+    "BandDelta",
+    "BandDeltaPayload",
+    "SideLevel",
+    "MicroPrice",
+    "MicroSize",
+    "to_micros",
+    "from_micros",
 ]
 
 
@@ -349,3 +378,20 @@ def test_payload_annotation_is_concrete_strict_model(cls: type[EventBase]) -> No
     assert issubclass(payload_type, BaseModel)
     assert payload_type is not BaseModel
     assert payload_type.model_config.get("extra") == "forbid"
+
+
+def test_band_goldens_carry_the_derived_event_id() -> None:
+    from polymake.events.book import band_event_id
+
+    for name in ("book.band_snapshot.json", "book.band_delta.json"):
+        e = parse_event((GOLDEN / name).read_text())
+        assert isinstance(e, BandSnapshot | BandDelta)
+        p = e.payload
+        assert e.event_id == band_event_id(p.token_id, p.run_id, p.local_seq)
+
+
+def test_band_event_ids_in_a_stream_are_unique_per_token_run_seq() -> None:
+    a = make_band_delta(local_seq=2)
+    assert a.event_id != make_band_delta(local_seq=3).event_id
+    assert a.event_id != make_band_delta(local_seq=2, token_id="tokB").event_id
+    assert a.event_id == make_band_delta(local_seq=2, ts=t(5)).event_id

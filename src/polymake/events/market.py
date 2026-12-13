@@ -60,6 +60,9 @@ class MarketInfo(BaseModel):
     """Gamma market ``sportsMarketType``, verbatim (F-TYPE). Not an enum."""
     protocol_version: str | None = None
     """Gamma market ``version`` (``"v1"`` / ``"v2"``), verbatim (OD9). Not an enum."""
+    neg_risk: bool | None = None
+    """Gamma event ``negRisk``; ``None`` when unknown (book-storage BS24). Decides which
+    outcome books market data records (BS15)."""
 
 
 class MarketDiscoveredPayload(BaseModel):

@@ -32,6 +32,14 @@ from polymake.events import (
     TradeObserved,
     TradePayload,
 )
+from polymake.events.book import (
+    BandDelta,
+    BandDeltaPayload,
+    BandSnapshot,
+    BandSnapshotPayload,
+    SideLevel,
+)
+from polymake.events.book import PriceLevel as BandPriceLevel
 
 # Session-wide network block (hard rule 3): hooks live in tests/_netblock.py.
 from ._netblock import (
@@ -181,7 +189,13 @@ def make_lifecycle(
     )
 
 
-def make_discovered(n: int = 1, *, ts: datetime = T0, raw: str | None = None) -> MarketDiscovered:
+def make_discovered(
+    n: int = 1,
+    *,
+    ts: datetime = T0,
+    raw: str | None = None,
+    neg_risk: bool | None = None,
+) -> MarketDiscovered:
     return MarketDiscovered(
         event_id=UUID(int=n),
         ts=ts,
@@ -201,7 +215,85 @@ def make_discovered(n: int = 1, *, ts: datetime = T0, raw: str | None = None) ->
                 liquidity=None,
                 event_slug=None,
                 accepting_orders=None,
+                neg_risk=neg_risk,
             ),
             raw=raw,
+        ),
+    )
+
+
+# --- band events (book-storage plan E1, section 2.2) ---------------------------------
+
+RUN1 = UUID(int=100)
+"""Default market-data run id for the band factories."""
+
+
+def make_band_snapshot(
+    *,
+    ts: datetime = T0,
+    local_seq: int = 1,
+    token_id: str = "tokA",
+    run_id: UUID = RUN1,
+    bids: tuple[tuple[str, str], ...] = (("0.48", "200"), ("0.5", "100")),
+    asks: tuple[tuple[str, str], ...] = (("0.55", "100"), ("0.52", "150")),
+    band_width: str = "0.05",
+    exchange_timestamp_ms: int | None = 1795780800123,
+    exchange_epoch: str | None = "P",
+    exchange_seq: int | None = 1000,
+) -> BandSnapshot:
+    """A ``BandSnapshot`` built with ``create`` (its ``event_id`` is derived, BS5).
+
+    Bids are ascending and asks descending, as the payload requires.
+    """
+    return BandSnapshot.create(
+        ts,
+        BandSnapshotPayload(
+            token_id=token_id,
+            condition_id="0xcond1",
+            run_id=run_id,
+            local_seq=local_seq,
+            exchange_timestamp_ms=exchange_timestamp_ms,
+            exchange_epoch=exchange_epoch,
+            exchange_seq=exchange_seq,
+            band_width=Decimal(band_width),
+            bids=tuple(BandPriceLevel(price=Decimal(p), size=Decimal(s)) for p, s in bids),
+            asks=tuple(BandPriceLevel(price=Decimal(p), size=Decimal(s)) for p, s in asks),
+        ),
+    )
+
+
+def make_band_delta(
+    *,
+    ts: datetime = T0,
+    local_seq: int = 2,
+    token_id: str = "tokA",
+    run_id: UUID = RUN1,
+    changes: tuple[tuple[str, str, str], ...] = (("BUY", "0.48", "250"),),
+    entered: tuple[tuple[str, str, str], ...] = (),
+    best_bid: str | None = "0.5",
+    best_ask: str | None = "0.52",
+    exchange_timestamp_ms: int | None = 1795780800123,
+    exchange_epoch: str | None = "P",
+    exchange_seq: int | None = 1001,
+) -> BandDelta:
+    """A ``BandDelta`` built with ``create``; ``changes``/``entered`` are (side, price, size)."""
+
+    def levels(raw: tuple[tuple[str, str, str], ...]) -> tuple[SideLevel, ...]:
+        return tuple(SideLevel(side=Side(s), price=Decimal(p), size=Decimal(z)) for s, p, z in raw)
+
+    return BandDelta.create(
+        ts,
+        BandDeltaPayload(
+            token_id=token_id,
+            condition_id="0xcond1",
+            run_id=run_id,
+            local_seq=local_seq,
+            exchange_timestamp_ms=exchange_timestamp_ms,
+            exchange_epoch=exchange_epoch,
+            exchange_seq=exchange_seq,
+            best_bid=None if best_bid is None else Decimal(best_bid),
+            best_ask=None if best_ask is None else Decimal(best_ask),
+            changes=levels(changes),
+            entered=levels(entered),
         ),
     )
