@@ -24,15 +24,35 @@ is still unknown.
 3. Update `data_dir` in `config/phase1.toml`.
 4. Restart (section 3).
 
+### External drive (HDD or SSD)
+
+An external drive is fine: the recorder appends at most a few hundred KB/s.
+
+- Format it **APFS** or **Mac OS Extended**, not exFAT. SQLite and the runner's lock rely on
+  file locking, which is unreliable on exFAT (Disk Utility shows and changes the format).
+- Point `data_dir` at it, e.g. `data_dir = "/Volumes/<drive>/polymake-data"`. The disk guard
+  then checks free space on that drive.
+- Keep spinning drives awake: start with `caffeinate -ims` (section 3) and turn off "Put hard
+  disks to sleep when possible" in System Settings > Energy.
+- Don't unplug it during a run. If it disconnects, the recorder's writes fail and the runner
+  shuts down cleanly with exit 1; data already written stays intact.
+- Exclude it from Time Machine and Spotlight (section 8).
+
 ## 3. Start
 
 Run in a terminal or a tmux session:
 
 ```
-caffeinate -i uv run polymake --config config/phase1.toml
+caffeinate -ims uv run polymake --config config/phase1.toml
 ```
 
+`-i` keeps the Mac from idle-sleeping, `-m` keeps the disk awake, and `-s` keeps the Mac awake
+while on power.
+
 ## 4. Stop and force stop
+
+(Paths below assume the default `data_dir`; replace `~/polymake-data` with yours, e.g. on an
+external drive.)
 
 - Stop: Ctrl-C, or `kill -TERM $(cat ~/polymake-data/polymake.lock)`. The runner shuts down
   in order and writes a final report row.
@@ -72,7 +92,7 @@ gives per-type rates without a scan.
 
 ## 8. Mac notes
 
-- Keep the Mac on power and run under `caffeinate -i`. Sleep suspends the process; on wake the
+- Keep the Mac on power and run under `caffeinate -ims`. Sleep suspends the process; on wake the
   feeds reconnect and the gap is recorded.
 - Exclude the data directory from Time Machine and Spotlight (System Settings), so the
   multi-GB store is not backed up every hour or indexed constantly.

@@ -759,8 +759,9 @@ class _Session:
                 while next_report <= now:
                     next_report += cfg.report_interval
 
-    def _sample(self) -> Sample:
+    def _sample(self, view: FeedView | None = None) -> Sample:
         db = self.cfg.data_dir / _DB_FILE
+        view = self.view if view is None else view
         md, rec, fatal = self.md, self.recorder, self.md_fatal
         return Sample(
             at=self.deps.clock.now(),
@@ -769,8 +770,8 @@ class _Session:
             free_disk_bytes=self.deps.disk_free(self.cfg.data_dir),
             published_by_type=dict(md.stats.events_by_type) if md is not None else {},
             written_by_type=dict(self.store.written_by_type),
-            tokens_subscribed=self.view.tokens_subscribed,
-            connections_open=self.view.connections_open,
+            tokens_subscribed=view.tokens_subscribed,
+            connections_open=view.connections_open,
             marketdata_state="running" if fatal is None else "stopped_fatal",
             marketdata_fatal_detail=None if fatal is None else fatal.payload.detail,
             recorder_failed=rec.failed,
@@ -780,10 +781,12 @@ class _Session:
             raw_book_events=self.cfg.recorder.retain_raw_book_events,
         )
 
-    def _report(self, *, final: bool, stop_reason: StopReason | None) -> None:
+    def _report(
+        self, *, final: bool, stop_reason: StopReason | None, view: FeedView | None = None
+    ) -> None:
         """Take a sample, append a row to ``measure.jsonl`` and log it (RN5)."""
         history = self.history
-        history.append(self._sample())
+        history.append(self._sample(view))
         # Growth looks back 24 h and rates need the previous sample; drop the rest.
         while len(history) > 2 and history[0].at < history[-1].at - _DAY:
             history.pop(0)
@@ -808,6 +811,7 @@ class _Session:
     async def _shutdown(self, reason: StopReason) -> None:
         """CF6 order. The final row and ``store.close()`` run even if this is cancelled."""
         _log.info("stopping the session: stop_reason=%s", reason)
+        live_view = self.view  # the final row reports the feed as it was, not as closed
         try:
             _log.info("shutdown: monitor")
             await _cancel_all([self.monitor_task], self.timeout)
@@ -830,7 +834,7 @@ class _Session:
         finally:
             _log.info("shutdown: final report")
             try:
-                self._report(final=True, stop_reason=reason)
+                self._report(final=True, stop_reason=reason, view=live_view)
             except Exception:
                 self.fault = True
                 _log.exception("shutdown: final report failed")
