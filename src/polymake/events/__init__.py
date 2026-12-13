@@ -1,6 +1,13 @@
 """Typed event models shared by every component (plan section 2)."""
 
 from polymake.events.base import EventBase
+from polymake.events.book import (
+    BandDelta,
+    BandDeltaPayload,
+    BandSnapshot,
+    BandSnapshotPayload,
+    SideLevel,
+)
 from polymake.events.feed import (
     FeedName,
     FeedReason,
@@ -32,6 +39,8 @@ from polymake.events.marketdata import (
 from polymake.events.primitives import (
     Component,
     LifecycleState,
+    MicroPrice,
+    MicroSize,
     PositiveSize,
     Price,
     ResolutionKind,
@@ -39,6 +48,8 @@ from polymake.events.primitives import (
     Size,
     Sport,
     UtcDatetime,
+    from_micros,
+    to_micros,
     utc_now,
 )
 from polymake.events.registry import (
@@ -55,6 +66,10 @@ __all__ = [
     "EVENT_TYPES",
     "RESERVED_EVENT_TYPES",
     "AnyEvent",
+    "BandDelta",
+    "BandDeltaPayload",
+    "BandSnapshot",
+    "BandSnapshotPayload",
     "BookDelta",
     "BookDeltaPayload",
     "BookMeta",
@@ -74,12 +89,15 @@ __all__ = [
     "MarketDiscoveredPayload",
     "MarketInfo",
     "MarketLifecycleChanged",
+    "MicroPrice",
+    "MicroSize",
     "OutcomeToken",
     "PositiveSize",
     "Price",
     "PriceLevel",
     "ResolutionKind",
     "Side",
+    "SideLevel",
     "Size",
     "Sport",
     "TickSizeChanged",
@@ -90,6 +108,8 @@ __all__ = [
     "UtcDatetime",
     "dump_event",
     "event_type_of",
+    "from_micros",
     "parse_event",
+    "to_micros",
     "utc_now",
 ]

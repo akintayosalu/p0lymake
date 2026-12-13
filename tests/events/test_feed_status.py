@@ -91,6 +91,7 @@ def test_c1_enum_values() -> None:
         "PARSE_ERROR": "parse_error",
         "BACKPRESSURE": "backpressure",
         "SNAPSHOT_TIMEOUT": "snapshot_timeout",
+        "SEQ_GAP": "seq_gap",
         "LIFECYCLE": "lifecycle",
         "SCOPE": "scope",
     }
@@ -241,6 +242,7 @@ _RESYNC_REASONS = {
     R.PARSE_ERROR,
     R.BACKPRESSURE,
     R.SNAPSHOT_TIMEOUT,
+    R.SEQ_GAP,
 }
 _UNSUB_REASONS = {R.LIFECYCLE, R.SCOPE}
 _ALLOWED: dict[FeedStatusKind, set[FeedReason | None]] = {
@@ -390,3 +392,51 @@ def test_c12_docstring_states_cf13_gap_rule() -> None:
     assert "valid" in low
     assert "verified" in low
     assert "gap" in low
+
+
+# book-storage plan E1, criterion 8 (BS18): SEQ_GAP is a RESYNC_REQUESTED reason only
+
+
+def test_e1_seq_gap_value() -> None:
+    assert R.SEQ_GAP.value == "seq_gap"
+
+
+def test_e1_resync_requested_seq_gap_builds() -> None:
+    e = _scoped(K.RESYNC_REQUESTED, R.SEQ_GAP, detail="gap")
+    assert e.payload.reason is R.SEQ_GAP
+    assert e.payload.detail == "gap"
+    for detail in ("epoch", "unsequenced"):
+        assert _scoped(K.RESYNC_REQUESTED, R.SEQ_GAP, detail=detail).payload.detail == detail
+
+
+def test_e1_resync_requested_seq_gap_round_trips() -> None:
+    e = _scoped(K.RESYNC_REQUESTED, R.SEQ_GAP, detail="gap")
+    assert parse_event(dump_event(e)) == e
+
+
+@pytest.mark.parametrize(
+    "kind", [K.UNSUBSCRIBED, K.DISCONNECTED, K.CONNECTED, K.SUBSCRIBED], ids=lambda k: k.value
+)
+def test_e1_seq_gap_rejected_for_other_kinds(kind: FeedStatusKind) -> None:
+    with pytest.raises(ValidationError):
+        _scoped(kind, R.SEQ_GAP)
+
+
+def test_e1_seq_gap_rejected_for_started_and_stopped() -> None:
+    with pytest.raises(ValidationError):
+        _status(K.STOPPED, reason=R.SEQ_GAP)
+    with pytest.raises(ValidationError):
+        _status(K.STARTED, reason=R.SEQ_GAP)
+
+
+# criterion 10: the FeedStatus docstring carries CF21, the sequence gate and the gap-test rule
+
+
+def test_e1_docstring_states_cf21_sequence_gate_and_gap_test_rule() -> None:
+    doc = FeedStatus.__doc__
+    assert doc is not None
+    assert "CF21" in doc
+    low = doc.lower()
+    assert "sequence gate" in low
+    assert "exchange_seq" in low
+    assert "gap test" in low

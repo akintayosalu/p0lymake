@@ -1,7 +1,7 @@
 """Event type registry and the canonical JSON codec.
 
 Plan: docs/plans/phase1-foundation.md section 2.4 (decisions O7, O10);
-docs/plans/phase1-marketdata.md section 2.3.
+docs/plans/phase1-marketdata.md section 2.3; docs/plans/phase1-book-storage.md section 2.3.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from typing import Annotated, Final
 from pydantic import Field, TypeAdapter, ValidationError
 
 from polymake.events.base import EventBase
+from polymake.events.book import BandDelta, BandSnapshot
 from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
 from polymake.events.marketdata import BookDelta, BookSnapshot, TickSizeChanged, TradeObserved
@@ -33,6 +34,8 @@ AnyEvent = Annotated[
     | MarketLifecycleChanged
     | BookSnapshot
     | BookDelta
+    | BandSnapshot
+    | BandDelta
     | TradeObserved
     | FeedStatus
     | TickSizeChanged,
@@ -58,6 +61,8 @@ _EVENT_CLASSES: Final[tuple[type[EventBase], ...]] = (
     MarketLifecycleChanged,
     BookSnapshot,
     BookDelta,
+    BandSnapshot,
+    BandDelta,
     TradeObserved,
     FeedStatus,
     TickSizeChanged,
