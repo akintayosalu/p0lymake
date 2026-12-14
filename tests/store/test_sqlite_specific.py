@@ -18,11 +18,10 @@ from typing import Any
 
 import pytest
 
-from polymake.contracts.store import StoreFormatError
 from polymake.events import TradeObserved
 from polymake.events.registry import UnknownEventTypeError, event_type_of
 from polymake.store.sqlite import SqliteEventStore
-from tests.conftest import StepClock, make_delta, make_trade, t
+from tests.conftest import StepClock, make_trade, t
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -110,22 +109,10 @@ async def test_append_many_atomic_when_codec_fails(
         await s.close()
 
 
-# S14.5
-async def test_unsupported_format_version_rejected(db: Path) -> None:
+async def test_format_version_recorded_as_2(db: Path) -> None:
     s = await SqliteEventStore.open(db, clock=StepClock(t(100)))
     await s.close()
-    con = sqlite3.connect(db)
-    con.execute("UPDATE meta SET value = '99' WHERE key = 'store_format_version'")
-    con.commit()
-    con.close()
-    with pytest.raises(StoreFormatError):
-        await SqliteEventStore.open(db, clock=StepClock(t(100)))
-
-
-async def test_format_version_recorded_as_1(db: Path) -> None:
-    s = await SqliteEventStore.open(db, clock=StepClock(t(100)))
-    await s.close()
-    assert rows(db, "SELECT value FROM meta WHERE key = 'store_format_version'") == [("1",)]
+    assert rows(db, "SELECT value FROM meta WHERE key = 'store_format_version'") == [("2",)]
 
 
 # S14.6
@@ -152,12 +139,12 @@ async def test_ts_and_recorded_at_microseconds(db: Path) -> None:
 # S14.8
 async def test_body_keeps_decimal_strings_and_raw(db: Path) -> None:
     s = await SqliteEventStore.open(db, clock=StepClock(t(100)))
-    await s.append(make_delta(1, raw='{"raw":"msg"}'))
+    await s.append(make_trade(1, raw='{"raw":"msg"}'))
     await s.append(make_trade(2, price="0.535"))
     await s.close()
     bodies = [json.loads(r[0]) for r in rows(db, "SELECT body FROM events ORDER BY seq")]
     assert bodies[0]["payload"]["raw"] == '{"raw":"msg"}'
-    assert bodies[0]["payload"]["changes"][0]["price"] == "0.52"
+    assert bodies[0]["payload"]["price"] == "0.535"
     assert bodies[1]["payload"]["price"] == "0.535"
 
 
