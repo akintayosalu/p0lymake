@@ -712,3 +712,211 @@ def test_bandbook_documented_order_is_bids_ascending_asks_descending() -> None:
     )
     assert [Decimal(x.price) for x in b.bids()] == [Decimal("0.44"), Decimal("0.48")]
     assert [Decimal(x.price) for x in b.asks()] == [Decimal("0.55"), Decimal("0.52")]
+
+
+# --- E1b / OQ13: canonical level order and shortest decimal form -----------------------------
+# Plan: docs/plans/phase1-book-storage.md section 0.2 (OQ13).
+# ASSUMPTION: "shortest form" means str(d) == format(d.normalize(), "f"): no trailing
+# fractional zeros and no exponent notation ("100", not "1E+2" or "100.000").
+
+
+def _shortest(d: Decimal) -> bool:
+    return str(d) == format(d.normalize(), "f")
+
+
+def _sl(side: str, price: str, size: str) -> SideLevel:
+    return SideLevel(side=Side(side), price=Decimal(price), size=Decimal(size))
+
+
+def _key(lv: SideLevel) -> tuple[str, str, str]:
+    return (lv.side.value, str(lv.price), str(lv.size))
+
+
+_CANON_CHANGES = [
+    _sl("BUY", "0.44", "10"),
+    _sl("BUY", "0.48", "250"),
+    _sl("SELL", "0.55", "0"),
+    _sl("SELL", "0.52", "7"),
+]
+_CANON_ENTERED = [
+    _sl("BUY", "0.46", "5"),
+    _sl("BUY", "0.47", "6"),
+    _sl("SELL", "0.54", "8"),
+    _sl("SELL", "0.53", "9"),
+]
+
+
+def _delta_with(changes: list[SideLevel], entered: list[SideLevel], **kw: Any) -> BandDelta:
+    p = BandDeltaPayload.model_validate(
+        _delta_payload(changes=changes, entered=entered, token_id="A", **kw)
+    )
+    return BandDelta.create(T0, p)
+
+
+def _assert_canonical(levels: tuple[SideLevel, ...]) -> None:
+    bids = [lv.price for lv in levels if lv.side is Side.BUY]
+    asks = [lv.price for lv in levels if lv.side is Side.SELL]
+    assert [lv.side for lv in levels] == [Side.BUY] * len(bids) + [Side.SELL] * len(asks)
+    assert bids == sorted(bids)
+    assert asks == sorted(asks, reverse=True)
+
+
+def test_delta_levels_are_canonicalised_whatever_the_input_order() -> None:
+    canonical = _delta_with(_CANON_CHANGES, _CANON_ENTERED)
+    shuffled = _delta_with(
+        [_CANON_CHANGES[i] for i in (3, 1, 2, 0)],
+        [_CANON_ENTERED[i] for i in (2, 1, 3, 0)],
+    )
+    reversed_ = _delta_with(_CANON_CHANGES[::-1], _CANON_ENTERED[::-1])
+    for d in (canonical, shuffled, reversed_):
+        _assert_canonical(d.payload.changes)
+        _assert_canonical(d.payload.entered)
+        assert [_key(x) for x in d.payload.changes] == [_key(x) for x in _CANON_CHANGES]
+        assert [_key(x) for x in d.payload.entered] == [_key(x) for x in _CANON_ENTERED]
+    assert shuffled == canonical
+    assert reversed_ == canonical
+    assert dump_event(shuffled) == dump_event(canonical)
+    assert dump_event(reversed_) == dump_event(canonical)
+
+
+def test_canonical_order_from_json_input_too() -> None:
+    p = BandDeltaPayload.model_validate(
+        _delta_payload(
+            changes=[_lv("SELL", "0.52", "7"), _lv("BUY", "0.48", "1"), _lv("BUY", "0.44", "2")],
+            entered=[_lv("SELL", "0.53", "1"), _lv("SELL", "0.54", "1")],
+        )
+    )
+    assert [(x.side.value, str(x.price)) for x in p.changes] == [
+        ("BUY", "0.44"),
+        ("BUY", "0.48"),
+        ("SELL", "0.52"),
+    ]
+    assert [str(x.price) for x in p.entered] == ["0.54", "0.53"]
+
+
+def test_changes_and_entered_stay_separate_when_canonicalised() -> None:
+    d = _delta_with(
+        [_sl("SELL", "0.52", "7"), _sl("BUY", "0.48", "1")],
+        [_sl("BUY", "0.46", "5")],
+    )
+    assert len(d.payload.changes) == 2
+    assert len(d.payload.entered) == 1
+    assert d.payload.entered[0].price == Decimal("0.46")
+
+
+def test_event_id_unchanged_by_level_order() -> None:
+    a = _delta_with(_CANON_CHANGES, _CANON_ENTERED)
+    b = _delta_with(_CANON_CHANGES[::-1], _CANON_ENTERED[::-1])
+    assert a.event_id == b.event_id == band_event_id("A", RUN1, 42)
+
+
+def test_delta_payload_numbers_are_shortest_form() -> None:
+    p = BandDeltaPayload.model_validate(
+        _delta_payload(
+            best_bid="0.50",
+            best_ask="0.520",
+            changes=[_lv("BUY", "0.480", "250.00"), _lv("SELL", "0.55", "0.000")],
+            entered=[_lv("BUY", "0.440", "100.000")],
+        )
+    )
+    assert p.best_bid == Decimal("0.5")
+    assert str(p.best_bid) == "0.5"
+    assert str(p.best_ask) == "0.52"
+    assert [(str(x.price), str(x.size)) for x in p.changes] == [("0.48", "250"), ("0.55", "0")]
+    assert [(str(x.price), str(x.size)) for x in p.entered] == [("0.44", "100")]
+    for x in p.changes + p.entered:
+        assert _shortest(x.price)
+        assert _shortest(x.size)
+
+
+def test_delta_shortest_form_with_trailing_zero_integers() -> None:
+    p = BandDeltaPayload.model_validate(
+        _delta_payload(changes=[_lv("BUY", "0.48", "1000.000"), _lv("BUY", "0.47", "1E+3")])
+    )
+    assert [str(x.size) for x in p.changes] == ["1000", "1000"]
+
+
+def test_delta_dump_shows_shortest_form() -> None:
+    d = _delta_with(
+        [_sl("BUY", "0.480", "250.00")],
+        [_sl("SELL", "0.5500", "100.000")],
+        best_bid="0.50",
+        best_ask="0.520",
+    )
+    dumped = json.loads(dump_event(d))["payload"]
+    assert dumped["best_bid"] == "0.5"
+    assert dumped["best_ask"] == "0.52"
+    assert dumped["changes"] == [{"price": "0.48", "side": "BUY", "size": "250"}]
+    assert dumped["entered"] == [{"price": "0.55", "side": "SELL", "size": "100"}]
+
+
+def test_delta_equal_by_value_across_representations() -> None:
+    a = _delta_with([_sl("BUY", "0.50", "100.000")], [], best_bid="0.50")
+    b = _delta_with([_sl("BUY", "0.5", "100")], [], best_bid="0.5")
+    assert a == b
+    assert dump_event(a) == dump_event(b)
+
+
+def test_snapshot_numbers_are_shortest_form() -> None:
+    p = BandSnapshotPayload.model_validate(
+        _snap_payload(
+            band_width="0.050",
+            bids=[_p("0.440", "320.00"), _p("0.48", "250.000")],
+            asks=[_p("0.5500", "100"), _p("0.52", "150.0")],
+        )
+    )
+    assert str(p.band_width) == "0.05"
+    assert [(str(x.price), str(x.size)) for x in p.bids] == [("0.44", "320"), ("0.48", "250")]
+    assert [(str(x.price), str(x.size)) for x in p.asks] == [("0.55", "100"), ("0.52", "150")]
+    dumped = json.loads(dump_event(BandSnapshot.create(T0, p)))["payload"]
+    assert dumped["band_width"] == "0.05"
+    assert dumped["bids"] == [{"price": "0.44", "size": "320"}, {"price": "0.48", "size": "250"}]
+    assert dumped["asks"] == [{"price": "0.55", "size": "100"}, {"price": "0.52", "size": "150"}]
+
+
+def test_snapshot_equal_by_value_across_representations() -> None:
+    a = BandSnapshot.create(
+        T0, BandSnapshotPayload.model_validate(_snap_payload(band_width="0.050"))
+    )
+    b = BandSnapshot.create(T0, BandSnapshotPayload.model_validate(_snap_payload()))
+    assert a == b
+    assert dump_event(a) == dump_event(b)
+
+
+def test_snapshot_is_not_reordered() -> None:
+    """E1b canonicalises deltas only; snapshot strict ordering is still validated (E1)."""
+    with pytest.raises(ValidationError, match="ascending"):
+        BandSnapshotPayload.model_validate(_snap_payload(bids=[_p("0.48", "1"), _p("0.44", "1")]))
+    with pytest.raises(ValidationError, match="descending"):
+        BandSnapshotPayload.model_validate(_snap_payload(asks=[_p("0.52", "1"), _p("0.55", "1")]))
+
+
+def test_unique_side_price_still_enforced_after_canonicalisation() -> None:
+    with pytest.raises(ValidationError, match="duplicate"):
+        _delta_with([_sl("BUY", "0.48", "1"), _sl("BUY", "0.480", "2")], [])
+    with pytest.raises(ValidationError, match="duplicate"):
+        _delta_with([_sl("BUY", "0.48", "1")], [_sl("BUY", "0.48", "2")])
+    # Same price on opposite sides is fine.
+    _delta_with([_sl("BUY", "0.5", "1"), _sl("SELL", "0.5", "2")], [])
+
+
+def test_entered_zero_size_and_empty_changes_still_rejected() -> None:
+    with pytest.raises(ValidationError):
+        _delta_with([_sl("BUY", "0.48", "1")], [_sl("BUY", "0.46", "0.00")])
+    with pytest.raises(ValidationError):
+        _delta_with([], [_sl("BUY", "0.46", "1")])
+
+
+def test_canonicalised_delta_replays_the_same_in_bandbook() -> None:
+    a = _delta_with(_CANON_CHANGES, _CANON_ENTERED)
+    b = _delta_with(_CANON_CHANGES[::-1], _CANON_ENTERED[::-1])
+    snap = BandSnapshot.create(
+        T0,
+        BandSnapshotPayload.model_validate(_snap_payload(token_id="A", local_seq=1)),
+    )
+    ba, bb = BandBook(), BandBook()
+    for book, ev in ((ba, a), (bb, b)):
+        book.apply(snap)
+        book.apply(ev)
+    assert ba.bids() == bb.bids()
+    assert ba.asks() == bb.asks()

@@ -24,6 +24,7 @@ import pytest
 from polymake.contracts.store import STORE_LOGGER_NAME
 from polymake.events import BandDelta, BandSnapshot, TradeObserved
 from polymake.events.book import BandBook, BandEvent
+from polymake.events.registry import dump_event
 from tests.conftest import (
     RUN1,
     StepClock,
@@ -451,3 +452,56 @@ def test_contract_suite_has_no_legacy_book_factories() -> None:
     text = (Path(__file__).parent / "test_store_contract.py").read_text()
     assert "make_snapshot(" not in text
     assert "make_delta(" not in text
+
+
+# --- E1b / OQ13: a stored band event reads back equal to the published one -----------
+
+
+async def test_non_canonical_level_order_round_trips_equal(store: FullStore) -> None:
+    snap = make_band_snapshot(ts=t(1), local_seq=1)
+    delta = make_band_delta(
+        ts=t(2),
+        local_seq=2,
+        changes=(
+            ("SELL", "0.52", "7"),
+            ("BUY", "0.48", "250"),
+            ("SELL", "0.55", "0"),
+            ("BUY", "0.44", "10"),
+        ),
+        entered=(
+            ("SELL", "0.53", "9"),
+            ("BUY", "0.47", "6"),
+            ("SELL", "0.54", "8"),
+            ("BUY", "0.46", "5"),
+        ),
+    )
+    await store.append_many([snap, delta])
+    got = await read(store)
+    assert got == [snap, delta]
+    stored = got[1]
+    assert isinstance(stored, BandDelta)
+    assert stored.payload == delta.payload
+    assert [(x.side.value, str(x.price)) for x in stored.payload.changes] == [
+        ("BUY", "0.44"),
+        ("BUY", "0.48"),
+        ("SELL", "0.55"),
+        ("SELL", "0.52"),
+    ]
+
+
+async def test_trailing_zero_numbers_round_trip_equal(store: FullStore) -> None:
+    delta = make_band_delta(
+        ts=t(2),
+        local_seq=2,
+        changes=(("BUY", "0.480", "250.00"),),
+        entered=(("BUY", "0.4400", "100.000"),),
+        best_bid="0.50",
+        best_ask="0.520",
+    )
+    snap = make_band_snapshot(
+        ts=t(1), local_seq=1, band_width="0.050", bids=(("0.480", "200.0"),), asks=()
+    )
+    await store.append_many([snap, delta])
+    got = await read(store)
+    assert got == [snap, delta]
+    assert [dump_event(e) for e in got] == [dump_event(snap), dump_event(delta)]

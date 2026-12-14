@@ -17,7 +17,7 @@ from itertools import pairwise
 from typing import Final, Literal, Self
 from uuid import NAMESPACE_DNS, UUID, uuid5
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from polymake.events.base import EventBase
 from polymake.events.primitives import (
@@ -113,6 +113,12 @@ def _unique_side_price(levels: tuple[SideLevel, ...]) -> list[str]:
     return problems
 
 
+def _canonical_key(level: SideLevel) -> tuple[int, int]:
+    """Bids first by price ascending, then asks by price descending (OQ13)."""
+    micros = to_micros(level.price)
+    return (0, micros) if level.side is Side.BUY else (1, -micros)
+
+
 class BandDeltaPayload(_BandMeta):
     """Recorded changes of one token for one frame (P1 to P4).
 
@@ -120,12 +126,22 @@ class BandDeltaPayload(_BandMeta):
     ``best_ask`` are the exchange-reported values, sentinels (0 and 1) passed through.
     ``changes`` hold absolute sizes (0 removes); ``entered`` are levels that came into
     the band at their current size (> 0). ``(side, price)`` is unique across both.
+
+    ``changes`` and ``entered`` are each put in canonical order (OQ13): bids by price
+    ascending, then asks by price descending, the order of ``BandSnapshotPayload`` and
+    ``BandBook``. So equal deltas compare and serialise equal whatever order the
+    producer used. The two tuples are never merged.
     """
 
     best_bid: MicroPrice | None = None
     best_ask: MicroPrice | None = None
     changes: tuple[SideLevel, ...] = Field(min_length=1)
     entered: tuple[SideLevel, ...] = ()
+
+    @field_validator("changes", "entered", mode="after")
+    @classmethod
+    def _canonical_order(cls, levels: tuple[SideLevel, ...]) -> tuple[SideLevel, ...]:
+        return tuple(sorted(levels, key=_canonical_key))
 
     @model_validator(mode="after")
     def _check_levels(self) -> Self:

@@ -108,6 +108,7 @@ The first real run wrote about 2.5 GB an hour, 99% of it order-book data in wide
 | OQ1 | **B:** subscribe both tokens, record `outcomes[0]`'s band book, record all trades from both. |
 | OQ1b | **Yes:** `both_books = "neg_risk"` is the default. |
 | OQ1c | **Decided 2026-12-13: "either says true".** A market's `neg_risk` is True if the parent event's `negRisk` or the market's own `negRisk` is the JSON boolean `true`; False if neither is true and at least one is `false`; None if neither is a boolean. It always leans towards recording both books (D1 review). |
+| OQ13 | **Decided 2026-12-14: canonical level order in the band event type.** `BandDeltaPayload` sorts `changes` and `entered` itself: bids by price ascending, then asks by price descending (the order `BandSnapshotPayload` and `BandBook` already use). Prices, sizes, best bid/ask and band width on band payloads are stored in shortest decimal form (`0.50` → `0.5`), exactly equal by value. So a band event read back from either store equals the published one, whatever order a producer used. Implemented in step E1b (events only; `event_id` is unaffected because it is derived from token, run and `local_seq`). |
 | OQ2 | `book_retention = 30 days`. |
 | OQ3 | `synchronous=NORMAL`. |
 | OQ4 | No converter; a fresh `data_dir`. |
@@ -222,6 +223,8 @@ The first real run wrote about 2.5 GB an hour, 99% of it order-book data in wide
 - `MicroPrice`/`MicroSize`: at most 6 dp, Decimal or str only (O9).
 - Prices are not assumed to sit on any tick (F12).
 
+**OQ13 (E1b):** `MicroPrice`/`MicroSize` hold the shortest plain decimal form (`"0.50"` → `0.5`, `"100.000"` → `100`), equal by value.
+
 ### 2.2 Band events (`events/book.py`, new)
 
 | Model | Fields |
@@ -234,6 +237,8 @@ The first real run wrote about 2.5 GB an hour, 99% of it order-book data in wide
 | `BandEvent`, `BandBook` | The alias, and the pure replay fold (BR1 to BR4): `apply`, `has_base`, `run_id`, `bids()`, `asks()`, `best_bid()`, `best_ask()`. |
 
 **Also in E1:** `MarketInfo.neg_risk: bool | None = None` (`events/market.py`), and `FeedReason.SEQ_GAP` in the `RESYNC_REQUESTED` group (`events/feed.py`).
+
+**OQ13 (E1b):** `BandDeltaPayload` sorts `changes` and `entered` separately into the canonical order: bids by price ascending, then asks by price descending. Consumers must not rely on producer order. Snapshots are not reordered (out-of-order sides still raise).
 
 ### 2.3 Registry
 E1 adds 2 types (9 in total). E2 removes `book.snapshot` and `book.delta` (**7 in total**: `market.discovered`, `market.lifecycle_changed`, `trade.observed`, `feed.status`, `book.tick_size_changed`, `book.band_snapshot`, `book.band_delta`).
@@ -473,6 +478,17 @@ Acceptance criteria:
 1. A fake is pyright-assignable to both Protocols.
 2. The docstring states the routing, the `0` entry, the `ValueError` and the format refusal.
 3. The test file has no `BookDelta`.
+
+### E1b. events: canonical level order and shortest form (OQ13, added 2026-12-14)
+Files: `src/polymake/events/{primitives,book}.py`, `src/polymake/store/_book.py` (docstring), `tests/events/test_book_band.py`, `tests/store/test_book_contract.py`
+
+**Adds:** the 2.1 and 2.2 OQ13 rules. **Deletes:** nothing.
+
+Acceptance criteria:
+1. A delta built with levels in any order equals, and dumps byte-identically to, one built in canonical order; `event_id` is unchanged.
+2. Every band payload number is in shortest plain form, equal by value to the input.
+3. A delta appended with non-canonical levels reads back `==` and with an identical dump from both stores.
+4. E1's validation (unique (side, price), snapshot ordering, band edges) still holds, and the band goldens round-trip.
 
 **MERGE GATE.**
 
