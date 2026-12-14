@@ -1,14 +1,15 @@
 """Market-data service: bus consumer, reconciler and the lifecycle of connections.
 
-Plan: docs/plans/phase1-marketdata.md step S13 (MD1 to MD4, MD9b, MD11, MD12; CF6, CF14).
+Plan: docs/plans/phase1-marketdata.md step S13 (MD3, MD4, MD9b, MD11, MD12; CF6, CF14).
 
 - ``start()`` publishes ``STARTED``, subscribes to discovery's market events, reconciles once
   from the hydrated universe (MD11) and starts the universe task and the hourly rate log.
 - The universe reader only folds events into the universe and sets a flag; it never awaits a
   publish, so discovery is never stalled (criterion 15). The reconciler waits for the flag, so
-  a burst is folded before it reconciles once and is ranked together (criterion 14).
-- One reconcile: scope (S8) gives the desired tokens, ``plan_shards`` (S9) the changes. They
-  are applied through each shard's ``SessionCore`` and carried out by its ``ShardConnection``.
+  a burst is folded before it reconciles once (criterion 14).
+- One reconcile: scope (book-storage M2) gives the desired tokens, ``plan_shards`` (S9) the
+  changes. They are applied through each shard's ``SessionCore`` and carried out by its
+  ``ShardConnection``.
   A removal is ``LIFECYCLE`` when the market is no longer eligible, ``SCOPE`` otherwise.
 - Every event goes through ``_publish``, which counts ``stats.events_by_type`` after a
   successful publish. The clock is wrapped in ``MonotonicClock`` so ``ts`` never decreases.
@@ -124,7 +125,7 @@ class MarketDataService:
         self._seq = SeqCounter()
         self._shards: dict[int, _Shard] = {}
         self._market_of: dict[str, str] = {}
-        """Market id of every placed token; its values are the sticky markets (MD1)."""
+        """Market id of every placed token; gives a removal its reason."""
         self._window: dict[str, int] = {}
         """Events published per type since the last rate line."""
         self._sub: Subscription[EventBase] | None = None
@@ -195,7 +196,7 @@ class MarketDataService:
 
     async def _reconcile(self) -> None:
         u, cfg = self._universe, self._cfg
-        selected = select_markets(u, cfg, sticky=frozenset(self._market_of.values()))
+        selected = select_markets(u, cfg)
         desired = tokens_for(selected, u, cfg)
         current = {sid: frozenset(s.tokens) for sid, s in self._shards.items()}
         plan = plan_shards(desired, current, cfg)

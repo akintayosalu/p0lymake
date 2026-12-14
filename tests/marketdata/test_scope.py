@@ -1,18 +1,29 @@
-"""S8: subscription scope (plan phase1-marketdata.md, MD1, MD2)."""
+"""M2: subscription scope (plan phase1-book-storage.md step M2; BS14, BS15, OQ1, OQ1b, OQ1c).
+
+Moneylines only (the config's ``market_types``), both outcome tokens, and a per-token
+``records_book`` flag. Ranking, top-N, liquidity floors and sticky selection are gone (RA3, RA4).
+"""
 
 from __future__ import annotations
 
+import inspect
 import random
-from decimal import Decimal
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+import pytest
 
 from polymake.events import EventBase, MarketInfo, ResolutionKind
-from polymake.marketdata.config import MarketDataConfig, ScopeConfig
+from polymake.marketdata import scope as scope_module
+from polymake.marketdata.config import MarketDataConfig
 from polymake.marketdata.scope import TokenRef, select_markets, tokens_for
 from polymake.marketdata.universe import Universe, apply, rehydrate_universe
 from tests.marketdata._universe_helpers import discovered, info, lifecycle
 
 CFG = MarketDataConfig()
-NONE: frozenset[str] = frozenset()
+BothBooks = Literal["never", "neg_risk", "always"]
+SCOPE_SRC = Path(scope_module.__file__)
 
 
 def build(infos: list[MarketInfo], state: str = "watching") -> Universe:
@@ -35,223 +46,250 @@ def game(
     totals: int = 0,
     prefix: str = "",
 ) -> list[MarketInfo]:
-    """Lines get distinct liquidities: spreads 1000+i, totals 5000+i (all distinct)."""
     out: list[MarketInfo] = []
-    for i in range(moneylines):
-        out.append(
+    for kind, count, liq in (
+        ("moneyline", moneylines, 900),
+        ("spreads", spreads, 1000),
+        ("totals", totals, 5000),
+    ):
+        short = {"moneyline": "ml", "spreads": "sp", "totals": "to"}[kind]
+        out.extend(
             info(
-                f"{prefix}ml{i:02d}",
+                f"{prefix}{short}{i:02d}",
                 game_id=game_id,
-                sports_market_type="moneyline",
-                liquidity=str(900 + i),
+                sports_market_type=kind,
+                liquidity=str(liq + i),
             )
-        )
-    for i in range(spreads):
-        out.append(
-            info(
-                f"{prefix}sp{i:02d}",
-                game_id=game_id,
-                sports_market_type="spreads",
-                liquidity=str(1000 + i),
-            )
-        )
-    for i in range(totals):
-        out.append(
-            info(
-                f"{prefix}to{i:02d}",
-                game_id=game_id,
-                sports_market_type="totals",
-                liquidity=str(5000 + i),
-            )
+            for i in range(count)
         )
     return out
 
 
-def test_criterion_1_nfl_game_moneyline_plus_top_4_lines() -> None:
-    infos = game("g1", spreads=30, totals=25)
-    u = build(infos)
-    sel = select_markets(u, CFG, sticky=NONE)
-    # highest liquidity among lines: totals 5024..5021
-    assert sel == {"ml00", "to24", "to23", "to22", "to21"}
-    assert len(tokens_for(sel, u, CFG)) == 10
+def cfg_with(**kw: Any) -> MarketDataConfig:
+    return MarketDataConfig.model_validate(kw)
 
 
-def test_criterion_2_top_n_zero_and_large() -> None:
+def flags(refs: frozenset[TokenRef], market_id: str) -> tuple[bool, bool]:
+    """(records_book of outcomes[0], of outcomes[1]) for one market."""
+    by_token = {r.token_id: r.records_book for r in refs if r.market_id == market_id}
+    assert set(by_token) == {f"{market_id}-tokA", f"{market_id}-tokB"}
+    return by_token[f"{market_id}-tokA"], by_token[f"{market_id}-tokB"]
+
+
+# --- 1: moneylines only --------------------------------------------------------------------
+
+
+def test_criterion_1_game_with_one_moneyline_30_spreads_25_totals_selects_moneyline_only() -> None:
     u = build(game("g1", spreads=30, totals=25))
-    zero = CFG.model_copy(update={"scope": ScopeConfig(top_n_per_game=0)})
-    assert select_markets(u, zero, sticky=NONE) == {"ml00"}
-    big = CFG.model_copy(update={"scope": ScopeConfig(top_n_per_game=100)})
-    assert len(select_markets(u, big, sticky=NONE)) == 56
+    assert select_markets(u, CFG) == {"ml00"}
+    assert len(tokens_for(select_markets(u, CFG), u, CFG)) == 2
 
 
-def test_criterion_3_soccer_three_moneylines_plus_four_lines() -> None:
+def test_criterion_1_soccer_three_moneylines_all_selected_lines_ignored() -> None:
     u = build(game("g2", moneylines=3, spreads=4, totals=4))
-    sel = select_markets(u, CFG, sticky=NONE)
-    assert len(sel) == 7
-    assert {"ml00", "ml01", "ml02"} <= sel
-    assert len(tokens_for(sel, u, CFG)) == 14
+    sel = select_markets(u, CFG)
+    assert sel == {"ml00", "ml01", "ml02"}
+    assert len(tokens_for(sel, u, CFG)) == 6
 
 
-def test_criterion_4_min_liquidity_floor() -> None:
-    infos = game("g1")
-    for n, liq in enumerate(["5000", "1000", "999", "10", "0"]):
-        infos.append(info(f"sp{n}", game_id="g1", sports_market_type="spreads", liquidity=liq))
-    cfg = CFG.model_copy(update={"scope": ScopeConfig(min_liquidity=Decimal("1000"))})
-    u = build(infos)
-    assert select_markets(u, cfg, sticky=NONE) == {"ml00", "sp0", "sp1"}
+def test_criterion_1_market_types_config_decides_the_type() -> None:
+    u = build(game("g1", spreads=2, totals=2))
+    cfg = cfg_with(market_types=["spreads"])
+    assert select_markets(u, cfg) == {"sp00", "sp01"}
+    both = cfg_with(market_types=["moneyline", "totals"])
+    assert select_markets(u, both) == {"ml00", "to00", "to01"}
 
 
-def test_criterion_5_ties_by_market_id_and_none_last() -> None:
-    infos = [info("ml", game_id="g", sports_market_type="moneyline", liquidity="1")]
-    # five tied lines, inserted in non-sorted order, plus one None-liquidity line
-    for mid in ("e", "b", "d", "a", "c"):
-        infos.append(info(f"t-{mid}", game_id="g", sports_market_type="totals", liquidity="50"))
-    infos.append(info("t-none", game_id="g", sports_market_type="totals", liquidity=None))
-    u = build(infos)
-    sel = select_markets(u, CFG, sticky=NONE)
-    assert sel == {"ml", "t-a", "t-b", "t-c", "t-d"}
-
-
-def test_criterion_5_none_liquidity_ranks_below_zero_and_fills_if_room() -> None:
+def test_criterion_1_no_ranking_or_cap_every_moneyline_is_selected() -> None:
     infos = [
-        info("ml", game_id="g", sports_market_type="moneyline"),
-        info("s-none", game_id="g", sports_market_type="spreads", liquidity=None),
-        info("s-zero", game_id="g", sports_market_type="spreads", liquidity="0"),
+        info(f"ml{n:02d}", game_id=str(n % 3), sports_market_type="moneyline", liquidity=None)
+        for n in range(40)
     ]
-    one = CFG.model_copy(update={"scope": ScopeConfig(top_n_per_game=1)})
-    u = build(infos)
-    assert select_markets(u, one, sticky=NONE) == {"ml", "s-zero"}
-    assert select_markets(u, CFG, sticky=NONE) == {"ml", "s-zero", "s-none"}
+    assert len(select_markets(build(infos), CFG)) == 40
 
 
-def test_criterion_6_sticky_spread_survives_higher_liquidity_newcomer() -> None:
-    infos = game("g1", spreads=4)  # sp00..sp03, all fit in top 4
-    u1 = build(infos)
-    sel1 = select_markets(u1, CFG, sticky=NONE)
-    assert sel1 == {"ml00", "sp00", "sp01", "sp02", "sp03"}
-    # T2: a much higher-liquidity spread becomes eligible
-    u2 = build(
-        [*infos, info("sp-new", game_id="g1", sports_market_type="spreads", liquidity="99999")]
-    )
-    without_sticky = select_markets(u2, CFG, sticky=NONE)
-    assert "sp00" not in without_sticky
-    sel2 = select_markets(u2, CFG, sticky=sel1)
-    assert len(sel2) == 6
-    assert sel2 == sel1 | {"sp-new"}
-    # once the sticky spread stops being eligible it drops out
-    u3, _ = apply(
-        u2, lifecycle("sp00", from_state="watching", to_state="watching", accepting_orders=False)
-    )
-    sel3 = select_markets(u3, CFG, sticky=sel2)
-    assert "sp00" not in sel3
-    assert {"ml00", "sp01", "sp02", "sp03", "sp-new"} <= sel3
+def test_criterion_1_game_id_none_moneylines_are_selected() -> None:
+    u = build([info("solo", game_id=None, sports_market_type="moneyline")])
+    assert select_markets(u, CFG) == {"solo"}
 
 
-def test_criterion_7_market_type_outside_scope_never_selected() -> None:
-    infos = [
-        *game("g1"),
-        info("fh", game_id="g1", sports_market_type="first_half_spreads", liquidity="999999"),
-        info("untyped", game_id="g1", sports_market_type=None, liquidity="999999"),
-    ]
-    u = build(infos)
-    assert select_markets(u, CFG, sticky=NONE) == {"ml00"}
-    assert select_markets(u, CFG, sticky=frozenset({"fh", "untyped"})) == {"ml00"}
+# --- 2: records_book table (OQ1, OQ1b, OQ1c) -------------------------------------------------
+
+TABLE: list[tuple[BothBooks, bool | None, tuple[bool, bool]]] = [
+    ("never", False, (True, False)),
+    ("never", True, (True, False)),
+    ("never", None, (True, False)),
+    ("neg_risk", False, (True, False)),
+    ("neg_risk", True, (True, True)),
+    ("neg_risk", None, (True, True)),
+    ("always", False, (True, True)),
+    ("always", True, (True, True)),
+    ("always", None, (True, True)),
+]
 
 
-def test_criterion_8_non_eligible_never_selected_even_when_sticky() -> None:
-    infos = game("g1", spreads=2)
-    discovered_only = build(infos, state="discovered")
-    everyone = frozenset(i.market_id for i in infos)
-    assert select_markets(discovered_only, CFG, sticky=everyone) == NONE
+@pytest.mark.parametrize(("mode", "neg_risk", "want"), TABLE)
+def test_criterion_2_records_book_table(
+    mode: BothBooks, neg_risk: bool | None, want: tuple[bool, bool]
+) -> None:
+    u = build([info("m", neg_risk=neg_risk)])
+    cfg = cfg_with(both_books=mode)
+    refs = tokens_for(select_markets(u, cfg), u, cfg)
+    assert flags(refs, "m") == want
+
+
+def test_criterion_2_default_both_books_is_neg_risk() -> None:
+    u = build([info("f", neg_risk=False), info("t", neg_risk=True), info("n", neg_risk=None)])
+    refs = tokens_for(select_markets(u, CFG), u, CFG)
+    assert flags(refs, "f") == (True, False)
+    assert flags(refs, "t") == (True, True)
+    assert flags(refs, "n") == (True, True)
+
+
+def test_criterion_2_outcomes_zero_is_the_book_token_not_the_lexicographic_first() -> None:
+    # Token ids sort the other way round to outcome order; outcomes[0] is "zzz".
+    u = build([info("m", tokens=("zzz", "aaa"), neg_risk=False)])
+    refs = tokens_for(select_markets(u, CFG), u, CFG)
+    assert {r.token_id: r.records_book for r in refs} == {"zzz": True, "aaa": False}
+
+
+def test_criterion_2_every_outcome_token_is_returned_with_market_fields() -> None:
+    u = build([info("m", game_id="g1", neg_risk=False)])
+    assert tokens_for(frozenset({"m"}), u, CFG) == {
+        TokenRef(
+            token_id="m-tokA",
+            condition_id="0xc-m",
+            market_id="m",
+            game_id="g1",
+            records_book=True,
+        ),
+        TokenRef(
+            token_id="m-tokB",
+            condition_id="0xc-m",
+            market_id="m",
+            game_id="g1",
+            records_book=False,
+        ),
+    }
+
+
+def test_criterion_2_token_ref_game_id_may_be_none() -> None:
+    u = build([info("solo", game_id=None)])
+    refs = tokens_for(frozenset({"solo"}), u, CFG)
+    assert {r.game_id for r in refs} == {None}
+    assert {r.market_id for r in refs} == {"solo"}
+
+
+def test_criterion_2_unknown_market_id_is_skipped() -> None:
+    u = build([info("m")])
+    assert tokens_for(frozenset({"ghost"}), u, CFG) == frozenset()
+
+
+def test_criterion_2_records_book_is_required() -> None:
+    kw: dict[str, Any] = {"token_id": "t", "condition_id": "c", "market_id": "m", "game_id": None}
+    with pytest.raises(TypeError):
+        TokenRef(**kw)
+    on = TokenRef(**kw, records_book=True)
+    off = TokenRef(**kw, records_book=False)
+    assert on != off
+    assert len({on, off}) == 2  # hashable (frozenset members)
+
+
+@pytest.mark.parametrize(
+    ("mode", "want"),
+    [
+        ("never", (True, False, False)),
+        ("neg_risk", (True, True, True)),
+        ("always", (True, True, True)),
+    ],
+)
+def test_criterion_2_three_outcome_market_flags_outcomes_after_the_first(
+    mode: BothBooks, want: tuple[bool, bool, bool]
+) -> None:
+    u = build([info("m", neg_risk=True, extra_tokens=("m-tokC",))])
+    cfg = cfg_with(both_books=mode)
+    refs = tokens_for(select_markets(u, cfg), u, cfg)
+    by_token = {r.token_id: r.records_book for r in refs}
+    assert by_token == dict(zip(("m-tokA", "m-tokB", "m-tokC"), want, strict=True))
+
+
+def test_criterion_2_three_outcome_market_with_neg_risk_false() -> None:
+    u = build([info("m", neg_risk=False, extra_tokens=("m-tokC",))])
+    refs = tokens_for(select_markets(u, CFG), u, CFG)
+    assert {r.token_id: r.records_book for r in refs} == {
+        "m-tokA": True,
+        "m-tokB": False,
+        "m-tokC": False,
+    }
+
+
+# --- 3: eligibility and determinism --------------------------------------------------------
+
+
+def test_criterion_3_non_eligible_markets_are_never_selected() -> None:
+    infos = [info("a"), info("b"), info("c")]
+    assert select_markets(build(infos, state="discovered"), CFG) == frozenset()
     u = build(infos)
     u, _ = apply(
         u,
         lifecycle(
-            "sp01",
+            "b",
             from_state="watching",
             to_state="resolved",
             resolution_kind=ResolutionKind.FIFTY_FIFTY,
         ),
     )
-    sel = select_markets(u, CFG, sticky=everyone)
-    assert sel == {"ml00", "sp00"}
-
-
-def test_criterion_9_game_id_none_groups_are_singletons() -> None:
-    infos = [
-        info("ml", game_id=None, sports_market_type="moneyline", liquidity="1"),
-        info("sp-a", game_id=None, sports_market_type="spreads", liquidity="1"),
-        info("sp-b", game_id=None, sports_market_type="spreads", liquidity="2"),
-        info("to-a", game_id=None, sports_market_type="totals", liquidity="3"),
-    ]
-    u = build(infos)
-    # each is its own group, so each lone line is the top 1 of its own group
-    assert select_markets(u, CFG, sticky=NONE) == {"ml", "sp-a", "sp-b", "to-a"}
-    zero = CFG.model_copy(update={"scope": ScopeConfig(top_n_per_game=0)})
-    assert select_markets(u, zero, sticky=NONE) == {"ml"}
-
-
-def test_criterion_10_tokens_both_by_default_first_when_configured() -> None:
-    u = build(game("g1", spreads=1))
-    sel = frozenset({"ml00", "sp00"})
-    both = tokens_for(sel, u, CFG)
-    assert both == {
-        TokenRef(token_id="ml00-tokA", condition_id="0xc-ml00", market_id="ml00", game_id="g1"),
-        TokenRef(token_id="ml00-tokB", condition_id="0xc-ml00", market_id="ml00", game_id="g1"),
-        TokenRef(token_id="sp00-tokA", condition_id="0xc-sp00", market_id="sp00", game_id="g1"),
-        TokenRef(token_id="sp00-tokB", condition_id="0xc-sp00", market_id="sp00", game_id="g1"),
-    }
-    first = CFG.model_copy(update={"tokens_per_market": "first"})
-    assert tokens_for(sel, u, first) == {
-        TokenRef(token_id="ml00-tokA", condition_id="0xc-ml00", market_id="ml00", game_id="g1"),
-        TokenRef(token_id="sp00-tokA", condition_id="0xc-sp00", market_id="sp00", game_id="g1"),
-    }
-
-
-def test_criterion_10_token_ref_game_id_may_be_none() -> None:
-    u = build([info("solo", game_id=None, sports_market_type="moneyline")])
-    (ref,) = tokens_for(
-        frozenset({"solo"}), u, CFG.model_copy(update={"tokens_per_market": "first"})
+    u, _ = apply(
+        u, lifecycle("c", from_state="watching", to_state="watching", accepting_orders=False)
     )
-    assert ref.game_id is None
-    assert ref.market_id == "solo"
+    assert select_markets(u, CFG) == {"a"}
 
 
-def test_criterion_11_deterministic_regardless_of_universe_order() -> None:
+def test_criterion_3_untyped_and_other_typed_markets_are_never_selected() -> None:
+    infos = [
+        info("ml"),
+        info("fh", sports_market_type="first_half_spreads"),
+        info("untyped", sports_market_type=None),
+    ]
+    assert select_markets(build(infos), CFG) == {"ml"}
+
+
+def test_criterion_3_deterministic_regardless_of_universe_order() -> None:
     infos = [
         *game("g1", spreads=8, totals=8),
         *game("g2", moneylines=2, spreads=6, prefix="x-"),
-        info("same-a", game_id="g3", sports_market_type="spreads", liquidity="5"),
-        info("same-b", game_id="g3", sports_market_type="spreads", liquidity="5"),
+        info("n1", game_id="g3", neg_risk=True),
+        info("n2", game_id="g3", neg_risk=False),
     ]
-    reference = select_markets(build(infos), CFG, sticky=NONE)
+    reference = select_markets(build(infos), CFG)
+    ref_tokens = tokens_for(reference, build(infos), CFG)
     rng = random.Random(7)
     for _ in range(10):
         shuffled = infos[:]
         rng.shuffle(shuffled)
         u = build(shuffled)
-        assert select_markets(u, CFG, sticky=NONE) == reference
-        assert tokens_for(reference, u, CFG) == tokens_for(reference, build(infos), CFG)
-    assert select_markets(build(infos), CFG, sticky=NONE) == reference
+        assert select_markets(u, CFG) == reference
+        assert tokens_for(reference, u, CFG) == ref_tokens
+    assert reference == {"ml00", "x-ml00", "x-ml01", "n1", "n2"}
 
 
-def test_review_sticky_below_min_liquidity_stays_selected() -> None:
-    infos = game("g1")
-    infos.append(info("sp-low", game_id="g1", sports_market_type="spreads", liquidity="5"))
-    infos.append(info("sp-high", game_id="g1", sports_market_type="spreads", liquidity="5000"))
-    # moneyline is below the floor too: the floor never applies to moneylines
-    cfg = CFG.model_copy(update={"scope": ScopeConfig(min_liquidity=Decimal("1000"))})
-    u = build(infos)
-    fresh = select_markets(u, cfg, sticky=NONE)
-    assert fresh == {"ml00", "sp-high"}
-    sel = select_markets(u, cfg, sticky=frozenset({"sp-low"}))
-    assert sel == {"ml00", "sp-high", "sp-low"}
+# --- 4: deletions in scope.py --------------------------------------------------------------
 
 
-def test_review_none_game_market_id_equal_to_other_game_id_not_grouped() -> None:
-    infos = game("g1", spreads=4)  # sp00..sp03, liquidity 1000..1003
-    infos.append(info("g1", game_id=None, sports_market_type="spreads", liquidity="1"))
-    u = build(infos)
-    sel = select_markets(u, CFG, sticky=NONE)
-    # "g1" (no game) is its own group, so it is its game's top 1 and is not crowded out
-    assert sel == {"ml00", "sp00", "sp01", "sp02", "sp03", "g1"}
+def test_criterion_4_select_markets_has_no_sticky_parameter() -> None:
+    params = inspect.signature(select_markets).parameters
+    assert "sticky" not in params
+    assert list(params) == ["universe", "cfg"]
+    with pytest.raises(TypeError):
+        select_markets(build([info("m")]), CFG, sticky=frozenset())  # pyright: ignore[reportCallIssue]
+
+
+def test_criterion_4_removed_helpers_are_gone() -> None:
+    for name in ("_top_lines", "_rank_key", "ScopeConfig"):
+        assert not hasattr(scope_module, name)
+
+
+def test_criterion_4_source_has_no_ranking_vocabulary() -> None:
+    src = SCOPE_SRC.read_text()
+    for word in ("liquidity", "top_n", "sticky", "tokens_per_market"):
+        assert not re.search(word, src, re.IGNORECASE), word

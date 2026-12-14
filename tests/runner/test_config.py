@@ -59,13 +59,11 @@ def test_load_values_and_tilde(tmp_path: Path) -> None:
         tmp_path,
         'config_version = 1\ndata_dir = "/Volumes/Ext/pm"\n'
         '[discovery]\npoll_interval = "PT2H"\n'
-        "[marketdata.scope]\ntop_n_per_game = 2\n"
         "[recorder]\nretain_raw_book_events = false\n",
     )
     c = load_config(p)
     assert c.data_dir == Path("/Volumes/Ext/pm")
     assert c.discovery.poll_interval == timedelta(hours=2)
-    assert c.marketdata.scope.top_n_per_game == 2
     assert c.recorder.retain_raw_book_events is False
     q = _write(tmp_path, 'config_version = 1\ndata_dir = "~/x"\n', "t.toml")
     assert load_config(q).data_dir == Path.home() / "x"
@@ -94,6 +92,8 @@ def test_config_version_required_and_pinned(tmp_path: Path, body: str) -> None:
         ('api_key = "x"\n', "api_key"),
         ('stop_after = "PT24H"\n', "stop_after"),
         ("[discovery]\nfoo = 1\n", "foo"),
+        ("[marketdata.scope]\ntop_n_per_game = 2\n", "scope"),
+        ('[marketdata]\ntokens_per_market = "first"\n', "tokens_per_market"),
     ],
 )
 def test_unknown_keys_rejected(tmp_path: Path, body: str, key: str) -> None:
@@ -186,3 +186,17 @@ def test_book_retention_at_least_one_day_loads(tmp_path: Path, value: str, days:
 def test_retention_interval_bounds_inclusive(tmp_path: Path, value: str, delta: timedelta) -> None:
     body = f'config_version = 1\nretention_interval = "{value}"\n'
     assert load_config(_write(tmp_path, body)).retention_interval == delta
+
+
+def test_m2_criterion_6_scope_table_is_refused_naming_scope(tmp_path: Path) -> None:
+    body = 'config_version = 1\n[marketdata.scope]\nmarket_types = ["moneyline"]\n'
+    with pytest.raises(ConfigError, match="scope"):
+        load_config(_write(tmp_path, body))
+
+
+def test_m2_criterion_6_marketdata_scope_lines_are_gone_from_this_file() -> None:
+    # Only the refusal tests above may name the table; the loading test must not.
+    src = Path(__file__).read_text()
+    first = src.index("def test_load_values_and_tilde")
+    last = src.index("def test_relative_data_dir_resolved")
+    assert "scope" not in src[first:last]

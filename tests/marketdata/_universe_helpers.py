@@ -40,6 +40,8 @@ def info(
     liquidity: str | None = None,
     accepting_orders: bool | None = True,
     tokens: tuple[str, str] | None = None,
+    neg_risk: bool | None = None,
+    extra_tokens: tuple[str, ...] = (),
 ) -> MarketInfo:
     a, b = tokens or (f"{market_id}-tokA", f"{market_id}-tokB")
     return MarketInfo(
@@ -48,7 +50,11 @@ def info(
         slug=None,
         question=f"Q {market_id}?",
         sport=Sport.NFL,
-        outcomes=(OutcomeToken(token_id=a, outcome="A"), OutcomeToken(token_id=b, outcome="B")),
+        outcomes=(
+            OutcomeToken(token_id=a, outcome="A"),
+            OutcomeToken(token_id=b, outcome="B"),
+            *(OutcomeToken(token_id=t, outcome=f"X{n}") for n, t in enumerate(extra_tokens)),
+        ),
         game_start_at=T0,
         liquidity=None if liquidity is None else Decimal(liquidity),
         event_slug=None,
@@ -56,6 +62,7 @@ def info(
         league="nfl",
         game_id=game_id,
         sports_market_type=sports_market_type,
+        neg_risk=neg_risk,
     )
 
 

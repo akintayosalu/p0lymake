@@ -1,16 +1,19 @@
 """Which markets and tokens market data subscribes to.
 
-Plan: docs/plans/phase1-marketdata.md step S8 (decisions MD1, MD2; carry-forward CF17).
+Plan: docs/plans/phase1-book-storage.md step M2 (BS14, BS15; OQ1, OQ1b, OQ1c).
+Every eligible market whose ``sports_market_type`` is in ``MarketDataConfig.market_types`` is
+selected (moneylines by default), and every outcome token is subscribed. Each token
+carries ``records_book``: ``outcomes[0]`` always records its band book; the other outcomes do
+under ``both_books = "always"``, or ``"neg_risk"`` unless the market is known not to be negRisk.
 Pure: every function takes the universe and config and returns a new value.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from dataclasses import dataclass
-from decimal import Decimal
 
-from polymake.marketdata.config import MarketDataConfig, ScopeConfig
+from polymake.events import MarketInfo
+from polymake.marketdata.config import MarketDataConfig
 from polymake.marketdata.universe import MarketView, Universe, eligible
 
 __all__ = ["TokenRef", "select_markets", "tokens_for"]
@@ -24,70 +27,50 @@ class TokenRef:
     condition_id: str
     market_id: str
     game_id: str | None
+    records_book: bool
+    """Whether this token's band book is published (BS15). Trades are recorded either way."""
 
 
-def _is_candidate(view: MarketView, scope: ScopeConfig) -> bool:
+def _is_selected(view: MarketView, cfg: MarketDataConfig) -> bool:
     smt = view.info.sports_market_type
-    return smt is not None and smt in scope.market_types and eligible(view)
+    return smt is not None and smt in cfg.market_types and eligible(view)
 
 
-def _rank_key(view: MarketView) -> tuple[bool, Decimal, str]:
-    """Liquidity descending, ``None`` last, ties by ``market_id`` ascending."""
-    liq = view.info.liquidity
-    return (liq is None, Decimal(0) if liq is None else -liq, view.info.market_id)
+def select_markets(universe: Universe, cfg: MarketDataConfig) -> frozenset[str]:
+    """Every eligible market whose type is in ``cfg.market_types`` (BS14)."""
+    return frozenset(mid for mid, view in universe.markets.items() if _is_selected(view, cfg))
 
 
-def _top_lines(lines: Iterable[MarketView], scope: ScopeConfig) -> list[str]:
-    floor = scope.min_liquidity
-    if floor is not None:
-        lines = [v for v in lines if v.info.liquidity is not None and v.info.liquidity >= floor]
-    ranked = sorted(lines, key=_rank_key)
-    return [v.info.market_id for v in ranked[: scope.top_n_per_game]]
-
-
-def select_markets(
-    universe: Universe, cfg: MarketDataConfig, *, sticky: frozenset[str]
-) -> frozenset[str]:
-    """MD1: every moneyline plus the top N other lines per game, plus still-eligible sticky."""
-    scope = cfg.scope
-    candidates = {mid: view for mid, view in universe.markets.items() if _is_candidate(view, scope)}
-    groups: dict[str, list[MarketView]] = {}
-    for mid, view in candidates.items():
-        # A market with no game id is its own group; prefix keys so they cannot collide.
-        key = f"g:{view.info.game_id}" if view.info.game_id is not None else f"m:{mid}"
-        groups.setdefault(key, []).append(view)
-
-    selected: set[str] = set()
-    for views in groups.values():
-        lines: list[MarketView] = []
-        for view in views:
-            if view.info.sports_market_type in scope.moneyline_types:
-                selected.add(view.info.market_id)
-            else:
-                lines.append(view)
-        selected.update(_top_lines(lines, scope))
-    selected.update(mid for mid in sticky if mid in candidates)
-    return frozenset(selected)
+def _others_record_book(info: MarketInfo, cfg: MarketDataConfig) -> bool:
+    """BS15: whether the outcomes after ``outcomes[0]`` record their band book too."""
+    match cfg.both_books:
+        case "never":
+            return False
+        case "always":
+            return True
+        case "neg_risk":
+            return info.neg_risk is not False
 
 
 def tokens_for(
     markets: frozenset[str], universe: Universe, cfg: MarketDataConfig
 ) -> frozenset[TokenRef]:
-    """MD2: both outcome tokens of each market, or only ``outcomes[0]`` under ``"first"``."""
+    """Every outcome token of each known market, with its ``records_book`` flag (OQ1 = B)."""
     refs: set[TokenRef] = set()
     for mid in markets:
         view = universe.markets.get(mid)
         if view is None:
             continue
         info = view.info
-        outcomes = info.outcomes if cfg.tokens_per_market == "both" else info.outcomes[:1]
+        others = _others_record_book(info, cfg)
         refs.update(
             TokenRef(
                 token_id=o.token_id,
                 condition_id=info.condition_id,
                 market_id=info.market_id,
                 game_id=info.game_id,
+                records_book=i == 0 or others,
             )
-            for o in outcomes
+            for i, o in enumerate(info.outcomes)
         )
     return frozenset(refs)
