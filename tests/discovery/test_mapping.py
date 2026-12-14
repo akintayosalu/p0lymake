@@ -41,7 +41,10 @@ from polymake.events.primitives import Sport
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "gamma"
 CFG = DiscoveryConfig()
+"""Defaults: moneylines only (book storage D1, RA5)."""
 MAIN_TYPES = {"moneyline", "spreads", "totals"}
+MAIN_CFG = DiscoveryConfig(market_types=frozenset(MAIN_TYPES))
+"""Explicit config for tests of spreads and totals, which the defaults exclude."""
 
 NFL = LeagueRef(code="nfl", sport=Sport.NFL, tag_id=450)
 NBA = LeagueRef(code="nba", sport=Sport.NBA, tag_id=745)
@@ -85,8 +88,10 @@ def _find(events: list[Json], market_type: str, *, slug: str | None = None) -> t
     raise AssertionError(f"no {market_type} market in fixture")
 
 
-def _mapped(market: Json, event: Json, league: LeagueRef = NFL) -> MarketObservation:
-    result = map_market(market, event=event, league=league, cfg=CFG)
+def _mapped(
+    market: Json, event: Json, league: LeagueRef = NFL, cfg: DiscoveryConfig = CFG
+) -> MarketObservation:
+    result = map_market(market, event=event, league=league, cfg=cfg)
     assert isinstance(result, MarketObservation), result
     return result
 
@@ -385,7 +390,7 @@ def test_s5_c4_extract_rejects_every_non_main_type_in_the_nfl_page() -> None:
     events = _events("events_nfl_p1.json")
     typed = [m for e in events for m in _markets(e) if m.get("sportsMarketType")]
     excluded = [m for m in typed if m["sportsMarketType"] not in MAIN_TYPES]
-    result = extract_observations(events, league=NFL, cfg=CFG)
+    result = extract_observations(events, league=NFL, cfg=MAIN_CFG)
     assert excluded
     assert result.rejected["market_type_excluded"] == len(excluded)
     assert all(o.info.sports_market_type in MAIN_TYPES for o in result.observations)
@@ -402,7 +407,7 @@ def test_s5_c5_companion_spreads_and_totals_are_accepted_with_the_main_game_id()
     events = _epl_page()
     main_slug = "epl-cov-ips-2026-12-01"
     companion_slug = "epl-cov-ips-2026-12-01-more-markets"
-    result = extract_observations(events, league=EPL, cfg=CFG)
+    result = extract_observations(events, league=EPL, cfg=MAIN_CFG)
 
     main_game_ids = {o.info.game_id for o in result.observations if o.info.event_slug == main_slug}
     assert main_game_ids == {"90114196"}
@@ -418,7 +423,7 @@ def test_s5_c5_companion_spreads_and_totals_are_accepted_with_the_main_game_id()
 def test_s5_c5_companion_market_is_accepted_by_map_market_alone() -> None:
     events = _epl_page()
     event, market = _find(events, "spreads", slug="epl-cov-ips-2026-12-01-more-markets")
-    obs = _mapped(market, event, EPL)
+    obs = _mapped(market, event, EPL, MAIN_CFG)
     assert obs.info.event_slug == "epl-cov-ips-2026-12-01-more-markets"
     assert obs.info.game_id == str(event["gameId"]) == "90114196"
     assert obs.info.market_id == market["id"]
@@ -426,7 +431,7 @@ def test_s5_c5_companion_market_is_accepted_by_map_market_alone() -> None:
 
 def test_s5_c5_lal_companion_main_lines_share_the_main_events_game_id() -> None:
     events = _events("events_lal_p1.json")
-    result = extract_observations(events, league=LEAGUE_OF_FILE["lal"], cfg=CFG)
+    result = extract_observations(events, league=LEAGUE_OF_FILE["lal"], cfg=MAIN_CFG)
     main = [o for o in result.observations if o.info.event_slug == "lal-rso-sev-2026-11-29"]
     companion = [
         o for o in result.observations if o.info.event_slug == "lal-rso-sev-2026-11-29-more-markets"
@@ -440,9 +445,9 @@ def test_s5_c5_companion_events_are_mapped_like_main_events() -> None:
     events = _epl_page()
     event, market = _find(events, "totals", slug="epl-cov-ips-2026-12-01-more-markets")
     as_main = {**event, "slug": "epl-cov-ips-2026-12-01"}
-    assert _mapped(market, event, EPL).info.model_copy(update={"event_slug": None}) == _mapped(
-        market, as_main, EPL
-    ).info.model_copy(update={"event_slug": None})
+    assert _mapped(market, event, EPL, MAIN_CFG).info.model_copy(
+        update={"event_slug": None}
+    ) == _mapped(market, as_main, EPL, MAIN_CFG).info.model_copy(update={"event_slug": None})
 
 
 # --- criterion 6: token and field problems -----------------------------------------------------
@@ -582,7 +587,7 @@ def test_s5_c8_raw_of_every_accepted_market_in_every_listing_matches_dumps() -> 
     for name in LISTING_FILES:
         events = _events(name)
         by_id = {m["id"]: m for e in events for m in _markets(e)}
-        result = extract_observations(events, league=_league_of(name), cfg=CFG)
+        result = extract_observations(events, league=_league_of(name), cfg=MAIN_CFG)
         for obs in result.observations:
             original = by_id[obs.info.market_id]
             assert obs.raw == json.dumps(original, ensure_ascii=False, separators=(",", ":"))
@@ -763,7 +768,7 @@ def test_s5_c11_accepted_ids_are_exactly_the_main_line_ids_of_the_fixture(name: 
     expected = [
         m["id"] for e in events for m in _markets(e) if m.get("sportsMarketType") in MAIN_TYPES
     ]
-    result = extract_observations(events, league=_league_of(name), cfg=CFG)
+    result = extract_observations(events, league=_league_of(name), cfg=MAIN_CFG)
     assert [o.info.market_id for o in result.observations] == expected
 
 
@@ -952,7 +957,7 @@ def _by_id(market_id: str) -> Json:
 
 
 def _mapped_by_id(market: Json, league: LeagueRef = NBA) -> MarketObservation:
-    result = map_by_id_market(market, league=league, cfg=CFG)
+    result = map_by_id_market(market, league=league, cfg=MAIN_CFG)
     assert isinstance(result, MarketObservation), result
     return result
 
@@ -1022,3 +1027,192 @@ def test_fid_by_id_map_does_not_mutate_its_input() -> None:
     before = copy.deepcopy(market)
     map_by_id_market(market, league=NBA, cfg=CFG)
     assert market == before
+
+
+# --- book storage D1: moneyline default and negRisk ---------------------------------------------
+# Criterion 2: under the defaults a real spread is excluded and a moneyline maps.
+# Criterion 3: ``MarketInfo.neg_risk`` is the event's ``negRisk`` (True/False), otherwise None.
+
+
+def test_d1_c2_under_defaults_a_real_spread_is_excluded_and_a_moneyline_maps() -> None:
+    assert DiscoveryConfig().market_types == {"moneyline"}
+    event, spread = _find(_events("events_nfl_p1.json"), "spreads")
+    rejected = _rejected(spread, event)
+    assert rejected.reason == "market_type_excluded"
+    assert rejected.market_id == spread["id"]
+    event, moneyline = _nfl_moneyline()
+    assert _mapped(moneyline, event).info.sports_market_type == "moneyline"
+
+
+def test_d1_c2_defaults_reject_totals_and_accept_them_with_an_explicit_config() -> None:
+    event, total = _find(_events("events_nfl_p1.json"), "totals")
+    assert _rejected(total, event).reason == "market_type_excluded"
+    assert _mapped(total, event, NFL, MAIN_CFG).info.sports_market_type == "totals"
+
+
+def test_d1_c2_extract_under_defaults_keeps_only_moneylines() -> None:
+    events = _events("events_nfl_p1.json")
+    moneylines = [
+        m["id"] for e in events for m in _markets(e) if m.get("sportsMarketType") == "moneyline"
+    ]
+    result = extract_observations(events, league=NFL, cfg=CFG)
+    assert moneylines
+    assert [o.info.market_id for o in result.observations] == moneylines
+    assert {o.info.sports_market_type for o in result.observations} == {"moneyline"}
+
+
+def test_d1_c3_nba_fixture_event_with_neg_risk_false_gives_false() -> None:
+    data = json.loads((FIXTURES / "event_nba-mia-cle-2026-11-29.json").read_text(encoding="utf-8"))
+    assert data["negRisk"] is False
+    market = next(m for m in data["markets"] if m.get("sportsMarketType") == "moneyline")
+    assert _mapped(market, data, NBA).info.neg_risk is False
+
+
+def test_d1_c3_soccer_fixture_events_with_neg_risk_true_give_true() -> None:
+    for name, league in (
+        ("event_epl-cov-ips-2026-12-01.json", EPL),
+        ("event_lal-rso-sev-2026-11-29.json", LEAGUE_OF_FILE["lal"]),
+        ("event_bun-dor-b04-2026-11-29.json", LEAGUE_OF_FILE["bun"]),
+    ):
+        data = json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+        assert data["negRisk"] is True, name
+        market = next(m for m in data["markets"] if m.get("sportsMarketType") == "moneyline")
+        assert _mapped(market, data, league).info.neg_risk is True, name
+
+
+@pytest.mark.parametrize(
+    "name", [n for n in LISTING_FILES if "_sea_" not in n and "_ucl_" not in n]
+)
+def test_d1_c3_every_listing_market_takes_its_events_neg_risk(name: str) -> None:
+    checked = 0
+    for event in _events(name):
+        assert isinstance(event["negRisk"], bool)
+        for market in _markets(event):
+            if market.get("sportsMarketType") not in MAIN_TYPES:
+                continue
+            info = _mapped(market, event, _league_of(name), MAIN_CFG).info
+            assert info.neg_risk is event["negRisk"]
+            checked += 1
+    if "_nfl_p2" not in name:  # NFL page 2 holds only excluded prop markets
+        assert checked > 0
+
+
+def test_d1_c3_listings_contain_both_neg_risk_values() -> None:
+    seen = {
+        _mapped(m, e, _league_of(n), MAIN_CFG).info.neg_risk
+        for n in LISTING_FILES
+        for e in _events(n)
+        for m in _markets(e)
+        if m.get("sportsMarketType") in MAIN_TYPES
+    }
+    assert seen == {True, False}
+
+
+_ABSENT: Any = object()
+"""Marks a ``negRisk`` key that is deleted rather than set."""
+_NEG_RISK_VALUES: list[Any] = [True, False, _ABSENT, None, "true", 1]
+"""Boolean true/false, missing, and non-boolean values (``1`` must not count as true)."""
+
+
+def _neg_risk_id(value: object) -> str:
+    return "absent" if value is _ABSENT else repr(value)
+
+
+def _neg_risk_expected(event_value: object, market_value: object) -> bool | None:
+    """Operator rule (2026-12-13): true if either is boolean true, else false if either is
+    boolean false, else None."""
+    values = [v for v in (event_value, market_value) if isinstance(v, bool)]
+    if any(v is True for v in values):
+        return True
+    return False if values else None
+
+
+def _set_neg_risk(obj: Json, value: Any) -> Json:
+    out = copy.deepcopy(obj)
+    out.pop("negRisk", None)
+    if value is not _ABSENT:
+        out["negRisk"] = value
+    return out
+
+
+def test_d1_c3_fixture_event_and_market_neg_risk_agree() -> None:
+    # The truth-table tests below rely on real markets carrying their own negRisk.
+    event, market = _nfl_moneyline()
+    assert isinstance(event["negRisk"], bool)
+    assert market["negRisk"] is event["negRisk"]
+
+
+@pytest.mark.parametrize("market_value", _NEG_RISK_VALUES, ids=_neg_risk_id)
+@pytest.mark.parametrize("event_value", _NEG_RISK_VALUES, ids=_neg_risk_id)
+def test_d1_c3_neg_risk_truth_table_map_market(event_value: Any, market_value: Any) -> None:
+    event, market = _nfl_moneyline()
+    info = _mapped(_set_neg_risk(market, market_value), _set_neg_risk(event, event_value)).info
+    assert info.neg_risk is _neg_risk_expected(event_value, market_value)
+
+
+def test_d1_c3_neg_risk_named_rows() -> None:
+    event, market = _nfl_moneyline()
+
+    def of(e: Any, m: Any) -> bool | None:
+        return _mapped(_set_neg_risk(market, m), _set_neg_risk(event, e)).info.neg_risk
+
+    assert of(False, True) is True  # the market's own true wins over an event false
+    assert of(True, False) is True
+    assert of(_ABSENT, False) is False
+    assert of(False, _ABSENT) is False
+    assert of(_ABSENT, _ABSENT) is None
+    assert of("true", 1) is None
+
+
+@pytest.mark.parametrize("market_value", _NEG_RISK_VALUES, ids=_neg_risk_id)
+@pytest.mark.parametrize("event_value", _NEG_RISK_VALUES, ids=_neg_risk_id)
+def test_d1_c3_neg_risk_truth_table_by_id_path(event_value: Any, market_value: Any) -> None:
+    market = _set_neg_risk(_by_id("7086116"), market_value)
+    market["events"] = [_set_neg_risk(market["events"][0], event_value)]
+    assert _mapped_by_id(market).info.neg_risk is _neg_risk_expected(event_value, market_value)
+
+
+def test_d1_c3_missing_neg_risk_everywhere_gives_none_and_the_market_still_maps() -> None:
+    event, market = _nfl_moneyline()
+    info = _mapped(_set_neg_risk(market, _ABSENT), _set_neg_risk(event, _ABSENT)).info
+    assert info.neg_risk is None
+    assert info.market_id == market["id"]
+
+
+def test_d1_c3_neg_risk_does_not_change_the_raw_or_other_fields() -> None:
+    event, market = _nfl_moneyline()
+    a = _mapped(market, event)
+    b = _mapped(_set_neg_risk(market, _ABSENT), _set_neg_risk(event, _ABSENT))
+    assert a.info.neg_risk is not None and b.info.neg_risk is None
+    assert a.info.model_copy(update={"neg_risk": None}) == b.info.model_copy(
+        update={"neg_risk": None}
+    )
+    assert a.raw == json.dumps(market, ensure_ascii=False, separators=(",", ":"))
+
+
+def test_d1_c3_by_id_market_neg_risk_from_fixtures() -> None:
+    checked = 0
+    for market in _by_id_markets():
+        info = _mapped_by_id(market).info
+        assert info.neg_risk is _neg_risk_expected(
+            market["events"][0].get("negRisk"), market.get("negRisk")
+        )
+        assert info.neg_risk is not None
+        checked += 1
+    assert checked >= 4
+
+
+def test_d1_c3_closed_listing_events_carry_neg_risk() -> None:
+    checked = 0
+    for name in ("closed_nba.json", "closed_nfl.json", "closed_epl.json"):
+        for event in _events(name):
+            for market in _markets(event):
+                if market.get("sportsMarketType") != "moneyline":
+                    continue
+                result = map_market(market, event=event, league=NBA, cfg=CFG)
+                if isinstance(result, MarketObservation):
+                    assert result.info.neg_risk == (
+                        event["negRisk"] if isinstance(event.get("negRisk"), bool) else None
+                    )
+                    checked += 1
+    assert checked > 0

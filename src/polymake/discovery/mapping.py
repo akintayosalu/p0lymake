@@ -69,6 +69,15 @@ def _opt_bool(value: object) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def _neg_risk(event_value: object, market_value: object) -> bool | None:
+    """OQ1c: ``True`` if either ``negRisk`` is the JSON boolean true, ``False`` if neither is
+    true and at least one is the boolean false, else ``None`` (non-booleans do not count)."""
+    flags = [v for v in (event_value, market_value) if isinstance(v, bool)]
+    if not flags:
+        return None
+    return any(flags)
+
+
 def _opt_str(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
@@ -108,6 +117,9 @@ def map_market(
 
     Checks run in this order: not a game market, type excluded, missing field,
     unparseable token/outcome lists, outcome/token mismatch.
+
+    ``neg_risk`` combines the event's and the market's ``negRisk`` (OQ1c, book storage D1):
+    true if either is boolean true, false if neither is but one is boolean false, else ``None``.
     """
     market_id = gamma_id_str(market.get("id"))
 
@@ -170,6 +182,7 @@ def map_market(
         game_id=gamma_id_str(event.get("gameId")),
         sports_market_type=market_type,
         protocol_version=_opt_str(market.get("version")),
+        neg_risk=_neg_risk(event.get("negRisk"), market.get("negRisk")),
     )
     return MarketObservation(
         info=info,

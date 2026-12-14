@@ -185,6 +185,10 @@ async def test_c1_store_holds_every_in_scope_market_and_lifecycle_events_parse(
     discovered = [e for e in stored if isinstance(e, MarketDiscovered)]
     assert len(discovered) == len(exp.order)
     assert {e.payload.market.market_id for e in discovered} == set(exp.order)
+    # Book storage D1 (criterion 4): the defaults discover moneylines only. The count is the
+    # 38 distinct moneyline markets across the eight league listing fixtures (236 markets in all).
+    assert {e.payload.market.sports_market_type for e in discovered} == {"moneyline"}
+    assert len(discovered) == 38
 
     lifecycle = [e for e in stored if isinstance(e, MarketLifecycleChanged)]
     assert lifecycle

@@ -475,3 +475,39 @@ def test_listing_envelope_keys(name: str) -> None:
 def test_epl_page_two_has_in_scope_market() -> None:
     types = {m.get("sportsMarketType") for _, m in all_markets("events_epl_p2.json")}
     assert types & MAIN_TYPES
+
+
+# 12. event-level negRisk (book storage D1)
+
+
+def test_every_kept_event_carries_a_boolean_neg_risk() -> None:
+    seen: set[bool] = set()
+    for name in json_files():
+        if not re.match(r"^(event|events|closed|companions)_", name):
+            continue
+        for event in events_of(name):
+            assert isinstance(event.get("negRisk"), bool), (name, event.get("slug"))
+            seen.add(event["negRisk"])
+    assert seen == {True, False}
+
+
+def test_by_id_fixture_parent_events_carry_neg_risk() -> None:
+    for name in ("markets_by_id.json", "markets_by_id_paged.json"):
+        for market in load(name)["markets"]:
+            assert isinstance(market["events"][0].get("negRisk"), bool), (name, market["id"])
+
+
+def test_known_events_neg_risk_values() -> None:
+    expected = {
+        "event_nba-mia-cle-2026-11-29.json": False,
+        "event_nfl-no-cin-2026-11-29.json": False,
+        "event_epl-cov-ips-2026-12-01.json": True,
+        "event_lal-rso-sev-2026-11-29.json": True,
+        "event_bun-dor-b04-2026-11-29.json": True,
+    }
+    for name, value in expected.items():
+        assert events_of(name)[0]["negRisk"] is value, name
+
+
+def test_readme_documents_neg_risk() -> None:
+    assert "negRisk" in (FIXTURES / "README.md").read_text(encoding="utf-8")
