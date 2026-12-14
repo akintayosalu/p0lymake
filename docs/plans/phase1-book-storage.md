@@ -592,7 +592,7 @@ Acceptance criteria:
 ### M5. marketdata: switch to band events (session core, sequence gate, targeted overflow, mirror counter) and delete the legacy and drift paths
 Files:
 - **src:** `src/polymake/marketdata/{session,stats,book,mapping,frames,config,connection,service}.py`, `src/polymake/events/feed.py`
-- **tests (marketdata):** `tests/marketdata/{test_session,test_book,test_mapping,test_frames,test_parse_frame,test_config,test_stats,test_connection,test_service,test_live_smoke,test_clob_ws_fixtures}.py`
+- **tests (marketdata):** `tests/marketdata/{test_session,test_book,test_mapping,test_frames,test_parse_frame,test_config,test_stats,test_connection,test_service,test_live_smoke,test_clob_ws_fixtures,test_nex_frames,test_map_inputs}.py` (the last two were added by M4; they use `hash` and `map_message`)
 - **tests (other components):** `tests/events/test_feed_status.py`, `tests/integration/{test_marketdata_record,gaps}.py`, `tests/runner/{test_session,test_live_runner}.py`
 - **fixtures:** `tests/fixtures/clob_ws/drift_cases.jsonl` (deleted), `tests/fixtures/clob_ws/README.md`
 
@@ -607,6 +607,11 @@ Files:
 - **Interim in `connection.py`:** `on_frame(msgs, received_at=self._clock.now())` and `on_overflow(None)`; M6 replaces both.
 - `tests/integration/test_marketdata_record.py` and `gaps.py` are rewritten for band events: CF21 over `read_book` merged with `replay(FeedStatus)`, keeping S14 criteria 1 to 4 and 6 to 9 in band terms.
 - `tests/runner/test_session.py` counts `book.band_snapshot` in `published_per_hour`; `test_live_runner.py` checks band snapshots.
+
+**M4 review additions (2026-12-14):**
+- Also delete the mapping helpers that only `map_message` uses: `MapResult`, `_map_book`, `_map_price_change`, `_level_change`, `_valid_best`, `_valid_price`, `_counter`, `_drop`, `_drop_custom_feature`, `_map_trade`, `_map_tick_size`, the legacy event imports, and `SeqCounter` if the session no longer uses it (`_trade_payload`, `_valid_tick` and `_epoch_ms` stay).
+- `seq is None` means unsequenced whatever `epoch` is; decide and test what a `seq` with no `epoch` means, so band payloads (both-or-neither) never fail validation inside `on_frame`.
+- Drop size-0 levels from books before `restrict`/snapshot building (`BandSnapshotPayload` requires sizes > 0).
 
 **Deletes:**
 - **legacy path (SA6, RA1):** `map_message`, `_numbered`, `_delta_payload` and the legacy `_price_level(s)` in `mapping.py`; `BookMsg.hash` and `PriceChangeEntry.hash` in `frames.py` (BS23); the legacy `_apply` branches; S5 criteria 1 to 5, 7 and 13 to 15; S4's hash assertions
