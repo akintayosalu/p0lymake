@@ -1,7 +1,17 @@
-"""In-memory ``EventStore`` for tests and backtests (plan S13, O4, O7)."""
+"""In-memory ``EventStore`` for tests and backtests (plan S13, O4, O7; plan
+phase1-book-storage section 2.4, T2).
+
+Band events (``book.band_snapshot``, ``book.band_delta``) are kept apart from the
+event log, as the SQLite store keeps them in its book tables: they get ``seq`` ``0``,
+consume no ``seq`` and no ``recorded_at`` clock reading, are never replayed, and are
+deduplicated by their book key (token, ``ts``, run, ``local_seq``) without any content
+comparison. Runs are numbered in the order this store first sees them, like SQLite's
+``run_no``, and ``read_book`` orders by (``ts``, run number, ``local_seq``).
+"""
 
 from __future__ import annotations
 
+from bisect import bisect_right, insort
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
 from typing import cast
@@ -10,14 +20,35 @@ from uuid import UUID
 from polymake.contracts.clock import Clock
 from polymake.contracts.store import StoredEvent
 from polymake.events.base import EventBase
+from polymake.events.book import BandDelta, BandEvent, BandSnapshot
 from polymake.events.registry import AnyEvent, dump_event, event_type_of
+from polymake.store._book import reject_band_types
 from polymake.store._common import (
     check_batch_size,
     check_registered,
     log_conflict,
+    to_us,
     type_names,
     utc_bound,
 )
+
+_BookKey = tuple[int, int, int]
+"""(ts_us, run number, local_seq) of a band event within its token."""
+
+_I64_MIN = -(2**63)
+
+
+class _TokenBook:
+    """The band events of one token, by book key, with the keys kept sorted."""
+
+    def __init__(self) -> None:
+        self.keys: list[_BookKey] = []
+        self.events: dict[_BookKey, BandEvent] = {}
+
+    def add(self, key: _BookKey, event: BandEvent) -> None:
+        insort(self.keys, key)
+        self.events[key] = event
+
 
 __all__ = ["MemoryEventStore"]
 
@@ -31,11 +62,19 @@ class MemoryEventStore:
         self._bodies: list[str] = []
         self._by_id: dict[UUID, int] = {}
         self._conflicts = 0
+        self._books: dict[str, _TokenBook] = {}
+        self._run_nos: dict[UUID, int] = {}
+        self._book_duplicates = 0
         self._closed = False
 
     @property
     def duplicate_conflicts(self) -> int:
         return self._conflicts
+
+    @property
+    def book_duplicates(self) -> int:
+        """Band events ignored because their book key was already stored."""
+        return self._book_duplicates
 
     def _check_open(self) -> None:
         if self._closed:
@@ -56,7 +95,18 @@ class MemoryEventStore:
         conflicts: list[tuple[UUID, int]] = []
         seqs: list[int] = []
         next_seq = len(self._rows) + 1
+        new_runs: dict[UUID, int] = {}
+        new_band: dict[tuple[str, _BookKey], BandEvent] = {}
+        book_duplicates = 0
         for event in batch:
+            if isinstance(event, BandSnapshot | BandDelta):
+                key = self._book_key(event, new_runs)
+                if self._has_band(key) or key in new_band:
+                    book_duplicates += 1
+                else:
+                    new_band[key] = event
+                seqs.append(0)
+                continue
             body = dump_event(event)
             existing = self._by_id.get(event.event_id)
             if existing is None:
@@ -82,6 +132,10 @@ class MemoryEventStore:
         self._rows.extend(new_rows)
         self._bodies.extend(new_bodies)
         self._by_id.update(staged_ids)
+        self._run_nos.update(new_runs)
+        for (token_id, key), band in new_band.items():
+            self._books.setdefault(token_id, _TokenBook()).add(key, band)
+        self._book_duplicates += book_duplicates
         for event_id, seq in conflicts:
             self._conflicts += 1
             log_conflict(event_id, seq)
@@ -101,6 +155,7 @@ class MemoryEventStore:
         end = utc_bound(end, "end")
         check_batch_size(batch_size)
         names = type_names(types)
+        reject_band_types(names)
         return self._replay(start=start, end=end, names=names, after_seq=after_seq)
 
     async def _replay(
@@ -124,6 +179,63 @@ class MemoryEventStore:
         snapshot.sort(key=lambda row: (row.event.ts, row.seq))
         for row in snapshot:
             yield row
+
+    def _book_key(self, event: BandEvent, new_runs: dict[UUID, int]) -> tuple[str, _BookKey]:
+        """(token, book key); a run seen for the first time is numbered in ``new_runs``."""
+        p = event.payload
+        run_no = self._run_nos.get(p.run_id)
+        if run_no is None:
+            run_no = new_runs.setdefault(p.run_id, len(self._run_nos) + len(new_runs) + 1)
+        return p.token_id, (to_us(event.ts), run_no, p.local_seq)
+
+    def _has_band(self, key: tuple[str, _BookKey]) -> bool:
+        book = self._books.get(key[0])
+        return book is not None and key[1] in book.events
+
+    def read_book(
+        self,
+        token_id: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        batch_size: int = 1000,
+    ) -> AsyncIterator[BandEvent]:
+        """Yield the band events of ``token_id`` ordered by (``ts``, run number, ``local_seq``).
+
+        ``start`` is inclusive and ``end`` exclusive (aware datetimes only). Pages of
+        ``batch_size`` follow a key cursor, as in the SQLite store, so events appended
+        during iteration after the cursor are seen. An unknown token yields nothing.
+        """
+        self._check_open()
+        start = utc_bound(start, "start")
+        end = utc_bound(end, "end")
+        check_batch_size(batch_size)
+        return self._read_book(
+            token_id,
+            start_us=None if start is None else to_us(start),
+            end_us=None if end is None else to_us(end),
+            batch_size=batch_size,
+        )
+
+    async def _read_book(
+        self, token_id: str, *, start_us: int | None, end_us: int | None, batch_size: int
+    ) -> AsyncIterator[BandEvent]:
+        # Every run number and local_seq is >= 1, so this cursor is "ts_us >= start_us".
+        cursor: _BookKey = (_I64_MIN if start_us is None else start_us, 0, 0)
+        while True:
+            self._check_open()
+            book = self._books.get(token_id)
+            if book is None:
+                return
+            at = bisect_right(book.keys, cursor)
+            page = [
+                key for key in book.keys[at : at + batch_size] if end_us is None or key[0] < end_us
+            ]
+            for key in page:
+                cursor = key
+                yield book.events[key]
+            if len(page) < batch_size:
+                return
 
     async def last_seq(self) -> int:
         return len(self._rows)

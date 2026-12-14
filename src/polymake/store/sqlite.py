@@ -42,6 +42,9 @@ from polymake.events.base import EventBase
 from polymake.events.book import BandDelta, BandEvent, BandSnapshot
 from polymake.events.registry import AnyEvent, dump_event, parse_event
 from polymake.store._book import (
+    StoredBandEvent,
+    StoredLevel,
+    band_event_from_rows,
     book_event_row,
     book_level_rows,
     record_size,
@@ -288,6 +291,42 @@ def _page_params(
     return params
 
 
+# ``read_book`` (plan section 3, "keyset reads per token_no on (ts_us, run_no,
+# local_seq)"). Both queries walk the primary key of their WITHOUT ROWID table in
+# order (``token_no`` equality, then a row-value range), so no index or sort is needed.
+# The cursor is strictly after the last row yielded; the first page seeds it with
+# ``(start_us, 0, 0)``, and because every run_no and local_seq is >= 1 that is exactly
+# ``ts_us >= start_us``. The run and epoch lookups are joined on their primary keys.
+_BOOK_PAGE = (
+    "SELECT e.ts_us, e.run_no, e.local_seq, e.is_snapshot, e.exch_ms, p.epoch, e.exch_seq,"
+    " e.best_bid, e.best_ask, e.band_width, r.run_id"
+    " FROM book_event AS e"
+    " JOIN book_run AS r ON r.run_no = e.run_no"
+    " LEFT JOIN book_epoch AS p ON p.epoch_no = e.epoch_no"
+    " WHERE e.token_no = ? AND (e.ts_us, e.run_no, e.local_seq) > (?, ?, ?) AND e.ts_us < ?"
+    " ORDER BY e.ts_us, e.run_no, e.local_seq LIMIT ?"
+)
+# The levels of one page: the closed key range from its first to its last event.
+_BOOK_PAGE_LEVELS = (
+    "SELECT ts_us, run_no, local_seq, side, price, size, kind FROM book_level"
+    " WHERE token_no = ? AND (ts_us, run_no, local_seq) >= (?, ?, ?)"
+    " AND (ts_us, run_no, local_seq) <= (?, ?, ?)"
+    " ORDER BY ts_us, run_no, local_seq, side, price"
+)
+
+_BookCursor = tuple[int, int, int]
+"""(ts_us, run_no, local_seq) of the last band event yielded."""
+
+
+@dataclass(frozen=True)
+class _BookRow:
+    """One ``book_event`` row read for ``read_book``, with its levels and run id."""
+
+    event: StoredBandEvent
+    run_id: str
+    levels: list[StoredLevel]
+
+
 @dataclass(frozen=True)
 class _Inserted:
     """One event actually written: its type and what it added (for ``WrittenStats``)."""
@@ -513,6 +552,55 @@ class _Db:
         rows = self.con.execute(sql, params).fetchall()
         return [(int(r[0]), int(r[1]), str(r[2]), int(r[3])) for r in rows]
 
+    def book_token(self, token_id: str) -> tuple[int, str] | None:
+        """(``token_no``, ``condition_id``) of a stored token; never inserts."""
+        row = self.con.execute(
+            "SELECT token_no, condition_id FROM book_token WHERE token_id = ?", (token_id,)
+        ).fetchone()
+        return None if row is None else (int(row[0]), str(row[1]))
+
+    def fetch_book_page(
+        self, *, token_no: int, cursor: _BookCursor, end_us: int, limit: int
+    ) -> list[_BookRow]:
+        """Up to ``limit`` band events of ``token_no`` after ``cursor`` and before ``end_us``.
+
+        Both queries run in one read transaction, so the levels match the events.
+        """
+        con = self.con
+        con.execute("BEGIN")
+        try:
+            heads = con.execute(_BOOK_PAGE, (token_no, *cursor, end_us, limit)).fetchall()
+            levels: dict[_BookCursor, list[StoredLevel]] = {}
+            if heads:
+                first = (int(heads[0][0]), int(heads[0][1]), int(heads[0][2]))
+                last = (int(heads[-1][0]), int(heads[-1][1]), int(heads[-1][2]))
+                for r in con.execute(_BOOK_PAGE_LEVELS, (token_no, *first, *last)):
+                    key = (int(r[0]), int(r[1]), int(r[2]))
+                    level = (int(r[3]), int(r[4]), int(r[5]), int(r[6]))
+                    levels.setdefault(key, []).append(level)
+        finally:
+            con.execute("COMMIT")
+        page: list[_BookRow] = []
+        for r in heads:
+            event: StoredBandEvent = (
+                int(r[0]),
+                int(r[1]),
+                int(r[2]),
+                int(r[3]),
+                _opt_int(r[4]),
+                None if r[5] is None else str(r[5]),
+                _opt_int(r[6]),
+                _opt_int(r[7]),
+                _opt_int(r[8]),
+                _opt_int(r[9]),
+            )
+            page.append(_BookRow(event, str(r[10]), levels.get(event[:3], [])))
+        return page
+
+
+def _opt_int(value: object) -> int | None:
+    return None if value is None else int(cast("int", value))
+
 
 class SqliteEventStore:
     """Append-only event store in a single SQLite file. Build with ``await open(...)``.
@@ -653,6 +741,63 @@ class SqliteEventStore:
                     event=cast("AnyEvent", event),
                 )
             if len(rows) < batch_size:
+                return
+
+    def read_book(
+        self,
+        token_id: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        batch_size: int = 1000,
+    ) -> AsyncIterator[BandEvent]:
+        """Yield the band events of ``token_id`` ordered by (``ts``, ``run_no``, ``local_seq``).
+
+        ``start`` is inclusive and ``end`` exclusive (aware datetimes only). Keyset
+        pages of ``batch_size`` rows on the ``book_event`` primary key, so rows with
+        equal ``ts`` are never skipped or repeated. An unknown token yields nothing.
+        """
+        if self._closed:
+            raise RuntimeError("SqliteEventStore is closed")
+        start = utc_bound(start, "start")
+        end = utc_bound(end, "end")
+        check_batch_size(batch_size)
+        return self._read_book(
+            token_id,
+            start_us=None if start is None else to_us(start),
+            end_us=None if end is None else to_us(end),
+            batch_size=batch_size,
+        )
+
+    async def _read_book(
+        self, token_id: str, *, start_us: int | None, end_us: int | None, batch_size: int
+    ) -> AsyncIterator[BandEvent]:
+        found = await self._run(partial(self._db.book_token, token_id))
+        if found is None:
+            return
+        token_no, condition_id = found
+        cursor: _BookCursor = (_I64_MIN if start_us is None else start_us, 0, 0)
+        while True:
+            fetch = partial(
+                self._db.fetch_book_page,
+                token_no=token_no,
+                cursor=cursor,
+                end_us=_I64_MAX if end_us is None else end_us,
+                limit=batch_size,
+            )
+            page = await self._run(fetch)
+            for row in page:
+                cursor = row.event[:3]
+                # Build on the loop thread, row by row, as replay does.
+                yield band_event_from_rows(
+                    row.event,
+                    row.levels,
+                    ts=from_us(row.event[0]),
+                    token_id=token_id,
+                    condition_id=condition_id,
+                    run_id=UUID(row.run_id),
+                )
+            if len(page) < batch_size:
                 return
 
     async def last_seq(self) -> int:
