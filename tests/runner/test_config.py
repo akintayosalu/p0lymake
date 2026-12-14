@@ -5,6 +5,7 @@ Everything runs under ``tmp_path``; the real ``~/polymake-data`` is never touche
 
 from __future__ import annotations
 
+import re
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -17,6 +18,7 @@ from polymake.runner import ConfigError, RunnerConfig, load_config
 from polymake.store.recorder import RecorderConfig
 
 REPO = Path(__file__).resolve().parents[2]
+_ARCHIVE_DIRS = ("/Volumes/poly/polymake-3h", "/Volumes/poly/polymake-nex")
 
 
 def _write(tmp_path: Path, text: str, name: str = "c.toml") -> Path:
@@ -39,6 +41,8 @@ def test_defaults_match_table() -> None:
     assert c.disk_check_interval == timedelta(seconds=60)
     assert c.min_free_disk_gb == Decimal(20)
     assert c.shutdown_timeout == timedelta(seconds=60)
+    assert c.book_retention == timedelta(days=30)
+    assert c.retention_interval == timedelta(hours=1)
 
 
 def test_load_none_is_defaults_and_creates_nothing(
@@ -128,7 +132,13 @@ def test_checked_in_phase1_config_loads() -> None:
     c = load_config(REPO / "config" / "phase1.toml")
     assert c.data_dir == Path.home() / "polymake-data"
     assert c.min_free_disk_gb == 20
+    text = (REPO / "config" / "phase1.toml").read_text()
     assert c.recorder.retain_raw_book_events is True
+    assert c.data_dir.as_posix() not in _ARCHIVE_DIRS
+    assert "polymake-3h" not in text
+    assert "polymake-nex" not in text
+    assert c.book_retention == timedelta(days=30)
+    assert re.search(r"(?m)^book_retention\s*=", text)
 
 
 def test_runner_source_reads_no_environment() -> None:
@@ -141,3 +151,38 @@ def test_disk_check_interval_must_not_exceed_report_interval(tmp_path: Path) -> 
     body = 'config_version = 1\nreport_interval = "PT5M"\ndisk_check_interval = "PT10M"\n'
     with pytest.raises(ConfigError, match="disk_check_interval"):
         load_config(_write(tmp_path, body))
+
+
+def test_book_retention_p30d_loads(tmp_path: Path) -> None:
+    c = load_config(_write(tmp_path, 'config_version = 1\nbook_retention = "P30D"\n'))
+    assert c.book_retention == timedelta(days=30)
+
+
+def test_retention_interval_loads_and_bounds(tmp_path: Path) -> None:
+    ok = _write(tmp_path, 'config_version = 1\nretention_interval = "PT1H"\n')
+    assert load_config(ok).retention_interval == timedelta(hours=1)
+    for bad in ("PT30S", "P2D"):
+        body = f'config_version = 1\nretention_interval = "{bad}"\n'
+        with pytest.raises(ConfigError, match="retention_interval"):
+            load_config(_write(tmp_path, body, f"{bad}.toml"))
+
+
+@pytest.mark.parametrize("value", ["30", '"PT1S"', '"PT23H59M"', '"P0D"', '"-P1D"', "-5"])
+def test_book_retention_below_one_day_rejected(tmp_path: Path, value: str) -> None:
+    body = f"config_version = 1\nbook_retention = {value}\n"
+    with pytest.raises(ConfigError, match="book_retention"):
+        load_config(_write(tmp_path, body))
+
+
+@pytest.mark.parametrize(("value", "days"), [("P1D", 1), ("P30D", 30)])
+def test_book_retention_at_least_one_day_loads(tmp_path: Path, value: str, days: int) -> None:
+    body = f'config_version = 1\nbook_retention = "{value}"\n'
+    assert load_config(_write(tmp_path, body)).book_retention == timedelta(days=days)
+
+
+@pytest.mark.parametrize(
+    ("value", "delta"), [("PT1M", timedelta(minutes=1)), ("P1D", timedelta(days=1))]
+)
+def test_retention_interval_bounds_inclusive(tmp_path: Path, value: str, delta: timedelta) -> None:
+    body = f'config_version = 1\nretention_interval = "{value}"\n'
+    assert load_config(_write(tmp_path, body)).retention_interval == delta
