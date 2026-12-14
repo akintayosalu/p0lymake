@@ -11,10 +11,10 @@ import pytest
 from pydantic import BaseModel
 
 from polymake.contracts.store import STORE_LOGGER_NAME, EventStore, StoredEvent
-from polymake.events import BookDelta, BookSnapshot, TradeObserved
+from polymake.events import MarketDiscovered, MarketLifecycleChanged, TradeObserved
 from polymake.events.base import EventBase
 from polymake.events.primitives import Component
-from tests.conftest import T0, make_delta, make_snapshot, make_trade, t
+from tests.conftest import T0, make_discovered, make_lifecycle, make_trade, t
 
 
 class _Payload(BaseModel):
@@ -119,13 +119,13 @@ async def test_append_many_duplicates_within_batch(store: EventStore) -> None:
 # 8
 async def test_replay_roundtrip_and_recorded_at_from_clock(store: EventStore) -> None:
     e1 = make_trade(1, ts=t(1), raw="rawmsg")
-    e2 = make_delta(2, ts=t(2))
+    e2 = make_lifecycle(2, ts=t(2))
     await store.append(e1)
     await store.append(e2)
     stored = await collect(store)
     assert [se.event for se in stored] == [e1, e2]
     assert type(stored[0].event) is TradeObserved
-    assert type(stored[1].event) is BookDelta
+    assert type(stored[1].event) is MarketLifecycleChanged
     assert [se.seq for se in stored] == [1, 2]
     assert stored[0].recorded_at == t(100)
     assert stored[1].recorded_at == t(100) + timedelta(microseconds=1)
@@ -165,10 +165,10 @@ async def test_naive_bound_rejected(store: EventStore, which: str) -> None:
 # 12
 async def test_type_filter(store: EventStore) -> None:
     await store.append(make_trade(1, ts=t(0)))
-    await store.append(make_delta(2, ts=t(1)))
+    await store.append(make_lifecycle(2, ts=t(1)))
     await store.append(make_trade(3, ts=t(2)))
     assert ids(await collect(store, types=[TradeObserved])) == [1, 3]
-    assert ids(await collect(store, types=[TradeObserved, BookDelta])) == [1, 2, 3]
+    assert ids(await collect(store, types=[TradeObserved, MarketLifecycleChanged])) == [1, 2, 3]
     assert await collect(store, types=[]) == []
 
 
@@ -270,7 +270,7 @@ async def test_unregistered_event_type_rejected(store: EventStore) -> None:
 # Multi-type paging
 async def _seed_three_types(store: EventStore) -> list[StoredEvent]:
     tss = [5, 1, 3, 3, 0, 4, 2, 5, 1, 4, 2, 0]
-    makers = [make_trade, make_delta, make_snapshot]
+    makers = [make_trade, make_lifecycle, make_discovered]
     for n, ts in enumerate(tss, start=1):
         await store.append(makers[n % 3](n, ts=t(ts)))
     return await collect(store)
@@ -280,7 +280,7 @@ async def _seed_three_types(store: EventStore) -> list[StoredEvent]:
 async def test_multi_type_paging_exact_and_ordered(store: EventStore, batch_size: int) -> None:
     everything = await _seed_three_types(store)
     assert len(everything) == 12
-    wanted = (TradeObserved, BookSnapshot)
+    wanted = (TradeObserved, MarketDiscovered)
     expected = [se.seq for se in everything if isinstance(se.event, wanted)]
     assert len(expected) == 8
     got = await collect(store, types=list(wanted), batch_size=batch_size)
@@ -293,7 +293,7 @@ async def test_multi_type_paging_with_range_through_middle(
     store: EventStore, batch_size: int
 ) -> None:
     everything = await _seed_three_types(store)
-    wanted = (BookDelta, TradeObserved)
+    wanted = (MarketLifecycleChanged, TradeObserved)
     expected = [
         se.seq for se in everything if isinstance(se.event, wanted) and t(2) <= se.event.ts < t(5)
     ]

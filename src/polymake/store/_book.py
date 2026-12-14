@@ -1,14 +1,18 @@
 """Pure helpers for the format-2 band book tables (plan phase1-book-storage section 3).
 
 Maps ``BandSnapshot`` / ``BandDelta`` events to ``book_event`` and ``book_level`` rows
-(integer micros, integer side and kind codes) and sizes rows in the SQLite record
-format. No I/O: the SQLite store owns the connection and the lookup numbers.
+(integer micros, integer side and kind codes), rebuilds events from those rows
+(``band_event_from_rows``) and sizes rows in the SQLite record format. No I/O: the
+SQLite store owns the connection and the lookup numbers.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from datetime import datetime
+from decimal import Decimal
 from typing import Final
+from uuid import UUID
 
 from polymake.events.book import (
     BandDelta,
@@ -19,7 +23,7 @@ from polymake.events.book import (
     PriceLevel,
     SideLevel,
 )
-from polymake.events.primitives import Side, to_micros
+from polymake.events.primitives import Side, from_micros, to_micros
 from polymake.events.registry import event_type_of
 from polymake.store._common import to_us
 
@@ -34,6 +38,9 @@ __all__ = [
     "EventRow",
     "LevelRow",
     "SqlValue",
+    "StoredBandEvent",
+    "StoredLevel",
+    "band_event_from_rows",
     "book_event_row",
     "book_level_rows",
     "record_size",
@@ -135,6 +142,97 @@ def book_level_rows(
         )
     return _side_levels(key, payload.changes, KIND_CHANGE) + _side_levels(
         key, payload.entered, KIND_ENTERED
+    )
+
+
+StoredLevel = tuple[int, int, int, int]
+"""A ``book_level`` row without its key: ``side``, ``price``, ``size``, ``kind``."""
+
+StoredBandEvent = tuple[
+    int, int, int, int, int | None, str | None, int | None, int | None, int | None, int | None
+]
+"""A ``book_event`` row as read for ``read_book``: ``ts_us``, ``run_no``, ``local_seq``,
+``is_snapshot``, ``exch_ms``, the exchange epoch text (not its number), ``exch_seq``,
+``best_bid``, ``best_ask``, ``band_width``."""
+
+
+def _price(micros: int | None) -> Decimal | None:
+    return None if micros is None else from_micros(micros)
+
+
+def band_event_from_rows(
+    row: StoredBandEvent,
+    levels: Sequence[StoredLevel],
+    *,
+    ts: datetime,
+    token_id: str,
+    condition_id: str,
+    run_id: UUID,
+) -> BandEvent:
+    """Rebuild the band event that ``book_event_row`` / ``book_level_rows`` stored.
+
+    Snapshot bids come back strictly ascending and asks strictly descending, as the
+    payload requires. A delta's ``changes`` and ``entered`` come back bids first, then
+    asks, each by ascending price (the ``book_level`` key order); that is the order they
+    were appended in only if the producer used the same order. Prices and sizes are in
+    their shortest plain form (``from_micros``), equal in value to what was appended.
+    The ``event_id`` is derived again (BS5), so it equals the appended one.
+    """
+    _, _, local_seq, is_snapshot, exch_ms, epoch, exch_seq, best_bid, best_ask, width = row
+    if is_snapshot:
+        if width is None:
+            raise ValueError(f"snapshot {token_id} {run_id} {local_seq} has no band_width")
+        bids = _side_book(levels, SIDE_BID, descending=False)
+        asks = _side_book(levels, SIDE_ASK, descending=True)
+        return BandSnapshot.create(
+            ts,
+            BandSnapshotPayload(
+                token_id=token_id,
+                condition_id=condition_id,
+                run_id=run_id,
+                local_seq=local_seq,
+                exchange_timestamp_ms=exch_ms,
+                exchange_epoch=epoch,
+                exchange_seq=exch_seq,
+                band_width=from_micros(width),
+                bids=bids,
+                asks=asks,
+            ),
+        )
+    changes: list[SideLevel] = []
+    entered: list[SideLevel] = []
+    for side, price, size, kind in sorted(levels, key=lambda lv: (lv[0], lv[1])):
+        level = SideLevel(
+            side=Side.BUY if side == SIDE_BID else Side.SELL,
+            price=from_micros(price),
+            size=from_micros(size),
+        )
+        (entered if kind == KIND_ENTERED else changes).append(level)
+    return BandDelta.create(
+        ts,
+        BandDeltaPayload(
+            token_id=token_id,
+            condition_id=condition_id,
+            run_id=run_id,
+            local_seq=local_seq,
+            exchange_timestamp_ms=exch_ms,
+            exchange_epoch=epoch,
+            exchange_seq=exch_seq,
+            best_bid=_price(best_bid),
+            best_ask=_price(best_ask),
+            changes=tuple(changes),
+            entered=tuple(entered),
+        ),
+    )
+
+
+def _side_book(
+    levels: Sequence[StoredLevel], side: int, *, descending: bool
+) -> tuple[PriceLevel, ...]:
+    """One snapshot side, ordered by price (integer micros, so exact)."""
+    rows = sorted((lv for lv in levels if lv[0] == side), key=lambda lv: lv[1], reverse=descending)
+    return tuple(
+        PriceLevel(price=from_micros(price), size=from_micros(size)) for _, price, size, _ in rows
     )
 
 
