@@ -257,8 +257,28 @@ def test_raw_is_required_on_every_type_that_has_it(cls: type[BaseModel]) -> None
 
 
 EXPECTED_FIELDS: dict[type[BaseModel], set[str]] = {
-    BookMsg: {"market", "asset_id", "timestamp_ms", "hash", "bids", "asks", "raw"},
-    PriceChangeEntry: {"asset_id", "price", "size", "side", "hash", "best_bid", "best_ask"},
+    BookMsg: {
+        "market",
+        "asset_id",
+        "timestamp_ms",
+        "hash",
+        "bids",
+        "asks",
+        "raw",
+        "epoch",
+        "seq",
+    },
+    PriceChangeEntry: {
+        "asset_id",
+        "price",
+        "size",
+        "side",
+        "hash",
+        "best_bid",
+        "best_ask",
+        "epoch",
+        "seq",
+    },
     PriceChangeMsg: {"market", "timestamp_ms", "entries", "raw"},
     LastTradeMsg: {
         "market",

@@ -6,6 +6,10 @@ Decimal fields accept only ``str`` or ``Decimal``, must be finite and keep their
 mapper drops out-of-range values per entry (S5).
 ``raw`` is the verbatim source text of the message (CF3, MD10): the whole frame for an
 object frame, and the element's exact substring for an element of an array frame.
+
+Book-storage plan M4 adds the NEX sequence keys (F11): ``BookMsg`` and each
+``PriceChangeEntry`` carry optional ``epoch`` (a JSON string) and ``seq`` (a JSON integer).
+Both are ``None`` when absent or null. Any other type makes the message ``Malformed``.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from polymake.events.primitives import ExactDecimal, Side
 __all__ = [
     "BestBidAskMsg",
     "BookMsg",
+    "ExchangeSeq",
     "FrameDecimal",
     "LastTradeMsg",
     "Level",
@@ -43,6 +48,10 @@ _FROZEN = ConfigDict(frozen=True, extra="forbid")
 
 TimestampMs = Annotated[int, Field(strict=True, ge=0)]
 """Exchange timestamp in epoch milliseconds. Strict: no float, str or bool coercion."""
+
+ExchangeSeq = Annotated[int, Field(strict=True, ge=0)]
+"""NEX per-market sequence number (book-storage F11), ``>= 0``. Strict: no float, str or
+bool. A negative value makes the message ``Malformed``."""
 
 
 def _finite(value: Decimal) -> Decimal:
@@ -68,6 +77,10 @@ class BookMsg(BaseModel):
     bids: tuple[Level, ...]
     asks: tuple[Level, ...]
     raw: str
+    epoch: str | None = None
+    """NEX epoch (F11); ``None`` on old-engine frames and unsequenced subscribe replies."""
+    seq: ExchangeSeq | None = None
+    """NEX per-market ``seq`` (F11); ``None`` when the book is unsequenced."""
 
 
 class PriceChangeEntry(BaseModel):
@@ -80,6 +93,10 @@ class PriceChangeEntry(BaseModel):
     hash: str | None
     best_bid: FrameDecimal | None
     best_ask: FrameDecimal | None
+    epoch: str | None = None
+    """NEX epoch (F11); ``None`` on old-engine frames."""
+    seq: ExchangeSeq | None = None
+    """NEX per-market ``seq`` (F11), shared by a change and its mirror; ``None`` if absent."""
 
 
 class PriceChangeMsg(BaseModel):
@@ -356,6 +373,16 @@ def _timestamp_ms(obj: _Obj) -> int | None:
     raise _FieldError("'timestamp' must be a string of epoch milliseconds")
 
 
+def _opt_seq(obj: _Obj) -> int | None:
+    """A JSON integer or missing/null. Strings, floats and booleans are rejected."""
+    value = obj.get("seq")
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    raise _FieldError("'seq' must be an integer or null")
+
+
 def _side(value: object) -> Side:
     if isinstance(value, str) and value in _SIDES:
         return Side(value)
@@ -407,6 +434,8 @@ def _book(obj: _Obj, raw: str) -> BookMsg:
         bids=_levels(obj, "bids"),
         asks=_levels(obj, "asks"),
         raw=raw,
+        epoch=_opt_str(obj, "epoch"),
+        seq=_opt_seq(obj),
     )
 
 
@@ -420,6 +449,8 @@ def _price_change_entry(item: object) -> PriceChangeEntry:
         hash=_opt_str(entry, "hash"),
         best_bid=_opt_decimal(entry, "best_bid"),
         best_ask=_opt_decimal(entry, "best_ask"),
+        epoch=_opt_str(entry, "epoch"),
+        seq=_opt_seq(entry),
     )
 
 

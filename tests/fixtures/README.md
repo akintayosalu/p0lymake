@@ -65,3 +65,12 @@ fixed `ts` as the other golden files. Unlike the other goldens, `event_id` is **
 (`uuid5(BAND_NS, "tokA:<run_id>:<local_seq>")`, BS5) with `BAND_NS = uuid5(NAMESPACE_DNS, "band.polymake")`, pinned by
 `tests/events/test_book_band.py`; `run_id = UUID(int=100)`. `market.discovered.json` gained `"neg_risk":true` and the
 `market.discovered` line of `phase1_sample_stream.jsonl` gained `"neg_risk":null` (BS24).
+
+## Synthetic NEX-shaped frames (book-storage plan M4, exception to the fixture rule)
+`nex_session.jsonl` (plan step F1, the operator's post-cutover capture) does not exist yet. Until it lands, the M4 tests
+(`tests/marketdata/test_nex_frames.py`, `test_map_inputs.py`) build NEX-shaped frames in test code: a real old-engine frame
+from `clob_ws/` (the two-entry `price_change` of `tick_size_change.jsonl` line 1, the `game_nfl_car_tb_initial_dump.jsonl`
+book array, `session_nba_ml.jsonl`) with `epoch` (string UUID) and `seq` (int) added to the `book` and to each
+`price_changes[]` entry. One counter per market is shared by both tokens (a change and its mirror carry the same `seq`), and
+subscribe-reply books carry neither key. The shape comes from `docs/polymarket/clob-ws-book-storage-rq.md` (F11, NEX sequencing
+page). These tests switch to F1's frames before I1.
