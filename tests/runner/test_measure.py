@@ -1,7 +1,17 @@
-"""RN3: pure measurement functions. Plan: docs/plans/phase1-runner.md step RN3.
+"""RN3 and R2: pure measurement functions.
 
-``WrittenStats`` (ST2) may not exist yet, so a local stand-in with the same two
-attributes (``events``, ``body_chars``) is used in samples.
+Plans: docs/plans/phase1-runner.md step RN3 and docs/plans/phase1-book-storage.md step R2.
+
+A local stand-in with the ``WrittenStats`` attributes (``events``, ``body_chars``,
+``record_bytes``, ``level_rows``) is used in samples. Market data does not yet produce the
+R2 counters (M5 to M7 wire them), so samples are built directly.
+
+R2 names chosen by the tester (the plan does not fix them; see the hand-off report):
+``Sample.resyncs_by_reason``, ``Sample.dropped_by_reason``, ``Sample.overflow_frames_dropped``,
+``Sample.overflow_trades_lost``, ``Sample.inbound_overflows``, ``Sample.mirror``
+(``{class: {"ok": n, "violation": n}}``) and ``Sample.book_rows_deleted``, all defaulting to
+empty or 0. The report passes the overflow counters, ``mirror`` and ``book_rows_deleted``
+through under the same names.
 """
 
 from __future__ import annotations
@@ -10,11 +20,13 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import pytest
 
+import polymake.runner
 from polymake.events import Component, FeedStatus, FeedStatusKind, FeedStatusPayload
 from polymake.events.feed import FeedReason
 from polymake.runner import FeedView, Sample, fold_feed, format_line, report_row
@@ -29,6 +41,15 @@ K = FeedStatusKind
 class W:
     events: int
     body_chars: int = 0
+    record_bytes: int = 0
+    level_rows: int = 0
+
+
+BAND_DELTA = "book.band_delta"
+BAND_SNAPSHOT = "book.band_snapshot"
+# Built by concatenation so this file does not contain the removed strings (R2 criterion 5).
+LEGACY_DELTA = "book" + ".delta"
+LEGACY_SNAPSHOT = "book" + ".snapshot"
 
 
 def fs(
@@ -125,9 +146,9 @@ def test_single_sample_has_no_rates() -> None:
     ("gap", "count"), [(timedelta(hours=1), 36000), (timedelta(minutes=30), 18000)]
 )
 def test_stored_rate_per_hour(gap: timedelta, count: int) -> None:
-    a = sample(T0, written={"book.delta": W(0)})
-    b = sample(T0 + gap, written={"book.delta": W(count)})
-    assert row(a, b)["stored_per_hour"]["book.delta"] == 36000
+    a = sample(T0, written={BAND_DELTA: W(0)})
+    b = sample(T0 + gap, written={BAND_DELTA: W(count)})
+    assert row(a, b)["stored_per_hour"][BAND_DELTA] == 36000
 
 
 def test_published_rate_per_hour() -> None:
@@ -150,29 +171,192 @@ def test_growth_reference_is_oldest_within_24h() -> None:
     assert row(*hist)["growth_bytes_per_day"] == 48 * GB
 
 
-def test_book_body_share() -> None:
+def test_book_share() -> None:
     w = {
-        "book.delta": W(9, 900),
-        "book.snapshot": W(1, 50),
-        "trade.observed": W(1, 50),
+        BAND_DELTA: W(9, 0, 800, 12),
+        BAND_SNAPSHOT: W(1, 0, 100, 3),
+        "trade.observed": W(1, 50, 50),
+        "feed.status": W(1, 50, 50),
     }
-    assert row(sample(written=w))["book_body_share"] == "0.9500"
-    assert row(sample(written={}))["book_body_share"] is None
+    assert row(sample(written=w))["book_share"] == "0.9000"
+    assert row(sample(written={}))["book_share"] is None
+    assert row(sample(written={BAND_DELTA: W(0)}))["book_share"] is None
+
+
+@pytest.mark.parametrize(
+    ("band", "other", "expected"),
+    [(1, 2, "0.3333"), (2, 1, "0.6667"), (5, 27, "0.1562"), (0, 10, "0.0000"), (10, 0, "1.0000")],
+)
+def test_book_share_rounding(band: int, other: int, expected: str) -> None:
+    w = {BAND_DELTA: W(1, 0, band, 1), "trade.observed": W(1, 0, other)}
+    assert row(sample(written=w))["book_share"] == expected
+
+
+def test_book_share_ignores_legacy_types() -> None:
+    w = {
+        LEGACY_DELTA: W(9, 900, 900),
+        LEGACY_SNAPSHOT: W(1, 50, 50),
+        "trade.observed": W(1, 0, 50),
+    }
+    assert row(sample(written=w))["book_share"] == "0.0000"
+    only_legacy = {LEGACY_DELTA: W(9, 900, 900)}
+    assert row(sample(written=only_legacy))["book_share"] == "0.0000"
+
+
+def test_book_share_uses_record_bytes_not_body_chars() -> None:
+    w = {BAND_DELTA: W(5, 0, 10, 5), "trade.observed": W(5, 990, 10)}
+    assert row(sample(written=w))["book_share"] == "0.5000"
+
+
+def test_book_rows_per_hour() -> None:
+    a = sample(T0, written={BAND_DELTA: W(0)})
+    b = sample(T0 + timedelta(hours=1), written={BAND_DELTA: W(150_000, 0, 1, 165_000)})
+    assert row(a, b)["book_rows_per_hour"] == {"book_event": 150_000, "book_level": 165_000}
+
+
+def test_book_rows_sum_band_types_and_scale() -> None:
+    a = sample(T0, written={BAND_DELTA: W(0), BAND_SNAPSHOT: W(0), "trade.observed": W(0)})
+    b = sample(
+        T0 + timedelta(minutes=30),
+        written={
+            BAND_DELTA: W(70_000, 0, 1, 80_000),
+            BAND_SNAPSHOT: W(5_000, 0, 1, 2_000),
+            "trade.observed": W(999, 0, 1, 0),
+        },
+    )
+    assert row(a, b)["book_rows_per_hour"] == {"book_event": 150_000, "book_level": 164_000}
+
+
+def test_book_rows_none_cases() -> None:
+    assert row(sample(written={BAND_DELTA: W(5, 0, 1, 5)}))["book_rows_per_hour"] is None
+    a = sample(T0, written={BAND_DELTA: W(100, 0, 1, 500)})
+    b = sample(T0 + timedelta(hours=1), written={BAND_DELTA: W(50, 0, 1, 600)})
+    r = row(a, b)["book_rows_per_hour"]
+    assert r["book_event"] is None  # counter went down
+    assert r["book_level"] == 100
+
+
+def test_book_rows_ignore_legacy_types() -> None:
+    a = sample(T0, written={LEGACY_DELTA: W(0)})
+    b = sample(T0 + timedelta(hours=1), written={LEGACY_DELTA: W(10, 0, 5, 7)})
+    assert row(a, b)["book_rows_per_hour"] == {"book_event": 0, "book_level": 0}
+
+
+def test_book_bytes_per_day() -> None:
+    a = sample(T0, written={BAND_DELTA: W(0)})
+    b = sample(T0 + timedelta(hours=6), written={BAND_DELTA: W(10, 0, GB, 20)})
+    assert row(a, b)["book_bytes_per_day"] == 4 * GB
+
+
+def test_book_bytes_per_day_sums_band_types_only() -> None:
+    a = sample(T0, written={BAND_DELTA: W(0), BAND_SNAPSHOT: W(0), "trade.observed": W(0)})
+    b = sample(
+        T0 + timedelta(hours=12),
+        written={
+            BAND_DELTA: W(1, 0, 3 * GB, 1),
+            BAND_SNAPSHOT: W(1, 0, GB, 1),
+            "trade.observed": W(1, 0, 50 * GB),
+        },
+    )
+    assert row(a, b)["book_bytes_per_day"] == 8 * GB
+
+
+def test_book_bytes_per_day_none_cases() -> None:
+    assert row(sample(written={BAND_DELTA: W(1, 0, GB, 1)}))["book_bytes_per_day"] is None
+    a = sample(T0, written={BAND_DELTA: W(5, 0, GB, 5)})
+    b = sample(T0 + timedelta(hours=1), written={BAND_DELTA: W(1, 0, 10, 1)})
+    assert row(a, b)["book_bytes_per_day"] is None
+
+
+def test_new_sample_fields_default_to_zero_or_empty() -> None:
+    s = sample()
+    assert s.book_rows_deleted == 0
+    assert s.overflow_frames_dropped == 0
+    assert s.overflow_trades_lost == 0
+    assert s.inbound_overflows == 0
+    assert not s.resyncs_by_reason
+    assert not s.dropped_by_reason
+    assert not s.mirror
+    r = row(s)
+    assert r["book_rows_deleted"] == 0
+    assert r["mirror"] == {}
+    assert r["resyncs_per_hour"] is None
+    assert r["md_dropped_per_hour"] is None
+
+
+@pytest.mark.parametrize(
+    ("gap", "count"),
+    [(timedelta(minutes=30), 3), (timedelta(hours=1), 6), (timedelta(hours=2), 12)],
+)
+def test_resyncs_per_hour_seq_gap(gap: timedelta, count: int) -> None:
+    a = sample(T0, resyncs_by_reason={"seq_gap": 10, "parse_error": 1})
+    b = sample(T0 + gap, resyncs_by_reason={"seq_gap": 10 + count, "parse_error": 1})
+    r = row(a, b)["resyncs_per_hour"]
+    assert r["seq_gap"] == 6
+    assert r["parse_error"] == 0
+
+
+def test_resyncs_per_hour_decrease_and_new_reason() -> None:
+    a = sample(T0, resyncs_by_reason={"seq_gap": 10})
+    b = sample(T0 + timedelta(minutes=30), resyncs_by_reason={"seq_gap": 4, "backpressure": 2})
+    r = row(a, b)["resyncs_per_hour"]
+    assert r["seq_gap"] is None
+    assert r["backpressure"] == 4
+
+
+def test_md_dropped_per_hour() -> None:
+    a = sample(T0, dropped_by_reason={"out_of_band": 100})
+    b = sample(
+        T0 + timedelta(hours=2),
+        dropped_by_reason={
+            "out_of_band": 300,
+            "duplicate_entry": 8,
+            "unsequenced_entry": 2,
+        },
+    )
+    r = row(a, b)["md_dropped_per_hour"]
+    assert r == {"duplicate_entry": 4, "out_of_band": 100, "unsequenced_entry": 1}
+
+
+def test_md_dropped_decrease_is_none() -> None:
+    a = sample(T0, dropped_by_reason={"out_of_band": 100})
+    b = sample(T0 + timedelta(hours=1), dropped_by_reason={"out_of_band": 99})
+    assert row(a, b)["md_dropped_per_hour"]["out_of_band"] is None
+
+
+def test_overflow_mirror_and_deleted_pass_through_cumulative() -> None:
+    mirror = {"neg_risk": {"ok": 10, "violation": 1}, "binary": {"ok": 500, "violation": 0}}
+    a = sample(T0, book_rows_deleted=7)
+    b = sample(
+        T0 + timedelta(hours=1),
+        overflow_frames_dropped=4,
+        overflow_trades_lost=2,
+        inbound_overflows=3,
+        mirror=mirror,
+        book_rows_deleted=1234,
+    )
+    r = row(a, b)
+    assert r["overflow_frames_dropped"] == 4
+    assert r["overflow_trades_lost"] == 2
+    assert r["inbound_overflows"] == 3
+    assert r["mirror"] == mirror
+    assert r["book_rows_deleted"] == 1234
+    assert row(b)["mirror"] == mirror  # a single sample still reports the counters
 
 
 def test_decreasing_counter_gives_none_not_negative() -> None:
-    a = sample(T0, written={"book.delta": W(500), "trade.observed": W(0)})
-    b = sample(T0 + timedelta(hours=1), written={"book.delta": W(10), "trade.observed": W(60)})
+    a = sample(T0, written={BAND_DELTA: W(500), "trade.observed": W(0)})
+    b = sample(T0 + timedelta(hours=1), written={BAND_DELTA: W(10), "trade.observed": W(60)})
     r = row(a, b)
-    assert r["stored_per_hour"]["book.delta"] is None
+    assert r["stored_per_hour"][BAND_DELTA] is None
     assert r["stored_per_hour"]["trade.observed"] == 60
 
 
 def test_sample_and_report_have_no_raw_flag() -> None:
     key = "raw_book_" + "events"
     assert key not in Sample.model_fields
-    a = sample(T0, written={"book.delta": W(0, 0)})
-    b = sample(T0 + timedelta(hours=1), written={"book.delta": W(5, 100)})
+    a = sample(T0, written={BAND_DELTA: W(0, 0)})
+    b = sample(T0 + timedelta(hours=1), written={BAND_DELTA: W(5, 100)})
     r = row(a, b, final=True, reason="signal")
     assert key not in r
     assert key not in (report_row.__doc__ or "")
@@ -180,8 +364,8 @@ def test_sample_and_report_have_no_raw_flag() -> None:
 
 
 def test_row_is_json_safe_with_documented_keys() -> None:
-    a = sample(T0, written={"book.delta": W(0, 0)})
-    b = sample(T0 + timedelta(hours=1), written={"book.delta": W(5, 100)})
+    a = sample(T0, written={BAND_DELTA: W(0, 0)})
+    b = sample(T0 + timedelta(hours=1), written={BAND_DELTA: W(5, 100)})
     r = row(a, b, final=True, reason="signal")
     json.dumps(r)
     for key in ("run_id", "final", "stop_reason"):
@@ -199,21 +383,77 @@ def test_row_is_json_safe_with_documented_keys() -> None:
 
 
 def test_format_line_contents() -> None:
-    a = sample(T0, written={"book.delta": W(0), "trade.observed": W(0), "a.x": W(0), "b.y": W(0)})
+    a = sample(T0, written={BAND_DELTA: W(0), "trade.observed": W(0), "a.x": W(0), "b.y": W(0)})
     b = sample(
         T0 + timedelta(hours=1),
         db=2 * GB,
         written={
-            "book.delta": W(1000, 900),
-            "trade.observed": W(500, 50),
-            "a.x": W(300, 25),
-            "b.y": W(1, 25),
+            BAND_DELTA: W(1000, 0, 900),
+            "trade.observed": W(500, 0, 50),
+            "a.x": W(300, 0, 25),
+            "b.y": W(1, 0, 25),
         },
         tokens_subscribed=42,
         connections_open=3,
     )
     line = format_line(row(a, b))
     assert "\n" not in line
-    for needle in ("book.delta", "trade.observed", "a.x", "running", "0.9000", "42", "3"):
+    for needle in (BAND_DELTA, "trade.observed", "a.x", "running", "0.9000", "42", "3"):
         assert needle in line
     assert "b.y" not in line  # only the three highest stored_per_hour types
+
+
+def test_format_line_book_share_na_when_nothing_written() -> None:
+    assert "book_share=n/a" in format_line(row(sample()))
+
+
+def test_book_body_share_removed() -> None:
+    assert not hasattr(polymake.runner, "book_body_share")
+    assert not hasattr(polymake.runner, "_book_body_share")
+    assert "book_body_share" not in row(sample())
+    assert "book_body_share" not in (report_row.__doc__ or "")
+    assert "book_body_share" not in format_line(row(sample()))
+
+
+def test_report_keys_equal_docstring_and_exclude_removed() -> None:
+    a = sample(T0, written={BAND_DELTA: W(0)})
+    b = sample(T0 + timedelta(hours=1), written={BAND_DELTA: W(5, 0, 100, 9)})
+    r = row(a, b)
+    documented = set(re.findall(r"``([a-z_]+)``", report_row.__doc__ or ""))
+    assert documented == set(r)
+    for key in (
+        "book_rows_per_hour",
+        "book_bytes_per_day",
+        "book_share",
+        "resyncs_per_hour",
+        "md_dropped_per_hour",
+        "overflow_frames_dropped",
+        "overflow_trades_lost",
+        "inbound_overflows",
+        "mirror",
+        "book_rows_deleted",
+    ):
+        assert key in r
+    for gone in ("book_body_share", "raw_book_" + "events", "raw_frames"):
+        assert gone not in r
+
+
+def test_no_legacy_book_type_strings_in_sources() -> None:
+    runner_src = Path(polymake.runner.__file__).read_text(encoding="utf-8")
+    test_src = Path(__file__).read_text(encoding="utf-8")
+    for needle in (LEGACY_DELTA, LEGACY_SNAPSHOT):
+        assert needle not in runner_src
+        assert needle not in test_src
+    assert "book_body_share" not in runner_src
+
+
+def test_row_with_book_counters_is_json_safe() -> None:
+    a = sample(T0, written={BAND_DELTA: W(0)})
+    b = sample(
+        T0 + timedelta(hours=1),
+        written={BAND_DELTA: W(5, 0, 100, 9)},
+        resyncs_by_reason={"seq_gap": 1},
+        dropped_by_reason={"out_of_band": 3},
+        mirror={"binary": {"ok": 1, "violation": 0}},
+    )
+    json.dumps(row(a, b))

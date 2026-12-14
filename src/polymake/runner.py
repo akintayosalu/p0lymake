@@ -5,7 +5,8 @@ So far it holds:
 
 - RN1: ``RunnerConfig`` and ``load_config`` (TOML via ``tomllib``, ``config_version = 1``).
 - RN2: ``configure_logging`` (one rotating file plus stderr, UTC, run id on every line).
-- RN3: pure measurement functions (``fold_feed``, ``report_row``, ``format_line``).
+- RN3: pure measurement functions (``fold_feed``, ``report_row``, ``format_line``); R2 of
+  docs/plans/phase1-book-storage.md adds the book storage and market-data counters.
 - RN4: ``SessionDeps`` and ``run_session`` (startup, monitor, faults and shutdown).
 - RN5: ``main``, the ``polymake`` console entry point (CLI and signals).
 
@@ -47,6 +48,8 @@ from polymake.discovery.gamma_client import GammaSource, HttpGammaClient
 from polymake.discovery.rehydrate import rehydrate
 from polymake.discovery.service import DiscoveryService
 from polymake.events import (
+    BandDelta,
+    BandSnapshot,
     FeedStatus,
     FeedStatusKind,
     MarketDiscovered,
@@ -308,7 +311,7 @@ def fold_feed(view: FeedView, event: FeedStatus) -> FeedView:
 
 @runtime_checkable
 class WrittenCounts(Protocol):
-    """Rows and body characters written for one event type (the store's ``WrittenStats``)."""
+    """What the store wrote for one event type (the store's ``WrittenStats``)."""
 
     @property
     def events(self) -> int: ...
@@ -316,8 +319,15 @@ class WrittenCounts(Protocol):
     @property
     def body_chars(self) -> int: ...
 
+    @property
+    def record_bytes(self) -> int: ...
+
+    @property
+    def level_rows(self) -> int: ...
+
 
 _Count = Annotated[int, Field(ge=0)]
+MirrorOutcome = Literal["ok", "violation"]
 
 
 class Sample(BaseModel):
@@ -341,11 +351,26 @@ class Sample(BaseModel):
     recorder_abandoned: _Count
     bus_stalls: _Count
     feed_dropped: _Count
+    resyncs_by_reason: Mapping[str, _Count] = Field(default_factory=dict[str, int])
+    """Market data's cumulative resync requests by reason (R2)."""
+    dropped_by_reason: Mapping[str, _Count] = Field(default_factory=dict[str, int])
+    """Market data's cumulative dropped entries or frames by reason (R2)."""
+    overflow_frames_dropped: _Count = 0
+    overflow_trades_lost: _Count = 0
+    inbound_overflows: _Count = 0
+    mirror: Mapping[str, Mapping[MirrorOutcome, _Count]] = Field(
+        default_factory=dict[str, Mapping[MirrorOutcome, int]]
+    )
+    """Cumulative mirror-check outcomes by market class: ``{class: {"ok": n, "violation": n}}``."""
+    book_rows_deleted: _Count = 0
+    """Book rows removed by retention since the run started (R2, R3)."""
 
 
 _HOUR = timedelta(hours=1)
 _DAY = timedelta(days=1)
-_BOOK_TYPES = frozenset({"book.delta", "book.snapshot"})
+_BAND_TYPES: frozenset[str] = frozenset(
+    str(cls.model_fields["type"].default) for cls in (BandSnapshot, BandDelta)
+)
 _SHARE_PLACES = Decimal("0.0001")
 
 
@@ -383,12 +408,51 @@ def _growth_per_day(history: Sequence[Sample]) -> int | None:
     return _scale(_store_bytes(now) - _store_bytes(ref), elapsed, _DAY)
 
 
-def _book_body_share(written: Mapping[str, WrittenCounts]) -> str | None:
-    total = sum(w.body_chars for w in written.values())
+_Field = Callable[[WrittenCounts], int]
+
+
+def _events(w: WrittenCounts) -> int:
+    return w.events
+
+
+def _levels(w: WrittenCounts) -> int:
+    return w.level_rows
+
+
+def _bytes(w: WrittenCounts) -> int:
+    return w.record_bytes
+
+
+def _band_sum(written: Mapping[str, WrittenCounts], field: _Field) -> int:
+    """Sum of ``field`` over the band book types (``book.band_snapshot``/``book.band_delta``)."""
+    return sum(field(w) for t, w in written.items() if t in _BAND_TYPES)
+
+
+def _book_share(written: Mapping[str, WrittenCounts]) -> str | None:
+    """Band types' record bytes over all record bytes; ``None`` before anything is written."""
+    total = sum(w.record_bytes for w in written.values())
     if total == 0:
         return None
-    book = sum(w.body_chars for t, w in written.items() if t in _BOOK_TYPES)
-    return str((Decimal(book) / Decimal(total)).quantize(_SHARE_PLACES))
+    band = _band_sum(written, _bytes)
+    share = (Decimal(band) / Decimal(total)).quantize(_SHARE_PLACES, rounding=ROUND_HALF_EVEN)
+    return str(share)
+
+
+def _book_rows_per_hour(
+    prev: Mapping[str, WrittenCounts], now: Mapping[str, WrittenCounts], elapsed: timedelta
+) -> dict[str, int | None]:
+    out: dict[str, int | None] = {}
+    for key, field in (("book_event", _events), ("book_level", _levels)):
+        old, new = _band_sum(prev, field), _band_sum(now, field)
+        out[key] = None if new < old else _scale(new - old, elapsed, _HOUR)
+    return out
+
+
+def _book_bytes_per_day(
+    prev: Mapping[str, WrittenCounts], now: Mapping[str, WrittenCounts], elapsed: timedelta
+) -> int | None:
+    old, new = _band_sum(prev, _bytes), _band_sum(now, _bytes)
+    return None if new < old else _scale(new - old, elapsed, _DAY)
 
 
 def _iso_z(dt: datetime) -> str:
@@ -414,8 +478,23 @@ def report_row(
     - ``stored_per_hour``: rows written per hour by event type since the previous sample;
       null with one sample; a type's value is null if its counter went down.
     - ``published_per_hour``: market data's published events per hour by type, same rules.
-    - ``book_body_share``: share of written body characters that are `book.delta` or
-      `book.snapshot`, a 4-place decimal string; null before anything is written.
+    - ``book_rows_per_hour``: band book rows written per hour since the previous sample,
+      ``{"book_event": n, "book_level": n}`` (band snapshot plus delta events, and their
+      level rows); null with one sample; a value is null if its counter went down.
+    - ``book_bytes_per_day``: band book record bytes written since the previous sample,
+      scaled to a day; null with one sample or if the counter went down.
+    - ``book_share``: band book record bytes over all written record bytes, a 4-place
+      decimal string (half-even); null before anything is written.
+    - ``resyncs_per_hour``: market data's resync requests per hour by reason (for example
+      `seq_gap`); null with one sample; a reason's value is null if its counter went down.
+    - ``md_dropped_per_hour``: market data's dropped entries per hour by reason (for
+      example `out_of_band`, `duplicate_entry`, `unsequenced_entry`), same rules.
+    - ``overflow_frames_dropped``: cumulative frames market data dropped on overflow.
+    - ``overflow_trades_lost``: cumulative trades lost to those overflows.
+    - ``inbound_overflows``: cumulative inbound queue overflows.
+    - ``mirror``: cumulative mirror-check outcomes, `{class: {ok: n, violation: n}}`.
+    - ``book_rows_deleted``: book events (with their levels) removed by retention
+      since the run started.
     - ``tokens_subscribed``: tokens across all open connections.
     - ``connections_open``: open market-data connections.
     - ``marketdata_state``: `running` or `stopped_fatal`.
@@ -428,6 +507,10 @@ def report_row(
     now = history[-1]
     stored: dict[str, int | None] | None = None
     published: dict[str, int | None] | None = None
+    book_rows: dict[str, int | None] | None = None
+    book_bytes: int | None = None
+    resyncs: dict[str, int | None] | None = None
+    md_dropped: dict[str, int | None] | None = None
     if len(history) >= 2:
         prev = history[-2]
         elapsed = now.at - prev.at
@@ -438,6 +521,10 @@ def report_row(
                 elapsed,
             )
             published = _rates(prev.published_by_type, now.published_by_type, elapsed)
+            book_rows = _book_rows_per_hour(prev.written_by_type, now.written_by_type, elapsed)
+            book_bytes = _book_bytes_per_day(prev.written_by_type, now.written_by_type, elapsed)
+            resyncs = _rates(prev.resyncs_by_reason, now.resyncs_by_reason, elapsed)
+            md_dropped = _rates(prev.dropped_by_reason, now.dropped_by_reason, elapsed)
     return {
         "run_id": str(run_id),
         "at": _iso_z(now.at),
@@ -449,7 +536,16 @@ def report_row(
         "growth_bytes_per_day": _growth_per_day(history),
         "stored_per_hour": stored,
         "published_per_hour": published,
-        "book_body_share": _book_body_share(now.written_by_type),
+        "book_rows_per_hour": book_rows,
+        "book_bytes_per_day": book_bytes,
+        "book_share": _book_share(now.written_by_type),
+        "resyncs_per_hour": resyncs,
+        "md_dropped_per_hour": md_dropped,
+        "overflow_frames_dropped": now.overflow_frames_dropped,
+        "overflow_trades_lost": now.overflow_trades_lost,
+        "inbound_overflows": now.inbound_overflows,
+        "mirror": {c: dict(sorted(o.items())) for c, o in sorted(now.mirror.items())},
+        "book_rows_deleted": now.book_rows_deleted,
         "tokens_subscribed": now.tokens_subscribed,
         "connections_open": now.connections_open,
         "marketdata_state": now.marketdata_state,
@@ -480,7 +576,7 @@ def format_line(row: Mapping[str, Any]) -> str:
     return (
         f"{head} store={_gb(row['store_bytes'])} growth={_gb(growth)}/day top={top} "
         f"tokens={row['tokens_subscribed']} conns={row['connections_open']} "
-        f"book_share={row['book_body_share'] or 'n/a'} free={_gb(row['free_disk_bytes'])} "
+        f"book_share={row['book_share'] or 'n/a'} free={_gb(row['free_disk_bytes'])} "
         f"md={row['marketdata_state']} rec_failed={row['recorder_failed']} "
         f"rec_abandoned={row['recorder_abandoned']} stalls={row['bus_stalls']} "
         f"feed_dropped={row['feed_dropped']}"
