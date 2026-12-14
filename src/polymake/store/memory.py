@@ -7,11 +7,14 @@ consume no ``seq`` and no ``recorded_at`` clock reading, are never replayed, and
 deduplicated by their book key (token, ``ts``, run, ``local_seq``) without any content
 comparison. Runs are numbered in the order this store first sees them, like SQLite's
 ``run_no``, and ``read_book`` orders by (``ts``, run number, ``local_seq``).
+``delete_book_before`` removes band events in bounded steps, yielding to the event loop
+between steps as the SQLite store does (plan T3).
 """
 
 from __future__ import annotations
 
-from bisect import bisect_right, insort
+import asyncio
+from bisect import bisect_left, bisect_right, insort
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
 from typing import cast
@@ -24,9 +27,13 @@ from polymake.events.book import BandDelta, BandEvent, BandSnapshot
 from polymake.events.registry import AnyEvent, dump_event, event_type_of
 from polymake.store._book import reject_band_types
 from polymake.store._common import (
+    I64_MIN,
     check_batch_size,
+    check_max_rows_per_step,
     check_registered,
     log_conflict,
+    logger,
+    retention_cutoff_us,
     to_us,
     type_names,
     utc_bound,
@@ -34,8 +41,6 @@ from polymake.store._common import (
 
 _BookKey = tuple[int, int, int]
 """(ts_us, run number, local_seq) of a band event within its token."""
-
-_I64_MIN = -(2**63)
 
 
 class _TokenBook:
@@ -48,6 +53,15 @@ class _TokenBook:
     def add(self, key: _BookKey, event: BandEvent) -> None:
         insort(self.keys, key)
         self.events[key] = event
+
+    def delete_before(self, cutoff_us: int, limit: int) -> int:
+        """Delete up to ``limit`` of the oldest events with ``ts_us < cutoff_us``."""
+        # Every run number and local_seq is >= 1, so this is the count of ts_us < cutoff_us.
+        n = min(bisect_left(self.keys, (cutoff_us, 0, 0)), limit)
+        for key in self.keys[:n]:
+            del self.events[key]
+        del self.keys[:n]
+        return n
 
 
 __all__ = ["MemoryEventStore"]
@@ -221,7 +235,7 @@ class MemoryEventStore:
         self, token_id: str, *, start_us: int | None, end_us: int | None, batch_size: int
     ) -> AsyncIterator[BandEvent]:
         # Every run number and local_seq is >= 1, so this cursor is "ts_us >= start_us".
-        cursor: _BookKey = (_I64_MIN if start_us is None else start_us, 0, 0)
+        cursor: _BookKey = (I64_MIN if start_us is None else start_us, 0, 0)
         while True:
             self._check_open()
             book = self._books.get(token_id)
@@ -236,6 +250,37 @@ class MemoryEventStore:
                 yield book.events[key]
             if len(page) < batch_size:
                 return
+
+    async def delete_book_before(self, cutoff: datetime, *, max_rows_per_step: int = 20_000) -> int:
+        """Delete band events with ``ts`` before ``cutoff`` (exclusive) in bounded steps.
+
+        A naive ``cutoff`` or a ``max_rows_per_step`` below 1 raises ``ValueError``
+        before anything is touched. Each step deletes at most ``max_rows_per_step``
+        events, walking the tokens in the order first seen, and the store yields to the
+        event loop between steps. Returns the number of band events deleted. Run
+        numbers are kept, and the event log is untouched.
+        """
+        cutoff_us = retention_cutoff_us(cutoff)
+        check_max_rows_per_step(max_rows_per_step)
+        self._check_open()
+        total = 0
+        position = 0  # index into the tokens in first-seen order
+        while True:
+            self._check_open()
+            tokens = list(self._books.values())
+            if position >= len(tokens):
+                break
+            deleted = 0
+            while deleted < max_rows_per_step and position < len(tokens):
+                budget = max_rows_per_step - deleted
+                n = tokens[position].delete_before(cutoff_us, budget)
+                deleted += n
+                if n < budget:
+                    position += 1  # this token has nothing older left
+            total += deleted
+            await asyncio.sleep(0)  # between steps: let appends and reads run
+        logger.debug("deleted %d band events before %s", total, cutoff.isoformat())
+        return total
 
     async def last_seq(self) -> int:
         return len(self._rows)

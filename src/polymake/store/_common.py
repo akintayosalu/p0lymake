@@ -13,11 +13,14 @@ from polymake.events.registry import EVENT_TYPES, UnknownEventTypeError, event_t
 
 __all__ = [
     "EPOCH",
+    "I64_MIN",
     "check_batch_size",
+    "check_max_rows_per_step",
     "check_registered",
     "from_us",
     "log_conflict",
     "logger",
+    "retention_cutoff_us",
     "to_us",
     "type_names",
     "utc_bound",
@@ -27,6 +30,9 @@ logger = logging.getLogger(STORE_LOGGER_NAME)
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _ONE_US = timedelta(microseconds=1)
+
+I64_MIN = -(2**63)
+"""The smallest SQLite integer: an open lower bound for keyset cursors."""
 
 
 def to_us(dt: datetime) -> int:
@@ -46,6 +52,18 @@ def utc_bound(dt: datetime | None, name: str) -> datetime | None:
     if dt.tzinfo is None or dt.utcoffset() is None:
         raise ValueError(f"replay {name} must be timezone-aware, got naive {dt!r}")
     return dt.astimezone(UTC)
+
+
+def retention_cutoff_us(cutoff: datetime) -> int:
+    """``to_us`` of a retention cutoff; a naive (timezone-unaware) cutoff is rejected."""
+    if cutoff.tzinfo is None or cutoff.utcoffset() is None:
+        raise ValueError(f"retention cutoff must be timezone-aware, got naive {cutoff!r}")
+    return to_us(cutoff)
+
+
+def check_max_rows_per_step(max_rows_per_step: int) -> None:
+    if max_rows_per_step < 1:
+        raise ValueError(f"max_rows_per_step must be >= 1, got {max_rows_per_step}")
 
 
 def check_batch_size(batch_size: int) -> None:

@@ -777,6 +777,7 @@ Acceptance criteria:
 2. `book_retention=None` never runs retention.
 3. In a fresh run, `read_book` has the recorded tokens' events and `events` has no legacy book types.
 4. RN4a and RN4b pass.
+5. **(T3 review, 2026-12-14)** Retention runs as a background task, never blocking startup, and runs never overlap. It shares the recorder's single store worker, so each step delays appends. The cutoff is `clock.now() - book_retention` (aware UTC). On shutdown the retention task is cancelled and awaited **before** `store.close()`, and a closed-store `RuntimeError` during shutdown is not logged as an ERROR. The returned count (book_event rows) feeds `book_rows_deleted`.
 
 ### R4. runbook
 Files: `docs/runbook-phase1.md`
