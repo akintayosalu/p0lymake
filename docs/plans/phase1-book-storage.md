@@ -655,6 +655,7 @@ Files: `src/polymake/marketdata/service.py`, `tests/marketdata/{test_service,tes
 Acceptance criteria:
 1. One binary and one negRisk moneyline under the defaults subscribe 4 tokens and record band events for 3.
 2. Mid-run additions follow the same rule.
+2a. **(M2 review, 2026-12-13)** `records_book` is refreshed for every subscribed token on each reconcile from the desired set, not only when a token is added: a re-discovery that turns `neg_risk` from `None` to `False` flips the sibling's flag without any subscribe or unsubscribe (`plan_shards` compares by `token_id`). Test: such a re-discovery stops band events for the sibling with no subscription change.
 3. The rate line has the new counters.
 4. S13 passes, and `service.py` has no `MD9` or `retain_raw_book_events`.
 

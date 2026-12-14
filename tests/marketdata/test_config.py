@@ -9,7 +9,8 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from polymake.marketdata.config import MarketDataConfig, ScopeConfig
+import polymake.marketdata.config as config_module
+from polymake.marketdata.config import MarketDataConfig
 
 S = timedelta(seconds=1)
 _RAW_RETENTION_KEY = "retain_raw" + "_book_events"  # joined: E2 guard bans the literal
@@ -18,11 +19,6 @@ _RAW_RETENTION_KEY = "retain_raw" + "_book_events"  # joined: E2 guard bans the 
 def _bad(**kw: Any) -> None:
     with pytest.raises(ValidationError):
         MarketDataConfig.model_validate(kw)
-
-
-def _bad_scope(**kw: Any) -> None:
-    with pytest.raises(ValidationError):
-        ScopeConfig.model_validate(kw)
 
 
 def test_criterion_1_defaults_table_field_by_field() -> None:
@@ -46,16 +42,6 @@ def test_criterion_1_defaults_table_field_by_field() -> None:
     assert c.drift_backstop == 60 * S
     assert c.min_resync_interval == 30 * S
     assert c.inbound_queue_max == 10_000
-    assert c.tokens_per_market == "both"
-    assert c.scope == ScopeConfig()
-
-
-def test_criterion_1_scope_defaults_md1() -> None:
-    s = ScopeConfig()
-    assert s.market_types == frozenset({"moneyline", "spreads", "totals"})
-    assert s.moneyline_types == frozenset({"moneyline"})
-    assert s.top_n_per_game == 4
-    assert s.min_liquidity is None
 
 
 def test_m1_criterion_1_new_defaults() -> None:
@@ -87,8 +73,6 @@ def test_criterion_1_exact_field_set_has_no_removed_or_fixed_behaviour_fields() 
         "drift_backstop",
         "min_resync_interval",
         "inbound_queue_max",
-        "tokens_per_market",
-        "scope",
         "market_types",
         "band_width",
         "snapshot_record_interval",
@@ -105,28 +89,11 @@ def test_criterion_1_exact_field_set_has_no_removed_or_fixed_behaviour_fields() 
         assert removed not in fields
 
 
-def test_criterion_1_scope_exact_field_set() -> None:
-    assert set(ScopeConfig.model_fields) == {
-        "market_types",
-        "moneyline_types",
-        "top_n_per_game",
-        "min_liquidity",
-    }
-
-
 def test_criterion_1_unknown_field_rejected() -> None:
     _bad(periodic_resync_interval="PT5M")
     _bad(drift_mismatch_deltas=3)
     _bad(custom_feature_enabled=False)
-    _bad_scope(bogus=1)
     _bad(record_raw_frames=True)
-
-
-def test_criterion_1_tokens_per_market_literal() -> None:
-    assert MarketDataConfig.model_validate({"tokens_per_market": "first"}).tokens_per_market == (
-        "first"
-    )
-    _bad(tokens_per_market="all")
 
 
 def test_criterion_2_ping_must_be_below_pong_timeout() -> None:
@@ -205,32 +172,6 @@ def test_criterion_6_positive_accepted(field: str) -> None:
     assert getattr(c, field) == S
 
 
-def test_criterion_7_top_n_negative_rejected_zero_accepted() -> None:
-    _bad_scope(top_n_per_game=-1)
-    assert ScopeConfig.model_validate({"top_n_per_game": 0}).top_n_per_game == 0
-    with pytest.raises(ValidationError):
-        MarketDataConfig.model_validate({"scope": {"top_n_per_game": -1}})
-
-
-def test_criterion_7_moneyline_types_must_be_subset_of_market_types() -> None:
-    _bad_scope(market_types=["spreads", "totals"], moneyline_types=["moneyline"])
-    _bad_scope(market_types=["moneyline"], moneyline_types=["moneyline", "spreads"])
-    ok = ScopeConfig.model_validate({"market_types": ["moneyline"], "moneyline_types": []})
-    assert ok.moneyline_types == frozenset()
-
-
-def test_criterion_7_negative_min_liquidity_rejected() -> None:
-    _bad_scope(min_liquidity="-1")
-    assert ScopeConfig.model_validate({"min_liquidity": "0"}).min_liquidity == Decimal(0)
-    assert ScopeConfig.model_validate({"min_liquidity": "1000.5"}).min_liquidity == Decimal(
-        "1000.5"
-    )
-
-
-def test_criterion_7_min_liquidity_rejects_float() -> None:
-    _bad_scope(min_liquidity=1.5)
-
-
 @pytest.mark.parametrize("value", [list[str](), frozenset[str]()])
 def test_m1_criterion_3_empty_market_types_rejected(value: Any) -> None:
     _bad(market_types=value)
@@ -283,13 +224,6 @@ def test_criterion_8_model_validate_plain_dict_with_iso_durations() -> None:
             "min_resync_interval": "PT45S",
             "backoff_reset_after": "PT2M",
             "snapshot_timeout": "PT1M",
-            "tokens_per_market": "first",
-            "scope": {
-                "market_types": ["moneyline", "totals"],
-                "moneyline_types": ["moneyline"],
-                "top_n_per_game": 2,
-                "min_liquidity": "500",
-            },
         }
     )
     assert c.ping_interval == 5 * S
@@ -297,19 +231,22 @@ def test_criterion_8_model_validate_plain_dict_with_iso_durations() -> None:
     assert c.drift_backstop == 60 * S
     assert c.min_resync_interval == 45 * S
     assert c.backoff_reset_after == 120 * S
-    assert c.tokens_per_market == "first"
-    assert c.scope.market_types == frozenset({"moneyline", "totals"})
-    assert c.scope.top_n_per_game == 2
-    assert c.scope.min_liquidity == Decimal(500)
+
+
+def test_m2_criterion_5_scope_and_tokens_per_market_are_gone() -> None:
+    assert "scope" not in MarketDataConfig.model_fields
+    assert "tokens_per_market" not in MarketDataConfig.model_fields
+    _bad(scope={})
+    _bad(tokens_per_market="first")
+    _bad(scope={"top_n_per_game": 2})
+    assert not hasattr(config_module, "ScopeConfig")
+    assert "ScopeConfig" not in config_module.__all__
 
 
 def test_criterion_8_models_are_frozen() -> None:
     c = MarketDataConfig()
     with pytest.raises(ValidationError):
         setattr(c, "ws_url", "wss://x")  # noqa: B010
-    with pytest.raises(ValidationError):
-        setattr(c.scope, "top_n_per_game", 9)  # noqa: B010
-    hash(c.scope)  # frozen models are hashable
 
 
 def test_criterion_8_defaults_round_trip_through_json() -> None:

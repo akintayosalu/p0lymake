@@ -277,39 +277,42 @@ async def test_c5_full_connection_opens_a_second_one() -> None:
         assert ops(r.transport.conns[1])[0] == ("open", frozenset(tokens(m(3))))
 
 
-async def test_c6_md1_top_lines_then_sticky_over_the_bus() -> None:
-    def spread(n: int, liq: str) -> MarketInfo:
-        return info(f"sp{n}", game_id="g", sports_market_type="spreads", liquidity=liq)
-
-    first = [info("ml", game_id="g")] + [spread(n, str(700 - 100 * n)) for n in range(1, 7)]
-    async with service(
-        [OPEN],
-    ) as r:
-        await r.start()
-        for market in first:
-            r.bus.feed(watching(market)[0])
-            for ev in watching(market)[1:]:
-                r.bus.feed(ev)
-        await r.vt.settle()
-        assert len(r.subscribed()) == 10  # moneyline plus the 4 highest spreads
-        await r.feed(*watching(spread(7, "9000")))
-        assert len(r.subscribed()) == 12
-        assert all(op != "unsubscribe" for conn in r.transport.conns for op, _ in ops(conn))
-
-
-async def test_c14_burst_is_ranked_together_whatever_the_arrival_order() -> None:
+async def test_c6_only_moneylines_are_subscribed_over_the_bus() -> None:
     def spread(n: int) -> MarketInfo:
-        return info(f"sp{n}", game_id="g", sports_market_type="spreads", liquidity=str(n * 100))
+        return info(f"sp{n}", game_id="g", sports_market_type="spreads", liquidity="9000")
 
-    burst = [info("ml", game_id="g"), *(spread(n) for n in range(1, 7))]  # ascending liquidity
+    def total(n: int) -> MarketInfo:
+        return info(f"to{n}", game_id="g", sports_market_type="totals", liquidity="9000")
+
+    burst = [info("ml", game_id="g"), *(spread(n) for n in range(1, 7)), total(1)]
     async with service([OPEN]) as r:
         await r.start()
         for market in burst:
             for ev in watching(market):
                 r.bus.feed(ev)  # no await: the whole burst is queued before the service drains
         await r.vt.settle()
-        want = {tok for mk in (burst[0], *burst[3:]) for tok in tokens(mk)}
-        assert r.subscribed() == want  # moneyline plus sp3..sp6
+        assert r.subscribed() == set(tokens(burst[0]))
+        await r.feed(*watching(spread(7)))
+        assert r.subscribed() == set(tokens(burst[0]))  # still the moneyline only
+        assert all(op != "unsubscribe" for conn in r.transport.conns for op, _ in ops(conn))
+
+
+async def test_c6_both_tokens_of_a_moneyline_are_subscribed() -> None:
+    async with service([OPEN], m(1, neg_risk=False)) as r:
+        await r.start()
+        assert r.subscribed() == set(tokens(m(1, neg_risk=False)))
+
+
+async def test_c14_burst_of_moneylines_is_one_subscribe() -> None:
+    async with service([OPEN], m(1)) as r:
+        await r.start()
+        burst = [m(2), m(3), m(4)]
+        for market in burst:
+            for ev in watching(market):
+                r.bus.feed(ev)  # no await: the whole burst is queued before the service drains
+        await r.vt.settle()
+        want = frozenset(tok for mk in burst for tok in tokens(mk))
+        assert ops(r.transport.conns[0])[1:] == [("subscribe", want)]
 
 
 async def test_c14_stop_before_start_is_a_noop() -> None:
@@ -650,3 +653,9 @@ async def test_c15_universe_reader_drains_while_own_publishes_are_blocked() -> N
         bus.gate.set()
         with contextlib.suppress(BusClosedError):
             await asyncio.wait_for(svc.stop(), 2)
+
+
+def test_m2_criterion_7_service_source_has_no_sticky_or_ranking() -> None:
+    src = SRC.read_text()
+    assert "sticky" not in src.lower()
+    assert "top_n" not in src

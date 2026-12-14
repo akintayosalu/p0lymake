@@ -1,10 +1,10 @@
 """Market-data configuration.
 
-Plan: docs/plans/phase1-marketdata.md step S3 (decisions MD1, MD2, MD4, MD7, MD8).
+Plan: docs/plans/phase1-marketdata.md step S3 (decisions MD4, MD7, MD8).
 No environment variables are read here. Fixed behaviour from the decisions is not config:
 custom features are always on (MD5), the subscribed states and the ``accepting_orders`` rule
 are fixed (MD3), and there is no periodic resync (MD7).
-Book storage fields: docs/plans/phase1-book-storage.md step M1.
+Book storage fields: docs/plans/phase1-book-storage.md steps M1 and M2 (MD1 and MD2 deleted).
 
 Build with keyword arguments or ``model_validate``; there is no positional constructor.
 """
@@ -23,7 +23,6 @@ __all__ = [
     "MIN_PING_INTERVAL",
     "MIN_SNAPSHOT_TIMEOUT",
     "MarketDataConfig",
-    "ScopeConfig",
 ]
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
@@ -33,30 +32,6 @@ MIN_PING_INTERVAL = timedelta(seconds=1)
 
 MIN_SNAPSHOT_TIMEOUT = timedelta(seconds=31)
 """Must exceed W-FIRSTBOOK's observed 30.2 s maximum (S3 criterion 5)."""
-
-_NonNegativeDecimal = Annotated[ExactDecimal, Field(ge=0, allow_inf_nan=False)]
-
-
-class ScopeConfig(BaseModel):
-    """Which markets of a game are subscribed (MD1)."""
-
-    model_config = _FROZEN
-
-    market_types: frozenset[str] = frozenset({"moneyline", "spreads", "totals"})
-    """``MarketInfo.sports_market_type`` values eligible for subscription."""
-    moneyline_types: frozenset[str] = frozenset({"moneyline"})
-    """Always subscribed for every game. Must be a subset of ``market_types``; may be empty."""
-    top_n_per_game: int = Field(default=4, ge=0)
-    """Other main lines per game by discovery-time liquidity; 0 means moneylines only."""
-    min_liquidity: _NonNegativeDecimal | None = None
-    """Liquidity floor for the top-N lines; ``None`` means no floor."""
-
-    @model_validator(mode="after")
-    def _check(self) -> Self:
-        if not self.moneyline_types <= self.market_types:
-            extra = sorted(self.moneyline_types - self.market_types)
-            raise ValueError(f"moneyline_types must be a subset of market_types; extra: {extra}")
-        return self
 
 
 class MarketDataConfig(BaseModel):
@@ -94,14 +69,11 @@ class MarketDataConfig(BaseModel):
     """MD7: per-token minimum gap between resyncs."""
     inbound_queue_max: int = Field(default=10_000, ge=1)
     """MD8: frames per connection."""
-    tokens_per_market: Literal["both", "first"] = "both"
-    """MD2."""
-    scope: ScopeConfig = ScopeConfig()
-    """MD1."""
     market_types: frozenset[str] = Field(default=frozenset({"moneyline"}), min_length=1)
     """``MarketInfo.sports_market_type`` values to subscribe (OA3, BS14). Non-empty.
 
-    Takes effect from book-storage M2; until then ``scope`` governs subscription."""
+    Governs subscription (M2): every eligible market of these types and every outcome token;
+    ``outcomes[0]`` records its book, the others follow ``both_books``."""
     band_width: Annotated[MicroPrice, Field(gt=0)] = Decimal("0.05")
     """Absolute band around each side's best price (OQ8). At most 6 decimal places (BS4)."""
     snapshot_record_interval: timedelta = timedelta(minutes=10)
