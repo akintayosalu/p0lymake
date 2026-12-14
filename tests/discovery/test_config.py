@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -32,7 +34,7 @@ def test_defaults_table() -> None:
         LeagueConfig(code="fl1", sport=Sport.SOCCER),
         LeagueConfig(code="ucl", sport=Sport.SOCCER),
     )
-    assert c.market_types == frozenset({"moneyline", "spreads", "totals"})
+    assert c.market_types == frozenset({"moneyline"})
     assert c.horizon == 7 * D
     assert c.watch_lead == 48 * H
     assert c.entry_lead == 12 * H
@@ -197,3 +199,31 @@ def test_stale_after_must_be_positive(value: str) -> None:
 
 def test_stale_after_is_configurable() -> None:
     assert DiscoveryConfig.model_validate({"stale_after": "PT6H"}).stale_after == 6 * H
+
+
+# --- book storage D1: moneyline default ---------------------------------------------------------
+
+
+def test_d1_c1_default_market_types_is_exactly_moneyline() -> None:
+    assert DiscoveryConfig().market_types == {"moneyline"}
+    assert DiscoveryConfig.model_validate({}).market_types == frozenset({"moneyline"})
+
+
+def test_d1_c5_explicit_moneyline_and_spreads_config_loads() -> None:
+    wanted = frozenset({"moneyline", "spreads"})
+    assert DiscoveryConfig(market_types=wanted).market_types == wanted
+    loaded = DiscoveryConfig.model_validate({"market_types": ["moneyline", "spreads"]})
+    assert loaded.market_types == wanted
+
+
+def test_d1_c6_discovery_source_has_no_spreads_or_totals_literal() -> None:
+    root = Path(__file__).resolve().parents[2] / "src" / "polymake" / "discovery"
+    files = sorted(root.rglob("*.py"))
+    assert files
+    quoted = re.compile(r"""["'](spreads|totals)["']""")
+    offenders = [
+        f"{f.name}: {m.group(0)}"
+        for f in files
+        for m in quoted.finditer(f.read_text(encoding="utf-8"))
+    ]
+    assert offenders == []

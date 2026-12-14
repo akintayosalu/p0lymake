@@ -117,7 +117,7 @@ async def test_c1_md12_fatal_keeps_discovery_running_and_exits_1(
     await rig.wait_started()
     assert rig.task is not None and not rig.task.done()
 
-    big, _ = cloned_listings(6)
+    big, _ = cloned_listings(12)  # defaults are moneylines only (D1): 100 events a copy
     sports, _ = fixture_listings(full_config(data).discovery)
     flat = expected_poll(
         cfg=rig.cfg.discovery, listings=big, sports_text=sports, now=NOW + timedelta(hours=1)
@@ -171,7 +171,14 @@ async def test_c2_recorder_trip_runs_the_full_shutdown_and_exits_1(
     caplog.set_level(logging.INFO)
     monkeypatch.setattr(runner, "SqliteEventStore", CappedStore)
     cfg = full_config(
-        tmp_path / "data", recorder=RecorderConfig(max_attempts=1, max_consecutive_failures=1)
+        tmp_path / "data",
+        recorder=RecorderConfig(
+            max_attempts=1,
+            max_consecutive_failures=1,
+            # One failed event trips the recorder, so the trip does not depend on how many
+            # events discovery publishes from the fixtures.
+            max_failed_events=1,
+        ),
     )
     rig = make_rig(cfg)
     rig.start()

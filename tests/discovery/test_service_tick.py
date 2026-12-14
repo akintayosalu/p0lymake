@@ -62,6 +62,9 @@ from tests.discovery.service_helpers import (
 
 S = LifecycleState
 CFG = DiscoveryConfig()
+"""Defaults: moneylines only (book storage D1)."""
+MAIN_CFG = DiscoveryConfig(market_types=frozenset({"moneyline", "spreads", "totals"}))
+"""Explicit config for tests that need spreads and totals, which the defaults exclude."""
 NBA_TAG = 745
 NFL_TAG = 450
 EPL_TAG = 306
@@ -141,7 +144,7 @@ async def test_s12_c1_published_events_are_built_by_the_discovery_component() ->
 
 
 async def test_s12_c2_companion_markets_are_discovered_from_the_listing_alone() -> None:
-    service, source, bus, _ = _make()
+    service, source, bus, _ = _make(cfg=MAIN_CFG)
     await service.poll()
     companion = re.compile(r"\d{4}-\d{2}-\d{2}-.+")
     slugs = [
@@ -149,6 +152,17 @@ async def test_s12_c2_companion_markets_are_discovered_from_the_listing_alone() 
     ]
     assert sum(1 for s in slugs if companion.search(s)) > 0
     assert {c.kind for c in source.calls} <= {"sports", "list_events"}
+
+
+async def test_d1_default_config_discovers_moneylines_and_no_companion_lines() -> None:
+    service, _, bus, _ = _make()
+    report = await service.poll()
+    discovered = [e for e in bus.events if isinstance(e, MarketDiscovered)]
+    assert discovered
+    assert {e.payload.market.sports_market_type for e in discovered} == {"moneyline"}
+    assert report.rejected["market_type_excluded"] > 0  # the spreads and totals
+    companion = re.compile(r"\d{4}-\d{2}-\d{2}-more-markets$")
+    assert not [e for e in discovered if companion.search(e.payload.market.event_slug or "")]
 
 
 async def test_s12_c3_a_second_poll_with_the_same_responses_and_now_publishes_nothing() -> None:
@@ -231,7 +245,7 @@ async def test_s12_c5_two_page_listings_request_the_second_page_with_the_cursor(
 
 
 async def test_s12_c5_epl_page_two_markets_are_discovered() -> None:
-    service, _, bus, _ = _make()
+    service, _, bus, _ = _make(cfg=MAIN_CFG)
     await service.poll()
     slugs = {e.payload.market.event_slug for e in bus.events if isinstance(e, MarketDiscovered)}
     assert "epl-tot-ful-2026-12-03" in slugs
@@ -321,7 +335,7 @@ def _by_id_obs(market_id: str) -> MarketObservation:
         market,
         event=market["events"][0],
         league=LeagueRef(code="nba", sport=Sport.NBA, tag_id=NBA_TAG),
-        cfg=CFG,
+        cfg=MAIN_CFG,
     )
     assert isinstance(result, MarketObservation), result
     return result
@@ -368,7 +382,7 @@ async def test_s12_c7_the_winner_is_read_by_index_for_a_reversed_outcome_order()
     track = synthetic_track(
         obs.info.market_id, state=S.IN_PLAY, kickoff=obs.info.game_start_at
     ).model_copy(update={"info": obs.info})
-    service, _, bus, _ = _make(state=state_of(track), markets_text=_by_id_text())
+    service, _, bus, _ = _make(cfg=MAIN_CFG, state=state_of(track), markets_text=_by_id_text())
     await service.poll()
     resolved = [e for e in _lifecycle_of(bus, "7375146") if e.payload.to_state is S.RESOLVED]
     assert [e.payload.winning_outcome for e in resolved] == ["Mavericks"]
@@ -867,7 +881,7 @@ def _listed_spreads_track() -> Track:
         for m in e["markets"]
         if m["id"] == LISTED_SPREADS_ID
     )
-    obs = map_market(market, event=event, league=NBA_REF, cfg=CFG)
+    obs = map_market(market, event=event, league=NBA_REF, cfg=MAIN_CFG)
     assert isinstance(obs, MarketObservation)
     return synthetic_track(
         LISTED_SPREADS_ID, state=S.IN_PLAY, kickoff=obs.info.game_start_at

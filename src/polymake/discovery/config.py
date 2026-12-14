@@ -50,8 +50,8 @@ class DiscoveryConfig(BaseModel):
 
     leagues: tuple[LeagueConfig, ...] = _DEFAULT_LEAGUES
     """OD1."""
-    market_types: frozenset[str] = frozenset({"moneyline", "spreads", "totals"})
-    """Exact ``sportsMarketType`` values (OD2, F-TYPE)."""
+    market_types: frozenset[str] = frozenset({"moneyline"})
+    """Exact ``sportsMarketType`` values (OD2, F-TYPE); moneylines only by default (RA5)."""
     horizon: timedelta = timedelta(days=7)
     """OD3."""
     watch_lead: timedelta = timedelta(hours=48)
