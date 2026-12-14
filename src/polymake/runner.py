@@ -89,6 +89,9 @@ class ConfigError(ValueError):
 
 _MIN_REPORT_INTERVAL = timedelta(minutes=1)
 _MAX_REPORT_INTERVAL = timedelta(hours=1)
+_MIN_RETENTION_INTERVAL = timedelta(minutes=1)
+_MAX_RETENTION_INTERVAL = timedelta(days=1)
+_MIN_BOOK_RETENTION = timedelta(days=1)
 
 
 def _default_data_dir() -> Path:
@@ -119,6 +122,11 @@ class RunnerConfig(BaseModel):
     """RN8; 0 turns the guard off. Decimal or string only (``"20"`` in TOML)."""
     shutdown_timeout: timedelta = timedelta(seconds=60)
     """Applied per shutdown stage."""
+    book_retention: timedelta | None = timedelta(days=30)
+    """Book data older than this is deleted (OA6, BS11). ``None`` never runs retention
+    (code only; TOML has no null). At least 1 day when set: a bare TOML number is seconds."""
+    retention_interval: timedelta = timedelta(hours=1)
+    """How often retention runs; between 1 min and 1 day (BS11)."""
 
     @field_validator("data_dir")
     @classmethod
@@ -131,6 +139,24 @@ class RunnerConfig(BaseModel):
         if not _MIN_REPORT_INTERVAL <= v <= _MAX_REPORT_INTERVAL:
             raise ValueError(
                 f"must be between {_MIN_REPORT_INTERVAL} and {_MAX_REPORT_INTERVAL}, got {v}"
+            )
+        return v
+
+    @field_validator("retention_interval")
+    @classmethod
+    def _retention_interval_range(cls, v: timedelta) -> timedelta:
+        if not _MIN_RETENTION_INTERVAL <= v <= _MAX_RETENTION_INTERVAL:
+            raise ValueError(
+                f"must be between {_MIN_RETENTION_INTERVAL} and {_MAX_RETENTION_INTERVAL}, got {v}"
+            )
+        return v
+
+    @field_validator("book_retention")
+    @classmethod
+    def _book_retention_floor(cls, v: timedelta | None) -> timedelta | None:
+        if v is not None and v < _MIN_BOOK_RETENTION:
+            raise ValueError(
+                f'must be at least 1 day (for example "P30D"; a bare number means seconds), got {v}'
             )
         return v
 
