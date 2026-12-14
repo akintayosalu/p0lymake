@@ -801,6 +801,7 @@ Acceptance criteria:
 4. RN4a and RN4b pass.
 5. **(T3 review, 2026-12-14)** Retention runs as a background task, never blocking startup, and runs never overlap. It shares the recorder's single store worker, so each step delays appends. The cutoff is `clock.now() - book_retention` (aware UTC). On shutdown the retention task is cancelled and awaited **before** `store.close()`, and a closed-store `RuntimeError` during shutdown is not logged as an ERROR. The returned count (book_event rows) feeds `book_rows_deleted`.
 
+6. **(R2 review, 2026-12-14)** When building `Sample`, copy the market-data dicts (including nested `mirror` dicts) rather than sharing `MarketDataStats`' mutable dicts, or consecutive samples alias and rates read 0. Translate M5's `mirror_ok`/`mirror_violation` per `neg_risk` class into `Sample.mirror` `{class: {"ok": n, "violation": n}}`; test the mapping (a wrong shape fails `Sample` validation inside the hourly report).
 ### R4. runbook
 Files: `docs/runbook-phase1.md`
 
