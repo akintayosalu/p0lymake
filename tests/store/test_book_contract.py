@@ -16,12 +16,12 @@ import logging
 from collections.abc import Awaitable
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import Any, TypeVar
 from uuid import UUID
 
 import pytest
 
-from polymake.contracts.store import STORE_LOGGER_NAME, BookStore, EventStore
+from polymake.contracts.store import STORE_LOGGER_NAME
 from polymake.events import BandDelta, BandSnapshot, TradeObserved
 from polymake.events.book import BandBook, BandEvent
 from tests.conftest import (
@@ -32,6 +32,7 @@ from tests.conftest import (
     make_trade,
     t,
 )
+from tests.store.conftest import FullStore
 
 R2 = UUID(int=200)
 _T = TypeVar("_T")
@@ -42,22 +43,18 @@ async def guard(aw: Awaitable[_T]) -> _T:
     return await asyncio.wait_for(aw, timeout=10)
 
 
-def books(store: EventStore) -> BookStore:
-    return cast("BookStore", store)
-
-
 async def read(
-    store: EventStore,
+    store: FullStore,
     token_id: str = "tokA",
     **kwargs: Any,
 ) -> list[BandEvent]:
     async def go() -> list[BandEvent]:
-        return [e async for e in books(store).read_book(token_id, **kwargs)]
+        return [e async for e in store.read_book(token_id, **kwargs)]
 
     return await guard(go())
 
 
-async def replayed(store: EventStore) -> list[object]:
+async def replayed(store: FullStore) -> list[object]:
     async def go() -> list[object]:
         return [x.event async for x in store.replay()]
 
@@ -71,7 +68,7 @@ def local_seqs(events: list[BandEvent]) -> list[int]:
 # --- criterion 1: read back equal, in key order ------------------------------------
 
 
-async def test_events_read_back_equal_with_ids_and_exchange_fields(store: EventStore) -> None:
+async def test_events_read_back_equal_with_ids_and_exchange_fields(store: FullStore) -> None:
     snap = make_band_snapshot(ts=t(1), local_seq=1, exchange_epoch="P", exchange_seq=1000)
     delta = make_band_delta(
         ts=t(2),
@@ -91,7 +88,7 @@ async def test_events_read_back_equal_with_ids_and_exchange_fields(store: EventS
     assert type(got[1]) is BandDelta
 
 
-async def test_unsequenced_and_sentinel_fields_round_trip(store: EventStore) -> None:
+async def test_unsequenced_and_sentinel_fields_round_trip(store: FullStore) -> None:
     snap = make_band_snapshot(
         ts=t(1), exchange_epoch=None, exchange_seq=None, exchange_timestamp_ms=None
     )
@@ -101,7 +98,7 @@ async def test_unsequenced_and_sentinel_fields_round_trip(store: EventStore) -> 
     assert await read(store) == [snap, empty, nobest]
 
 
-async def test_micro_precision_round_trips_exactly(store: EventStore) -> None:
+async def test_micro_precision_round_trips_exactly(store: FullStore) -> None:
     delta = make_band_delta(
         ts=t(1),
         changes=(("BUY", "0.123457", "0.000001"),),
@@ -116,7 +113,7 @@ async def test_micro_precision_round_trips_exactly(store: EventStore) -> None:
     assert str(got.payload.changes[0].price) == str(delta.payload.changes[0].price)
 
 
-async def test_ordered_by_ts_then_local_seq_regardless_of_append_order(store: EventStore) -> None:
+async def test_ordered_by_ts_then_local_seq_regardless_of_append_order(store: FullStore) -> None:
     a = make_band_snapshot(ts=t(5), local_seq=1)
     b = make_band_delta(ts=t(1), local_seq=7, exchange_seq=1)
     c = make_band_delta(ts=t(3), local_seq=3, exchange_seq=2)
@@ -132,7 +129,7 @@ async def test_ordered_by_ts_then_local_seq_regardless_of_append_order(store: Ev
     ]
 
 
-async def test_equal_ts_ordered_by_run_first_seen_then_local_seq(store: EventStore) -> None:
+async def test_equal_ts_ordered_by_run_first_seen_then_local_seq(store: FullStore) -> None:
     r2_first = make_band_delta(ts=t(1), local_seq=1, run_id=R2, exchange_seq=1)
     r1_late = make_band_delta(ts=t(1), local_seq=1, run_id=RUN1, exchange_seq=2)
     r1_next = make_band_delta(ts=t(1), local_seq=2, run_id=RUN1, exchange_seq=3)
@@ -147,7 +144,7 @@ async def test_equal_ts_ordered_by_run_first_seen_then_local_seq(store: EventSto
     ]
 
 
-async def test_only_the_requested_token_is_returned(store: EventStore) -> None:
+async def test_only_the_requested_token_is_returned(store: FullStore) -> None:
     a = make_band_snapshot(ts=t(1), token_id="tokA")
     b = make_band_snapshot(ts=t(1), token_id="tokB")
     a2 = make_band_delta(ts=t(2), token_id="tokA")
@@ -156,13 +153,13 @@ async def test_only_the_requested_token_is_returned(store: EventStore) -> None:
     assert await read(store, "tokB") == [b]
 
 
-async def test_trades_and_feed_events_never_appear_in_read_book(store: EventStore) -> None:
+async def test_trades_and_feed_events_never_appear_in_read_book(store: FullStore) -> None:
     snap = make_band_snapshot(ts=t(1))
     await store.append_many([make_trade(1, ts=t(1)), snap, make_trade(2, ts=t(2))])
     assert await read(store) == [snap]
 
 
-async def test_bandbook_over_read_book_matches_worked_example(store: EventStore) -> None:
+async def test_bandbook_over_read_book_matches_worked_example(store: FullStore) -> None:
     snap = make_band_snapshot(
         ts=t(1),
         local_seq=1,
@@ -196,7 +193,7 @@ async def test_bandbook_over_read_book_matches_worked_example(store: EventStore)
 # --- criterion 2: bounds, paging, unknown token ------------------------------------
 
 
-async def _seed(store: EventStore) -> list[BandEvent]:
+async def _seed(store: FullStore) -> list[BandEvent]:
     evs: list[BandEvent] = [make_band_snapshot(ts=t(0), local_seq=1, exchange_seq=1)]
     for n in range(1, 6):
         evs.append(make_band_delta(ts=t(n), local_seq=n + 1, exchange_seq=n + 1))
@@ -204,7 +201,7 @@ async def _seed(store: EventStore) -> list[BandEvent]:
     return evs
 
 
-async def test_start_inclusive_end_exclusive(store: EventStore) -> None:
+async def test_start_inclusive_end_exclusive(store: FullStore) -> None:
     await _seed(store)
     assert local_seqs(await read(store, start=t(2), end=t(4))) == [3, 4]
     assert local_seqs(await read(store, start=t(4))) == [5, 6]
@@ -215,7 +212,7 @@ async def test_start_inclusive_end_exclusive(store: EventStore) -> None:
     assert await read(store, end=t(0)) == []
 
 
-async def test_bounds_equal_in_other_timezones(store: EventStore) -> None:
+async def test_bounds_equal_in_other_timezones(store: FullStore) -> None:
     await _seed(store)
     plus5 = timezone(timedelta(hours=5))
     start = t(2).astimezone(plus5)
@@ -224,7 +221,7 @@ async def test_bounds_equal_in_other_timezones(store: EventStore) -> None:
 
 
 @pytest.mark.parametrize("which", ["start", "end"])
-async def test_naive_bound_rejected(store: EventStore, which: str) -> None:
+async def test_naive_bound_rejected(store: FullStore, which: str) -> None:
     await _seed(store)
     naive = datetime(2026, 11, 27, 12, 0, 1)  # noqa: DTZ001 (deliberately naive)
     with pytest.raises(ValueError):
@@ -232,19 +229,19 @@ async def test_naive_bound_rejected(store: EventStore, which: str) -> None:
 
 
 @pytest.mark.parametrize("bad", [0, -1])
-async def test_batch_size_below_one_rejected(store: EventStore, bad: int) -> None:
+async def test_batch_size_below_one_rejected(store: FullStore, bad: int) -> None:
     await _seed(store)
     with pytest.raises(ValueError):
         await read(store, batch_size=bad)
 
 
 @pytest.mark.parametrize("batch_size", [1, 2, 3, 6, 1000])
-async def test_paging_returns_everything_once_in_order(store: EventStore, batch_size: int) -> None:
+async def test_paging_returns_everything_once_in_order(store: FullStore, batch_size: int) -> None:
     seeded = await _seed(store)
     assert await read(store, batch_size=batch_size) == seeded
 
 
-async def test_paging_across_equal_ts_ties(store: EventStore) -> None:
+async def test_paging_across_equal_ts_ties(store: FullStore) -> None:
     evs: list[BandEvent] = [
         make_band_delta(ts=t(1), local_seq=1, run_id=RUN1, exchange_seq=1),
         make_band_delta(ts=t(1), local_seq=2, run_id=RUN1, exchange_seq=2),
@@ -259,25 +256,25 @@ async def test_paging_across_equal_ts_ties(store: EventStore) -> None:
         assert await read(store, batch_size=size) == expected
 
 
-async def test_paging_with_bounds(store: EventStore) -> None:
+async def test_paging_with_bounds(store: FullStore) -> None:
     await _seed(store)
     assert local_seqs(await read(store, start=t(1), end=t(5), batch_size=2)) == [2, 3, 4, 5]
 
 
-async def test_unknown_token_yields_nothing_and_registers_nothing(store: EventStore) -> None:
+async def test_unknown_token_yields_nothing_and_registers_nothing(store: FullStore) -> None:
     assert await read(store, "nope") == []
     await _seed(store)
     assert await read(store, "nope") == []
     assert await read(store, "nope", start=t(1), end=t(3)) == []
-    assert books(store).book_duplicates == 0
+    assert store.book_duplicates == 0
     assert await read(store, "tokA") != []
 
 
-async def test_empty_store_read_book_is_empty(store: EventStore) -> None:
+async def test_empty_store_read_book_is_empty(store: FullStore) -> None:
     assert await read(store) == []
 
 
-async def test_read_book_after_close_raises(store: EventStore) -> None:
+async def test_read_book_after_close_raises(store: FullStore) -> None:
     await store.append(make_band_snapshot(ts=t(1)))
     await store.close()
     with pytest.raises(RuntimeError):
@@ -287,7 +284,7 @@ async def test_read_book_after_close_raises(store: EventStore) -> None:
 # --- criterion 3: routing, seq 0, never replayed ------------------------------------
 
 
-async def test_append_returns_zero_and_consumes_no_seq(store: EventStore) -> None:
+async def test_append_returns_zero_and_consumes_no_seq(store: FullStore) -> None:
     assert await store.append(make_band_snapshot(ts=t(1))) == 0
     assert await store.append(make_band_delta(ts=t(2))) == 0
     assert await store.last_seq() == 0
@@ -297,7 +294,7 @@ async def test_append_returns_zero_and_consumes_no_seq(store: EventStore) -> Non
     assert await store.last_seq() == 2
 
 
-async def test_append_many_mixed_batch_seqs(store: EventStore) -> None:
+async def test_append_many_mixed_batch_seqs(store: FullStore) -> None:
     out = await store.append_many(
         [
             make_trade(1, ts=t(1)),
@@ -315,7 +312,7 @@ async def test_append_many_mixed_batch_seqs(store: EventStore) -> None:
     assert store.duplicate_conflicts == 0
 
 
-async def test_replay_never_yields_band_events(store: EventStore) -> None:
+async def test_replay_never_yields_band_events(store: FullStore) -> None:
     await store.append_many(
         [
             make_trade(1, ts=t(1)),
@@ -331,7 +328,7 @@ async def test_replay_never_yields_band_events(store: EventStore) -> None:
 
 
 @pytest.mark.parametrize("band_type", [BandDelta, BandSnapshot])
-async def test_replay_of_a_band_type_raises(store: EventStore, band_type: type) -> None:
+async def test_replay_of_a_band_type_raises(store: FullStore, band_type: type) -> None:
     await store.append(make_trade(1))
     with pytest.raises(ValueError):
         async for _ in store.replay(types=[band_type]):
@@ -341,13 +338,13 @@ async def test_replay_of_a_band_type_raises(store: EventStore, band_type: type) 
             pass
 
 
-async def test_band_only_store_replays_empty(store: EventStore) -> None:
+async def test_band_only_store_replays_empty(store: FullStore) -> None:
     await store.append_many([make_band_snapshot(ts=t(1)), make_band_delta(ts=t(2))])
     assert await replayed(store) == []
 
 
 async def test_band_events_do_not_touch_recorded_at_clock(
-    store: EventStore, clock: StepClock
+    store: FullStore, clock: StepClock
 ) -> None:
     await store.append(make_band_snapshot(ts=t(1)))
     await store.append(make_trade(1))
@@ -359,30 +356,30 @@ async def test_band_events_do_not_touch_recorded_at_clock(
 
 
 async def test_duplicate_band_event_is_noop_returning_zero(
-    store: EventStore, caplog: pytest.LogCaptureFixture
+    store: FullStore, caplog: pytest.LogCaptureFixture
 ) -> None:
     snap = make_band_snapshot(ts=t(1), local_seq=1)
     delta = make_band_delta(ts=t(2), local_seq=2)
     await store.append_many([snap, delta])
-    assert books(store).book_duplicates == 0
+    assert store.book_duplicates == 0
     with caplog.at_level(logging.DEBUG, logger=STORE_LOGGER_NAME):
         assert await store.append(delta) == 0
-    assert books(store).book_duplicates == 1
+    assert store.book_duplicates == 1
     assert store.duplicate_conflicts == 0
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
     assert await read(store) == [snap, delta]
 
 
-async def test_duplicates_within_one_batch_count_each(store: EventStore) -> None:
+async def test_duplicates_within_one_batch_count_each(store: FullStore) -> None:
     d = make_band_delta(ts=t(1), local_seq=2)
     out = await store.append_many([d, d, make_trade(1), d])
     assert out == [0, 0, 1, 0]
-    assert books(store).book_duplicates == 2
+    assert store.book_duplicates == 2
     assert await read(store) == [d]
 
 
 async def test_same_key_different_content_is_not_compared_or_a_conflict(
-    store: EventStore,
+    store: FullStore,
 ) -> None:
     first = make_band_delta(ts=t(1), local_seq=2, changes=(("BUY", "0.48", "250"),))
     other = make_band_delta(ts=t(1), local_seq=2, changes=(("BUY", "0.48", "999"),))
@@ -390,37 +387,37 @@ async def test_same_key_different_content_is_not_compared_or_a_conflict(
     await store.append(first)
     assert await store.append(other) == 0
     assert store.duplicate_conflicts == 0
-    assert books(store).book_duplicates == 1
+    assert store.book_duplicates == 1
     assert await read(store) == [first]
 
 
-async def test_key_includes_ts_run_and_token(store: EventStore) -> None:
+async def test_key_includes_ts_run_and_token(store: FullStore) -> None:
     base = make_band_delta(ts=t(1), local_seq=2, exchange_seq=1)
     same_seq_later_ts = make_band_delta(ts=t(2), local_seq=2, exchange_seq=2)
     other_run = make_band_delta(ts=t(1), local_seq=2, run_id=R2, exchange_seq=3)
     other_token = make_band_delta(ts=t(1), local_seq=2, token_id="tokB", exchange_seq=4)
     await store.append_many([base, same_seq_later_ts, other_run, other_token])
-    assert books(store).book_duplicates == 0
+    assert store.book_duplicates == 0
     assert await read(store, "tokA") == [base, other_run, same_seq_later_ts]
     assert await read(store, "tokB") == [other_token]
 
 
-async def test_snapshot_and_delta_with_same_key_are_duplicates(store: EventStore) -> None:
+async def test_snapshot_and_delta_with_same_key_are_duplicates(store: FullStore) -> None:
     snap = make_band_snapshot(ts=t(1), local_seq=5)
     delta = make_band_delta(ts=t(1), local_seq=5)
     await store.append(snap)
     assert await store.append(delta) == 0
-    assert books(store).book_duplicates == 1
+    assert store.book_duplicates == 1
     assert await read(store) == [snap]
 
 
-async def test_band_duplicates_do_not_disturb_trade_duplicate_rules(store: EventStore) -> None:
+async def test_band_duplicates_do_not_disturb_trade_duplicate_rules(store: FullStore) -> None:
     await store.append(make_trade(1, size="10"))
     await store.append(make_band_delta(ts=t(1)))
     await store.append(make_band_delta(ts=t(1)))
     await store.append(make_trade(1, size="99"))
     assert store.duplicate_conflicts == 1
-    assert books(store).book_duplicates == 1
+    assert store.book_duplicates == 1
 
 
 # --- persistence (SQLite only) -------------------------------------------------------

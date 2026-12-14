@@ -12,6 +12,12 @@ run and exchange epoch replaced by numbers from the ``book_token``, ``book_run``
 Triggers make ``events`` and the lookups append-only and block UPDATE on the book
 tables (retention may DELETE book rows).
 
+Retention (``delete_book_before``, plan T3) deletes old ``book_event`` rows and their
+``book_level`` rows in bounded steps, one short transaction per step, each submitted to
+the worker separately so appends interleave. Steps walk each token's primary key from
+its oldest row (no extra index). Freed pages go to the freelist and are reused by later
+writes; the file is never vacuumed.
+
 The store opens format 2 only. An existing non-empty file is first checked through a
 short-lived read-only (``mode=ro``) connection; any other format is refused with
 ``StoreFormatError`` before a read-write connection exists, so a refusal never modifies
@@ -51,10 +57,14 @@ from polymake.store._book import (
     reject_band_types,
 )
 from polymake.store._common import (
+    I64_MIN,
     check_batch_size,
+    check_max_rows_per_step,
     check_registered,
     from_us,
     log_conflict,
+    logger,
+    retention_cutoff_us,
     to_us,
     type_names,
     utc_bound,
@@ -220,7 +230,6 @@ _INSERT = (
 _Row = tuple[int, int, str, int]
 """(seq, recorded_at_us, body, ts_us) as fetched for replay."""
 
-_I64_MIN = -(2**63)
 _I64_MAX = 2**63 - 1
 
 _PAGE_COLUMNS = "seq, recorded_at_us, body, ts_us"
@@ -271,7 +280,7 @@ def _page_params(
     which, since seq >= 1, selects exactly the rows with ``ts_us >= start_us``.
     """
     cursor_ts, cursor_seq = (
-        cursor if cursor is not None else (_I64_MIN if start_us is None else start_us, 0)
+        cursor if cursor is not None else (I64_MIN if start_us is None else start_us, 0)
     )
     filter_params: list[Any] = [
         hwm,
@@ -316,6 +325,24 @@ _BOOK_PAGE_LEVELS = (
 
 _BookCursor = tuple[int, int, int]
 """(ts_us, run_no, local_seq) of the last band event yielded."""
+
+# Retention (plan T3). Each token's old rows are a prefix of its primary key range, so a
+# step deletes from the front: ``_BOOK_NTH_OLD`` finds the last key of the step (the
+# ``limit``-th old row), and both tables are deleted up to that key, or below the cutoff
+# when the token has no more than ``limit`` old rows. All of it is primary-key ranges.
+_NEXT_BOOK_TOKEN = "SELECT token_no FROM book_token WHERE token_no >= ? ORDER BY token_no LIMIT 1"
+_BOOK_NTH_OLD = (
+    "SELECT ts_us, run_no, local_seq FROM book_event WHERE token_no = ? AND ts_us < ?"
+    " ORDER BY ts_us, run_no, local_seq LIMIT 1 OFFSET ?"
+)
+_DELETE_BOOK_BEFORE = tuple(
+    f"DELETE FROM {table} WHERE token_no = ? AND ts_us < ?"
+    for table in ("book_level", "book_event")
+)
+_DELETE_BOOK_THROUGH = tuple(
+    f"DELETE FROM {table} WHERE token_no = ? AND (ts_us, run_no, local_seq) <= (?, ?, ?)"
+    for table in ("book_level", "book_event")
+)
 
 
 @dataclass(frozen=True)
@@ -527,6 +554,51 @@ class _Db:
             con.executemany(_INSERT_BOOK_LEVEL, levels)
         size = record_size(row) + sum(record_size(level) for level in levels)
         return _Inserted(event.type, 0, size, len(levels))
+
+    def delete_book_step(
+        self, *, cutoff_us: int, token_from: int, limit: int
+    ) -> tuple[int, int | None]:
+        """One retention step: delete up to ``limit`` old ``book_event`` rows in one transaction.
+
+        Walks the tokens with ``token_no >= token_from`` in order. Returns the number of
+        ``book_event`` rows deleted and the ``token_from`` for the next step, or ``None``
+        once every token is done. Level rows go in the same transaction as their events.
+        """
+        con = self.con
+        deleted = 0
+        next_from: int | None = token_from
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            while deleted < limit:
+                row = con.execute(_NEXT_BOOK_TOKEN, (next_from,)).fetchone()
+                if row is None:
+                    next_from = None
+                    break
+                token_no = int(row[0])
+                budget = limit - deleted
+                n = self._delete_token_rows(con, token_no, cutoff_us, budget)
+                deleted += n
+                # Fewer than the budget means the token has no old rows left.
+                next_from = token_no + 1 if n < budget else token_no
+            con.execute("COMMIT")
+        except BaseException:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
+        return deleted, next_from
+
+    @staticmethod
+    def _delete_token_rows(
+        con: sqlite3.Connection, token_no: int, cutoff_us: int, limit: int
+    ) -> int:
+        """Delete up to ``limit`` of ``token_no``'s oldest rows with ``ts_us < cutoff_us``."""
+        last = con.execute(_BOOK_NTH_OLD, (token_no, cutoff_us, limit - 1)).fetchone()
+        if last is None:  # no more than ``limit`` old rows: take them all
+            statements, params = _DELETE_BOOK_BEFORE, (token_no, cutoff_us)
+        else:
+            statements, params = _DELETE_BOOK_THROUGH, (token_no, *last)
+        con.execute(statements[0], params)
+        return int(con.execute(statements[1], params).rowcount)
 
     def fetch_page(
         self,
@@ -776,7 +848,7 @@ class SqliteEventStore:
         if found is None:
             return
         token_no, condition_id = found
-        cursor: _BookCursor = (_I64_MIN if start_us is None else start_us, 0, 0)
+        cursor: _BookCursor = (I64_MIN if start_us is None else start_us, 0, 0)
         while True:
             fetch = partial(
                 self._db.fetch_book_page,
@@ -799,6 +871,32 @@ class SqliteEventStore:
                 )
             if len(page) < batch_size:
                 return
+
+    async def delete_book_before(self, cutoff: datetime, *, max_rows_per_step: int = 20_000) -> int:
+        """Delete band events with ``ts`` before ``cutoff`` (exclusive) in bounded steps.
+
+        A naive ``cutoff`` or a ``max_rows_per_step`` below 1 raises ``ValueError``
+        before anything is touched. Each step is one short transaction deleting at most
+        ``max_rows_per_step`` ``book_event`` rows with their ``book_level`` rows, and
+        is submitted to the worker on its own, so appends and reads run between steps.
+        Returns the number of ``book_event`` rows deleted. Lookup rows and ``events``
+        are never deleted.
+        """
+        cutoff_us = retention_cutoff_us(cutoff)
+        check_max_rows_per_step(max_rows_per_step)
+        total = 0
+        token_from: int | None = I64_MIN
+        while token_from is not None:
+            step = partial(
+                self._db.delete_book_step,
+                cutoff_us=cutoff_us,
+                token_from=token_from,
+                limit=max_rows_per_step,
+            )
+            deleted, token_from = await self._run(step)
+            total += deleted
+        logger.debug("deleted %d band events before %s", total, cutoff.isoformat())
+        return total
 
     async def last_seq(self) -> int:
         return await self._run(self._db.last_seq)
