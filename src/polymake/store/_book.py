@@ -172,10 +172,9 @@ def band_event_from_rows(
     """Rebuild the band event that ``book_event_row`` / ``book_level_rows`` stored.
 
     Snapshot bids come back strictly ascending and asks strictly descending, as the
-    payload requires. A delta's ``changes`` and ``entered`` come back bids first, then
-    asks, each by ascending price (the ``book_level`` key order); that is the order they
-    were appended in only if the producer used the same order. Prices and sizes are in
-    their shortest plain form (``from_micros``), equal in value to what was appended.
+    payload requires. A delta's ``changes`` and ``entered`` are put in canonical order
+    by ``BandDeltaPayload`` itself (OQ13), so they equal the appended ones. Prices and
+    sizes are in their shortest plain form (``from_micros``), as the payload holds them.
     The ``event_id`` is derived again (BS5), so it equals the appended one.
     """
     _, _, local_seq, is_snapshot, exch_ms, epoch, exch_seq, best_bid, best_ask, width = row

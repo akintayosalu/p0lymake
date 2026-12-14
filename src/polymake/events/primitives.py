@@ -187,12 +187,16 @@ def from_micros(n: int) -> Decimal:
     return Decimal(f"{whole}.{frac:06d}".rstrip("0"))
 
 
-def _at_most_six_dp(value: Decimal) -> Decimal:
-    to_micros(value)  # raises ValueError for more than 6 dp
-    return value
+def _shortest_six_dp(value: Decimal) -> Decimal:
+    """``value`` in its shortest plain form; ``ValueError`` for more than 6 dp (BS4, OQ13).
+
+    Goes through integer micros, so ``"0.50"`` becomes ``0.5`` and ``"1E+3"`` becomes
+    ``1000``: equal by value, and ``str(d) == format(d.normalize(), "f")``.
+    """
+    return from_micros(to_micros(value))
 
 
-_SixDp = AfterValidator(_at_most_six_dp)
+_SixDp = AfterValidator(_shortest_six_dp)
 
 MicroPrice = Annotated[
     Decimal, _DecimalInput, Field(ge=0, le=1, allow_inf_nan=False), _UnsignedZero, _SixDp
@@ -200,13 +204,17 @@ MicroPrice = Annotated[
 """``Price`` with at most 6 decimal places, so it maps exactly to micros (BS4).
 
 Decimal or str input only (O9). Prices are not assumed to sit on any tick (F12). The
-value keeps its input representation (``"0.50"`` stays ``"0.50"``).
+value is held in its shortest plain form (``"0.50"`` becomes ``0.5``; OQ13), so it
+round-trips through micros unchanged.
 """
 
 MicroSize = Annotated[
     Decimal, _DecimalInput, Field(ge=0, allow_inf_nan=False), _UnsignedZero, _SixDp
 ]
-"""``Size`` (``>= 0``) with at most 6 decimal places (BS4). Decimal or str input only (O9)."""
+"""``Size`` (``>= 0``) with at most 6 decimal places (BS4), in shortest plain form (OQ13).
+
+Decimal or str input only (O9).
+"""
 
 
 # --- enums -------------------------------------------------------------------
