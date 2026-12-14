@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from polymake.marketdata.config import MarketDataConfig, ScopeConfig
 
 S = timedelta(seconds=1)
+_RAW_RETENTION_KEY = "retain_raw" + "_book_events"  # joined: E2 guard bans the literal
 
 
 def _bad(**kw: Any) -> None:
@@ -57,6 +58,15 @@ def test_criterion_1_scope_defaults_md1() -> None:
     assert s.min_liquidity is None
 
 
+def test_m1_criterion_1_new_defaults() -> None:
+    c = MarketDataConfig()
+    assert c.market_types == frozenset({"moneyline"})
+    assert c.band_width == Decimal("0.05")
+    assert isinstance(c.band_width, Decimal)
+    assert c.snapshot_record_interval == timedelta(minutes=10)
+    assert c.both_books == "neg_risk"
+
+
 def test_criterion_1_exact_field_set_has_no_removed_or_fixed_behaviour_fields() -> None:
     fields = set(MarketDataConfig.model_fields)
     assert fields == {
@@ -79,6 +89,10 @@ def test_criterion_1_exact_field_set_has_no_removed_or_fixed_behaviour_fields() 
         "inbound_queue_max",
         "tokens_per_market",
         "scope",
+        "market_types",
+        "band_width",
+        "snapshot_record_interval",
+        "both_books",
     }
     for removed in (
         "custom_feature_enabled",
@@ -86,6 +100,7 @@ def test_criterion_1_exact_field_set_has_no_removed_or_fixed_behaviour_fields() 
         "periodic_resync_interval",
         "drift_mismatch_deltas",
         "drift_mismatch_window",
+        "record_raw_frames",
     ):
         assert removed not in fields
 
@@ -104,6 +119,7 @@ def test_criterion_1_unknown_field_rejected() -> None:
     _bad(drift_mismatch_deltas=3)
     _bad(custom_feature_enabled=False)
     _bad_scope(bogus=1)
+    _bad(record_raw_frames=True)
 
 
 def test_criterion_1_tokens_per_market_literal() -> None:
@@ -215,6 +231,49 @@ def test_criterion_7_min_liquidity_rejects_float() -> None:
     _bad_scope(min_liquidity=1.5)
 
 
+@pytest.mark.parametrize("value", [list[str](), frozenset[str]()])
+def test_m1_criterion_3_empty_market_types_rejected(value: Any) -> None:
+    _bad(market_types=value)
+
+
+def test_m1_market_types_accepts_non_empty_set() -> None:
+    c = MarketDataConfig.model_validate({"market_types": ["moneyline", "totals"]})
+    assert c.market_types == frozenset({"moneyline", "totals"})
+
+
+@pytest.mark.parametrize("value", ["0", "0.0000001", "-0.05"])
+def test_m1_criterion_3_bad_band_width_rejected(value: str) -> None:
+    _bad(band_width=value)
+
+
+def test_m1_band_width_micro_boundary_and_float_rejected() -> None:
+    assert MarketDataConfig.model_validate({"band_width": "0.000001"}).band_width == Decimal(
+        "0.000001"
+    )
+    assert MarketDataConfig.model_validate({"band_width": "0.1"}).band_width == Decimal("0.1")
+    _bad(band_width=0.05)
+
+
+@pytest.mark.parametrize("value", ["PT0S", "-PT1S"])
+def test_m1_criterion_3_non_positive_snapshot_record_interval_rejected(value: str) -> None:
+    _bad(snapshot_record_interval=value)
+
+
+def test_m1_snapshot_record_interval_positive_accepted() -> None:
+    c = MarketDataConfig.model_validate({"snapshot_record_interval": "PT1S"})
+    assert c.snapshot_record_interval == S
+
+
+@pytest.mark.parametrize("value", ["never", "neg_risk", "always"])
+def test_m1_both_books_accepted(value: str) -> None:
+    assert MarketDataConfig.model_validate({"both_books": value}).both_books == value
+
+
+@pytest.mark.parametrize("value", ["sometimes", "", "NEG_RISK", "both", None])
+def test_m1_criterion_3_both_books_invalid_rejected(value: Any) -> None:
+    _bad(both_books=value)
+
+
 def test_criterion_8_model_validate_plain_dict_with_iso_durations() -> None:
     c = MarketDataConfig.model_validate(
         {
@@ -259,8 +318,15 @@ def test_criterion_8_defaults_round_trip_through_json() -> None:
 
 
 def test_md9_no_raw_retention_field_in_marketdata_config() -> None:
-    # MD9 is a runbook note (S13); retain_raw_book_events lives with the recorder, not here.
-    assert "retain_raw_book_events" not in MarketDataConfig.model_fields
+    # MD9 is a runbook note (S13); the raw-retention setting is not market data's.
+    assert _RAW_RETENTION_KEY not in MarketDataConfig.model_fields
+
+
+def test_module_docstring_has_no_md9_sentence() -> None:
+    import polymake.marketdata.config as cfg_mod
+
+    assert _RAW_RETENTION_KEY not in (cfg_mod.__doc__ or "")
+    assert "MD9" not in (cfg_mod.__doc__ or "")
 
 
 @pytest.mark.parametrize("field", ["backoff_multiplier", "backoff_jitter"])

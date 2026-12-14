@@ -3,8 +3,8 @@
 Plan: docs/plans/phase1-marketdata.md step S3 (decisions MD1, MD2, MD4, MD7, MD8).
 No environment variables are read here. Fixed behaviour from the decisions is not config:
 custom features are always on (MD5), the subscribed states and the ``accepting_orders`` rule
-are fixed (MD3), and there is no periodic resync (MD7). ``retain_raw_book_events`` (MD9) is
-the recorder's setting, not this one.
+are fixed (MD3), and there is no periodic resync (MD7).
+Book storage fields: docs/plans/phase1-book-storage.md step M1.
 
 Build with keyword arguments or ``model_validate``; there is no positional constructor.
 """
@@ -17,7 +17,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from polymake.events.primitives import ExactDecimal
+from polymake.events.primitives import ExactDecimal, MicroPrice
 
 __all__ = [
     "MIN_PING_INTERVAL",
@@ -98,6 +98,16 @@ class MarketDataConfig(BaseModel):
     """MD2."""
     scope: ScopeConfig = ScopeConfig()
     """MD1."""
+    market_types: frozenset[str] = Field(default=frozenset({"moneyline"}), min_length=1)
+    """``MarketInfo.sports_market_type`` values to subscribe (OA3, BS14). Non-empty.
+
+    Takes effect from book-storage M2; until then ``scope`` governs subscription."""
+    band_width: Annotated[MicroPrice, Field(gt=0)] = Decimal("0.05")
+    """Absolute band around each side's best price (OQ8). At most 6 decimal places (BS4)."""
+    snapshot_record_interval: timedelta = timedelta(minutes=10)
+    """BS7: an unchanged band snapshot is still recorded once the last one is this old."""
+    both_books: Literal["never", "neg_risk", "always"] = "neg_risk"
+    """BS15: which markets record the band book of their non-first outcome tokens too."""
 
     @model_validator(mode="after")
     def _check(self) -> Self:
@@ -129,4 +139,6 @@ def _config_problems(c: MarketDataConfig) -> list[str]:
         problems.append("drift_backstop must be > 0")
     if c.min_resync_interval <= zero:
         problems.append("min_resync_interval must be > 0")
+    if c.snapshot_record_interval <= zero:
+        problems.append("snapshot_record_interval must be > 0")
     return problems
