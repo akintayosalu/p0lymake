@@ -9,7 +9,8 @@ from typing import Any
 import pytest
 
 from polymake.store.sqlite import SqliteEventStore, WrittenStats
-from tests.conftest import StepClock, make_delta, make_trade, t
+from tests.conftest import StepClock, make_trade, t
+from tests.store.helpers_book import feed_status
 
 
 @pytest.fixture
@@ -32,8 +33,8 @@ def group_by(db: Path) -> dict[str, tuple[int, int]]:
 
 async def fill(s: SqliteEventStore) -> None:
     await s.append_many([make_trade(n, ts=t(n)) for n in (1, 2, 3)])
-    await s.append(make_delta(4, ts=t(4), raw='{"raw":"x"}'))
-    await s.append(make_delta(5, ts=t(5), raw='{"raw":"yy"}'))
+    await s.append(feed_status(t(4)))
+    await s.append(feed_status(t(5), tokens=("tokA",)))
 
 
 # 1
@@ -53,7 +54,7 @@ async def test_counts_and_body_chars_match_sql(db: Path) -> None:
         got = {k: (v.events, v.body_chars) for k, v in s.written_by_type.items()}
         assert got == group_by(db)
         assert got["trade.observed"][0] == 3
-        assert got["book.delta"][0] == 2
+        assert got["feed.status"][0] == 2
     finally:
         await s.close()
 
@@ -91,7 +92,7 @@ async def test_failed_atomic_batch_not_counted(db: Path, monkeypatch: pytest.Mon
 
         monkeypatch.setattr(mod, "dump_event", flaky)
         with pytest.raises(Exception, match="codec boom"):
-            await s.append_many([make_trade(2), make_trade(3), make_delta(4)])
+            await s.append_many([make_trade(2), make_trade(3), feed_status(t(4))])
         assert dict(s.written_by_type) == before
     finally:
         await s.close()

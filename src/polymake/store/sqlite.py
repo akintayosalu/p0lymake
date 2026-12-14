@@ -1,8 +1,22 @@
-"""SQLite ``EventStore`` (plan S14, S15; ADR 0001; decisions O1, O2, O4, O7).
+"""SQLite ``EventStore``, store format 2 (plan phase1-foundation S14, S15; ADR 0001;
+plan phase1-book-storage section 3, BS1, BS10, T1; ADR 0002).
 
 All database work runs on one dedicated thread: a single-worker executor that owns the
-only connection (O2). The database is in WAL mode, every write batch is one
-transaction, and triggers make the ``events`` table append-only.
+only connection (O2). The database is in WAL mode with ``synchronous=NORMAL`` and a
+64 MiB page cache (BS10), and every write batch is one transaction.
+
+Band events (``book.band_snapshot``, ``book.band_delta``) go to the ``book_event`` and
+``book_level`` tables (integer micros, WITHOUT ROWID, no secondary indexes), with token,
+run and exchange epoch replaced by numbers from the ``book_token``, ``book_run`` and
+``book_epoch`` lookup tables. Every other event is canonical JSON in ``events``.
+Triggers make ``events`` and the lookups append-only and block UPDATE on the book
+tables (retention may DELETE book rows).
+
+The store opens format 2 only. An existing non-empty file is first checked through a
+short-lived read-only (``mode=ro``) connection; any other format is refused with
+``StoreFormatError`` before a read-write connection exists, so a refusal never modifies
+the main database file (a read-only connection cannot write it or checkpoint a WAL).
+Empty ``-wal``/``-shm`` side files may appear next to a WAL-mode file.
 
 ``sqlite3.connect`` and ``dump_event`` are looked up as module attributes at call time
 so tests can wrap them.
@@ -25,7 +39,14 @@ from uuid import UUID
 from polymake.contracts.clock import Clock
 from polymake.contracts.store import StoredEvent, StoreFormatError, WrittenStats
 from polymake.events.base import EventBase
+from polymake.events.book import BandDelta, BandEvent, BandSnapshot
 from polymake.events.registry import AnyEvent, dump_event, parse_event
+from polymake.store._book import (
+    book_event_row,
+    book_level_rows,
+    record_size,
+    reject_band_types,
+)
 from polymake.store._common import (
     check_batch_size,
     check_registered,
@@ -38,7 +59,11 @@ from polymake.store._common import (
 
 __all__ = ["STORE_FORMAT_VERSION", "SqliteEventStore", "WrittenStats"]
 
-STORE_FORMAT_VERSION = "1"
+STORE_FORMAT_VERSION = "2"
+"""The only store format this code opens (RA2). Format 1: tag ``store-format-1``."""
+
+_CACHE_SIZE_KIB = 65536
+"""Page cache per connection, 64 MiB (BS10); ``PRAGMA cache_size`` takes ``-KiB``."""
 
 _T = TypeVar("_T")
 
@@ -68,7 +93,121 @@ _SCHEMA = (
     BEGIN SELECT RAISE(ABORT, 'events is append-only'); END
     """,
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    # --- band book tables (plan section 3) ---
+    """
+    CREATE TABLE IF NOT EXISTS book_token (
+        token_no INTEGER PRIMARY KEY,
+        token_id TEXT NOT NULL UNIQUE,
+        condition_id TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS book_run (
+        run_no INTEGER PRIMARY KEY,
+        run_id TEXT NOT NULL UNIQUE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS book_epoch (
+        epoch_no INTEGER PRIMARY KEY,
+        epoch TEXT NOT NULL UNIQUE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS book_event (
+        token_no INTEGER NOT NULL,
+        ts_us INTEGER NOT NULL,
+        run_no INTEGER NOT NULL,
+        local_seq INTEGER NOT NULL,
+        is_snapshot INTEGER NOT NULL,
+        exch_ms INTEGER NULL,
+        epoch_no INTEGER NULL,
+        exch_seq INTEGER NULL,
+        best_bid INTEGER NULL,
+        best_ask INTEGER NULL,
+        band_width INTEGER NULL,
+        PRIMARY KEY (token_no, ts_us, run_no, local_seq)
+    ) WITHOUT ROWID
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS book_level (
+        token_no INTEGER NOT NULL,
+        ts_us INTEGER NOT NULL,
+        run_no INTEGER NOT NULL,
+        local_seq INTEGER NOT NULL,
+        side INTEGER NOT NULL,
+        price INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        kind INTEGER NOT NULL,
+        PRIMARY KEY (token_no, ts_us, run_no, local_seq, side, price)
+    ) WITHOUT ROWID
+    """,
+    *(
+        f"""
+        CREATE TRIGGER IF NOT EXISTS {table}_no_{op.lower()} BEFORE {op} ON {table}
+        BEGIN SELECT RAISE(ABORT, '{message}'); END
+        """
+        for table, op, message in (
+            ("book_event", "UPDATE", "book_event rows are never updated"),
+            ("book_level", "UPDATE", "book_level rows are never updated"),
+            ("book_token", "UPDATE", "book_token is append-only"),
+            ("book_token", "DELETE", "book_token is append-only"),
+            ("book_run", "UPDATE", "book_run is append-only"),
+            ("book_run", "DELETE", "book_run is append-only"),
+            ("book_epoch", "UPDATE", "book_epoch is append-only"),
+            ("book_epoch", "DELETE", "book_epoch is append-only"),
+        )
+    ),
 )
+
+_INSERT_BOOK_EVENT = (
+    "INSERT OR IGNORE INTO book_event (token_no, ts_us, run_no, local_seq, is_snapshot,"
+    " exch_ms, epoch_no, exch_seq, best_bid, best_ask, band_width)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_INSERT_BOOK_LEVEL = (
+    "INSERT INTO book_level (token_no, ts_us, run_no, local_seq, side, price, size, kind)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+_FORMAT_HINT = "read it with sqlite3 -readonly (plain SQL) or check out git tag store-format-1"
+
+
+def _format_error(path: Path, found: str | None) -> StoreFormatError:
+    what = "no store format" if found is None else f"store format {found!r}"
+    return StoreFormatError(
+        f"{path} has {what}; this version opens store format {STORE_FORMAT_VERSION!r}"
+        f" only and did not modify the file: {_FORMAT_HINT}"
+    )
+
+
+def _found_format(con: sqlite3.Connection) -> tuple[bool, str | None]:
+    """(whether the database has any table, its ``store_format_version`` or ``None``)."""
+    tables = {str(r[0]) for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "meta" not in tables:
+        return bool(tables), None
+    row = con.execute("SELECT value FROM meta WHERE key = ?", ("store_format_version",)).fetchone()
+    return True, None if row is None else str(row[0])
+
+
+def _check_existing_format(path: Path) -> None:
+    """Raise ``StoreFormatError`` unless ``path`` is missing, empty, or in store format 2.
+
+    Uses a short-lived read-only (``mode=ro``) connection, closed before returning, so
+    the main database file is never modified by a refusal: a read-only connection
+    cannot write it or checkpoint a WAL. Empty ``-wal``/``-shm`` side files may appear
+    next to a WAL-mode file.
+    """
+    if not path.exists() or path.stat().st_size == 0:
+        return  # a new or empty file becomes format 2
+    probe = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        has_tables, found = _found_format(probe)
+    finally:
+        probe.close()
+    if has_tables and found != STORE_FORMAT_VERSION:
+        raise _format_error(path, found)
+
 
 _INSERT = (
     "INSERT INTO events (event_id, type, ts_us, recorded_at_us, source, schema_version,"
@@ -150,15 +289,66 @@ def _page_params(
 
 
 @dataclass(frozen=True)
+class _Inserted:
+    """One event actually written: its type and what it added (for ``WrittenStats``)."""
+
+    type: str
+    body_chars: int
+    record_bytes: int
+    level_rows: int
+
+
+@dataclass(frozen=True)
 class _WriteResult:
     seqs: list[int]
     conflicts: list[tuple[UUID, int]]
-    inserted: list[tuple[str, int]]
-    """(type, len(body)) of each row actually inserted."""
+    inserted: list[_Inserted]
+    book_duplicates: int
 
 
 def _uuid_text(value: UUID | None) -> str | None:
     return None if value is None else str(value)
+
+
+class _Lookup:
+    """Cache of one lookup table (text key to DB-assigned number).
+
+    Numbers learned inside a write transaction stay pending until it commits, so a
+    rolled-back batch never leaves a number in the cache. A miss inserts the key with
+    ``INSERT OR IGNORE`` and reads the number back only if the row already existed
+    (after a reopen, or written by another connection). Hits run no SQL.
+    """
+
+    def __init__(self, table: str, number_col: str, key_col: str, *extra_cols: str) -> None:
+        cols = (key_col, *extra_cols)
+        marks = ", ".join("?" for _ in cols)
+        self._insert = f"INSERT OR IGNORE INTO {table} ({', '.join(cols)}) VALUES ({marks})"
+        self._select = f"SELECT {number_col} FROM {table} WHERE {key_col} = ?"
+        self._known: dict[str, int] = {}
+        self._pending: dict[str, int] = {}
+
+    def number(self, con: sqlite3.Connection, key: str, *extra: str) -> int:
+        found = self._known.get(key)
+        if found is None:
+            found = self._pending.get(key)
+        if found is not None:
+            return found
+        cursor = con.execute(self._insert, (key, *extra))
+        number = cursor.lastrowid if cursor.rowcount == 1 else None
+        if number is None:
+            row = con.execute(self._select, (key,)).fetchone()
+            if row is None:
+                raise RuntimeError(f"lookup row for {key!r} is missing after insert")
+            number = int(row[0])
+        self._pending[key] = number
+        return number
+
+    def commit(self) -> None:
+        self._known.update(self._pending)
+        self._pending.clear()
+
+    def rollback(self) -> None:
+        self._pending.clear()
 
 
 class _Db:
@@ -168,6 +358,9 @@ class _Db:
         self._path = path
         self._clock = clock
         self._con: sqlite3.Connection | None = None
+        self._tokens = _Lookup("book_token", "token_no", "token_id", "condition_id")
+        self._runs = _Lookup("book_run", "run_no", "run_id")
+        self._epochs = _Lookup("book_epoch", "epoch_no", "epoch")
 
     @property
     def con(self) -> sqlite3.Connection:
@@ -176,12 +369,16 @@ class _Db:
         return self._con
 
     def open(self) -> None:
+        # Refuse a foreign format before any read-write connection exists.
+        _check_existing_format(self._path)
         con = sqlite3.connect(self._path, isolation_level=None)
         self._con = con
         try:
             mode = con.execute("PRAGMA journal_mode=WAL").fetchone()
             if mode is None or str(mode[0]).lower() != "wal":
                 raise StoreFormatError(f"could not enable WAL mode on {self._path}")
+            con.execute("PRAGMA synchronous=NORMAL")
+            con.execute(f"PRAGMA cache_size=-{_CACHE_SIZE_KIB}")
             con.execute("BEGIN IMMEDIATE")
             try:
                 for statement in _SCHEMA:
@@ -190,15 +387,10 @@ class _Db:
                     "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
                     ("store_format_version", STORE_FORMAT_VERSION),
                 )
-                row = con.execute(
-                    "SELECT value FROM meta WHERE key = ?", ("store_format_version",)
-                ).fetchone()
-                version = None if row is None else str(row[0])
+                # Backstop for a file created by another connection since the probe.
+                _, version = _found_format(con)
                 if version != STORE_FORMAT_VERSION:
-                    raise StoreFormatError(
-                        f"unsupported store_format_version {version!r} in {self._path}"
-                        f" (expected {STORE_FORMAT_VERSION!r})"
-                    )
+                    raise _format_error(self._path, version)
                 con.execute("COMMIT")
             except BaseException:
                 if con.in_transaction:
@@ -221,10 +413,20 @@ class _Db:
         con = self.con
         seqs: list[int] = []
         conflicts: list[tuple[UUID, int]] = []
-        inserted: list[tuple[str, int]] = []
+        inserted: list[_Inserted] = []
+        book_duplicates = 0
+        lookups = (self._tokens, self._runs, self._epochs)
         con.execute("BEGIN IMMEDIATE")
         try:
             for event in events:
+                if isinstance(event, BandSnapshot | BandDelta):
+                    written = self._append_band(con, event)
+                    if written is None:
+                        book_duplicates += 1
+                    else:
+                        inserted.append(written)
+                    seqs.append(0)
+                    continue
                 body = dump_event(event)
                 existing = con.execute(
                     "SELECT seq, body FROM events WHERE event_id = ?", (str(event.event_id),)
@@ -235,31 +437,57 @@ class _Db:
                         conflicts.append((event.event_id, seq))
                     seqs.append(seq)
                     continue
-                cursor = con.execute(
-                    _INSERT,
-                    (
-                        str(event.event_id),
-                        event.type,
-                        to_us(event.ts),
-                        to_us(self._clock.now()),
-                        str(event.source),
-                        event.schema_version,
-                        _uuid_text(event.correlation_id),
-                        _uuid_text(event.causation_id),
-                        body,
-                    ),
+                row = (
+                    str(event.event_id),
+                    event.type,
+                    to_us(event.ts),
+                    to_us(self._clock.now()),
+                    str(event.source),
+                    event.schema_version,
+                    _uuid_text(event.correlation_id),
+                    _uuid_text(event.causation_id),
+                    body,
                 )
+                cursor = con.execute(_INSERT, row)
                 seq = cursor.lastrowid
                 if seq is None:
                     raise RuntimeError("SQLite returned no rowid for an insert")
                 seqs.append(seq)
-                inserted.append((event.type, len(body)))
+                # ``seq`` is the rowid alias: the record stores it as NULL.
+                inserted.append(_Inserted(event.type, len(body), record_size((None, *row)), 0))
             con.execute("COMMIT")
         except BaseException:
             if con.in_transaction:
                 con.execute("ROLLBACK")
+            for lookup in lookups:
+                lookup.rollback()
             raise
-        return _WriteResult(seqs=seqs, conflicts=conflicts, inserted=inserted)
+        for lookup in lookups:
+            lookup.commit()
+        return _WriteResult(
+            seqs=seqs, conflicts=conflicts, inserted=inserted, book_duplicates=book_duplicates
+        )
+
+    def _append_band(self, con: sqlite3.Connection, event: BandEvent) -> _Inserted | None:
+        """Write one band event to the book tables; ``None`` if its key is already stored.
+
+        A duplicate key is never content-compared (plan section 3, ``INSERT OR IGNORE``).
+        A duplicate carrying an unseen exchange epoch still records that epoch in
+        ``book_epoch`` (harmless; avoiding it would need a per-event SELECT, which T1
+        criterion 6 forbids).
+        """
+        p = event.payload
+        token_no = self._tokens.number(con, p.token_id, p.condition_id)
+        run_no = self._runs.number(con, str(p.run_id))
+        epoch_no = None if p.exchange_epoch is None else self._epochs.number(con, p.exchange_epoch)
+        row = book_event_row(event, token_no=token_no, run_no=run_no, epoch_no=epoch_no)
+        if con.execute(_INSERT_BOOK_EVENT, row).rowcount != 1:
+            return None
+        levels = book_level_rows(p, row[:4])
+        if levels:
+            con.executemany(_INSERT_BOOK_LEVEL, levels)
+        size = record_size(row) + sum(record_size(level) for level in levels)
+        return _Inserted(event.type, 0, size, len(levels))
 
     def fetch_page(
         self,
@@ -298,6 +526,7 @@ class SqliteEventStore:
         self._db = db
         self._executor = executor
         self._conflicts = 0
+        self._book_duplicates = 0
         self._written: dict[str, WrittenStats] = {}
         self._closed = False
 
@@ -322,10 +551,17 @@ class SqliteEventStore:
         return self._conflicts
 
     @property
+    def book_duplicates(self) -> int:
+        """Band events this instance ignored because their book key was already stored."""
+        return self._book_duplicates
+
+    @property
     def written_by_type(self) -> Mapping[str, WrittenStats]:
         """Read-only snapshot: rows this instance inserted since ``open``, by event type.
 
         Duplicates, conflicts and rolled-back batches are not counted (RN6).
+        ``record_bytes`` is ``record_size`` of each inserted row (``_book.record_size``):
+        the ``events`` row, or the ``book_event`` row plus its ``book_level`` rows.
         """
         return MappingProxyType(dict(self._written))
 
@@ -344,10 +580,14 @@ class SqliteEventStore:
         for event_id, seq in result.conflicts:
             self._conflicts += 1
             log_conflict(event_id, seq)
-        for type_name, chars in result.inserted:
-            old = self._written.get(type_name, WrittenStats(events=0, body_chars=0, record_bytes=0))
-            self._written[type_name] = WrittenStats(
-                old.events + 1, old.body_chars + chars, record_bytes=0
+        self._book_duplicates += result.book_duplicates
+        for row in result.inserted:
+            old = self._written.get(row.type, WrittenStats(events=0, body_chars=0, record_bytes=0))
+            self._written[row.type] = WrittenStats(
+                events=old.events + 1,
+                body_chars=old.body_chars + row.body_chars,
+                record_bytes=old.record_bytes + row.record_bytes,
+                level_rows=old.level_rows + row.level_rows,
             )
         return result.seqs
 
@@ -366,6 +606,7 @@ class SqliteEventStore:
         end = utc_bound(end, "end")
         check_batch_size(batch_size)
         names = type_names(types)
+        reject_band_types(names)
         return self._replay(
             after_seq=after_seq,
             start_us=None if start is None else to_us(start),
