@@ -1,4 +1,4 @@
-"""Recorder: writes every event on the bus into the event store (plan S16, S17, O6, CF1, CF7).
+"""Recorder: writes every event on the bus into the event store (plan S16, S17, CF1, CF7).
 
 Depends only on the ``EventBus`` and ``EventStore`` Protocols. A reader task pulls from a
 ``subscribe_all`` subscription (``BLOCK`` policy) into a small bounded buffer, and a
@@ -57,14 +57,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from polymake.contracts.bus import BackpressurePolicy, BusClosedError, EventBus, Subscription
 from polymake.contracts.store import STORE_LOGGER_NAME, EventStore
 from polymake.events.base import EventBase
-from polymake.events.marketdata import BookDelta, BookSnapshot
 
 __all__ = [
     "RECORDER_SUBSCRIPTION_NAME",
     "Recorder",
     "RecorderConfig",
     "RecorderFailedError",
-    "strip_book_raw",
 ]
 
 RECORDER_SUBSCRIPTION_NAME: Final = "store.recorder"
@@ -86,27 +84,14 @@ class RecorderConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    batch_max: int = Field(default=500, ge=1, strict=True)
+    batch_max: int = Field(default=2000, ge=1, strict=True)
     """Upper bound on events per ``append_many`` call."""
-    retain_raw_book_events: bool = True
-    """Keep ``payload.raw`` on ``book.snapshot`` / ``book.delta`` events (O6)."""
     max_attempts: int = Field(default=3, ge=1, strict=True)
     """Total ``append_many`` attempts per batch before falling back to per-event writes."""
     max_consecutive_failures: int = Field(default=5, ge=1, strict=True)
     """Failed batches in a row that trip the recorder (CF7)."""
     max_failed_events: int = Field(default=100, ge=1, strict=True)
     """Total failed events that trip the recorder (CF7)."""
-
-
-def strip_book_raw(event: EventBase) -> EventBase:
-    """Return ``event`` with ``payload.raw`` cleared if it is a book event.
-
-    Deterministic, so a re-recorded event stays an identical duplicate. Every other
-    field, including ``event_id``, is unchanged.
-    """
-    if isinstance(event, BookSnapshot | BookDelta) and event.payload.raw is not None:
-        return event.model_copy(update={"payload": event.payload.model_copy(update={"raw": None})})
-    return event
 
 
 class _EndOfStream:
@@ -340,9 +325,6 @@ class Recorder:
                 except BusClosedError:
                     return
                 self._held = event
-                if not self._config.retain_raw_book_events:
-                    event = strip_book_raw(event)
-                    self._held = event
                 await buffer.put(event)
                 self._held = None
         finally:

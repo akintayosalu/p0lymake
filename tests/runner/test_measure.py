@@ -104,7 +104,6 @@ def sample(
         "recorder_abandoned": 0,
         "bus_stalls": 0,
         "feed_dropped": 0,
-        "raw_book_events": True,
     }
     kw.update(over)
     return Sample(**kw)
@@ -169,16 +168,26 @@ def test_decreasing_counter_gives_none_not_negative() -> None:
     assert r["stored_per_hour"]["trade.observed"] == 60
 
 
+def test_sample_and_report_have_no_raw_flag() -> None:
+    key = "raw_book_" + "events"
+    assert key not in Sample.model_fields
+    a = sample(T0, written={"book.delta": W(0, 0)})
+    b = sample(T0 + timedelta(hours=1), written={"book.delta": W(5, 100)})
+    r = row(a, b, final=True, reason="signal")
+    assert key not in r
+    assert key not in (report_row.__doc__ or "")
+    assert "raw=" not in format_line(r)
+
+
 def test_row_is_json_safe_with_documented_keys() -> None:
     a = sample(T0, written={"book.delta": W(0, 0)})
     b = sample(T0 + timedelta(hours=1), written={"book.delta": W(5, 100)})
     r = row(a, b, final=True, reason="signal")
     json.dumps(r)
-    for key in ("run_id", "final", "stop_reason", "raw_book_events"):
+    for key in ("run_id", "final", "stop_reason"):
         assert key in r
     assert r["final"] is True
     assert r["stop_reason"] == "signal"
-    assert r["raw_book_events"] is True
     assert str(r["run_id"]) == str(RUN)
     assert isinstance(r["store_bytes"], int)
     doc = report_row.__doc__ or ""

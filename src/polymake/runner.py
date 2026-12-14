@@ -341,7 +341,6 @@ class Sample(BaseModel):
     recorder_abandoned: _Count
     bus_stalls: _Count
     feed_dropped: _Count
-    raw_book_events: bool
 
 
 _HOUR = timedelta(hours=1)
@@ -425,7 +424,6 @@ def report_row(
     - ``recorder_abandoned``: events the recorder abandoned (CF7).
     - ``bus_stalls``: bus publish stalls.
     - ``feed_dropped``: dropped events on the runner's feed status subscription.
-    - ``raw_book_events``: whether raw book payloads are retained (MD9).
     """
     now = history[-1]
     stored: dict[str, int | None] | None = None
@@ -460,7 +458,6 @@ def report_row(
         "recorder_abandoned": now.recorder_abandoned,
         "bus_stalls": now.bus_stalls,
         "feed_dropped": now.feed_dropped,
-        "raw_book_events": now.raw_book_events,
     }
 
 
@@ -486,7 +483,7 @@ def format_line(row: Mapping[str, Any]) -> str:
         f"book_share={row['book_body_share'] or 'n/a'} free={_gb(row['free_disk_bytes'])} "
         f"md={row['marketdata_state']} rec_failed={row['recorder_failed']} "
         f"rec_abandoned={row['recorder_abandoned']} stalls={row['bus_stalls']} "
-        f"feed_dropped={row['feed_dropped']} raw={row['raw_book_events']}"
+        f"feed_dropped={row['feed_dropped']}"
     )
 
 
@@ -804,7 +801,6 @@ class _Session:
             recorder_abandoned=rec.abandoned,
             bus_stalls=self.bus.stalls,
             feed_dropped=self.feed.dropped if self.feed is not None else 0,
-            raw_book_events=self.cfg.recorder.retain_raw_book_events,
         )
 
     def _report(

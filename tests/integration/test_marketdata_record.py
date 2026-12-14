@@ -50,7 +50,7 @@ from polymake.events.primitives import Component, LifecycleState
 from polymake.marketdata.config import MarketDataConfig
 from polymake.marketdata.service import MarketDataService
 from polymake.marketdata.universe import Universe, rehydrate_universe
-from polymake.store.recorder import Recorder, RecorderConfig
+from polymake.store.recorder import Recorder
 from polymake.store.sqlite import SqliteEventStore
 from tests.conftest import T0, FixedClock, t
 from tests.integration.gaps import gap_validity, valid_intervals
@@ -177,7 +177,6 @@ async def rig(
     scripts: Sequence[Sequence[Step]],
     *,
     run_id: UUID = RUN1,
-    rec_cfg: RecorderConfig | None = None,
     start: datetime = T0,
     universe: Universe | None = None,
     store_cls: type[SqliteEventStore] = SqliteEventStore,
@@ -197,7 +196,7 @@ async def rig(
         rng=lambda: 0.5,
         run_id=run_id,
     )
-    recorder = Recorder(bus, store, rec_cfg, sleep=no_sleep)
+    recorder = Recorder(bus, store, sleep=no_sleep)
     r = Rig(vt, transport, svc, bus, recorder)
     try:
         await recorder.start()
@@ -262,13 +261,6 @@ async def two_attempts(r: Rig) -> None:
 def session(tmp_path_factory: pytest.TempPathFactory) -> Done:
     path = tmp_path_factory.mktemp("session") / "s.db"
     return asyncio.run(play(path, [attempt(frames_1())], one_attempt))
-
-
-@pytest.fixture(scope="module")
-def stripped(tmp_path_factory: pytest.TempPathFactory) -> Done:
-    path = tmp_path_factory.mktemp("stripped") / "s.db"
-    cfg = RecorderConfig(retain_raw_book_events=False)
-    return asyncio.run(play(path, [attempt(frames_1())], one_attempt, rec_cfg=cfg))
 
 
 @pytest.fixture(scope="module")
@@ -375,19 +367,6 @@ def test_c5_raw_is_element_substring_for_snapshots_and_frame_for_deltas(session:
             assert p.raw in parts and json.loads(p.raw)["asset_id"] == p.token_id
         else:
             assert p.raw in frames
-
-
-def test_c5_raw_off_clears_book_raw_only(session: Done, stripped: Done) -> None:
-    books = [e for e in stripped.events if isinstance(e, BookSnapshot | BookDelta)]
-    assert books and all(e.payload.raw is None for e in books)
-
-    def trades(done: Done) -> list[str | None]:
-        return [e.payload.raw for e in done.events if isinstance(e, TradeObserved)]
-
-    assert trades(session) and None not in trades(session)
-    assert trades(stripped) == trades(session)
-    kinds = [(s.payload.kind, s.payload.reason) for s in statuses(session.events)]
-    assert kinds == [(s.payload.kind, s.payload.reason) for s in statuses(stripped.events)]
 
 
 # --- 6: restart (MD11) ---------------------------------------------------------------------

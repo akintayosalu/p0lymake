@@ -10,8 +10,3 @@ min_free_disk_gb = "20"
 
 # Delete book data older than this (OA6). Everything else is kept forever.
 book_retention = "P30D"
-
-[recorder]
-# Raw book payloads are kept for the first run (MD9). After about 24 h, stop the run,
-# set this to false and restart (RN7 B).
-retain_raw_book_events = true

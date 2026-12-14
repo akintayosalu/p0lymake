@@ -118,9 +118,7 @@ def test_fixture_shape() -> None:
     assert any(a == b for a, b in itertools.pairwise(stamps))  # equal ts
 
     for e in events:
-        if isinstance(
-            e, BookSnapshot | BookDelta | TradeObserved | MarketDiscovered | MarketLifecycleChanged
-        ):
+        if isinstance(e, TradeObserved | MarketDiscovered | MarketLifecycleChanged):
             assert e.payload.raw is not None
     assert all(dump_event(parse_event(line)) == line for line in lines)
 
@@ -149,24 +147,6 @@ async def test_replay_trades_only_in_order(tmp_path: Path) -> None:
         trades = [e for e in expected_order(events) if isinstance(e, TradeObserved)]
         assert len(trades) == 8
         assert got == trades
-    finally:
-        await store.close()
-
-
-async def test_book_events_keep_raw(tmp_path: Path) -> None:
-    events = fixture_events()
-    _, store = await record(tmp_path / "e.db", events)
-    try:
-        got = await replay_all(store, [BookSnapshot, BookDelta])
-        assert len(got) == sum(1 for e in events if isinstance(e, BookSnapshot | BookDelta))
-        want = [e for e in expected_order(events) if isinstance(e, BookSnapshot | BookDelta)]
-        assert len(got) == len(want)
-        for g, w in zip(got, want, strict=True):
-            assert isinstance(g, BookSnapshot | BookDelta)
-            assert isinstance(w, BookSnapshot | BookDelta)
-            assert g.event_id == w.event_id
-            assert g.payload.raw is not None
-            assert g.payload.raw == w.payload.raw
     finally:
         await store.close()
 

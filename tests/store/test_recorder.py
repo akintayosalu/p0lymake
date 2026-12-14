@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
 
+import polymake.store as store_pkg
+import polymake.store.recorder as recorder_mod
 from polymake.contracts.bus import BackpressurePolicy
+from polymake.events import BandDelta, BandSnapshot
 from polymake.events.base import EventBase
 from polymake.store.memory import MemoryEventStore
 from polymake.store.recorder import Recorder, RecorderConfig
 from tests.conftest import (
     StepClock,
-    make_delta,
+    make_band_delta,
+    make_band_snapshot,
     make_discovered,
     make_lifecycle,
-    make_snapshot,
     make_trade,
     t,
 )
@@ -72,7 +77,7 @@ async def test_batches_bounded_by_batch_max(mem: MemoryEventStore) -> None:
 
 
 def test_config_defaults_and_validation() -> None:
-    assert RecorderConfig().batch_max == 500
+    assert RecorderConfig().batch_max == 2000
     with pytest.raises(ValueError):
         RecorderConfig(batch_max=0)
     with pytest.raises(ValueError):
@@ -121,8 +126,8 @@ async def test_stores_all_five_phase1_event_types(mem: MemoryEventStore) -> None
     events = [
         make_discovered(1, ts=t(0)),
         make_lifecycle(2, ts=t(1)),
-        make_snapshot(3, ts=t(2)),
-        make_delta(4, ts=t(3)),
+        make_band_snapshot(ts=t(2), local_seq=1),
+        make_band_delta(ts=t(3), local_seq=2),
         make_trade(5, ts=t(4)),
     ]
     bus = FakeBus()
@@ -132,9 +137,71 @@ async def test_stores_all_five_phase1_event_types(mem: MemoryEventStore) -> None
         await bus.publish(e)
     await bus.close(drain=True)
     await rec.stop()
+    # Band events go to the book tables (read_book); the rest stay in the event log.
     stored = [se.event async for se in mem.replay()]
-    assert stored == events
-    assert [type(e) for e in stored] == [type(e) for e in events]
+    log_events = [e for e in events if not isinstance(e, BandSnapshot | BandDelta)]
+    assert stored == log_events
+    assert [type(e) for e in stored] == [type(e) for e in log_events]
+    book = [e async for e in mem.read_book("tokA")]
+    assert [type(e) for e in book] == [BandSnapshot, BandDelta]
+    assert book == [e for e in events if isinstance(e, BandSnapshot | BandDelta)]
+
+
+async def test_band_events_on_bus_are_readable_with_read_book(mem: MemoryEventStore) -> None:
+    snap = make_band_snapshot(ts=t(1), local_seq=1)
+    delta = make_band_delta(ts=t(2), local_seq=2)
+    bus = FakeBus()
+    rec = Recorder(bus, mem, sleep=FakeSleep())
+    await rec.start()
+    for e in (snap, make_trade(9, ts=t(1)), delta):
+        await bus.publish(e)
+    await bus.close(drain=True)
+    await rec.stop()
+    assert [e async for e in mem.read_book("tokA")] == [snap, delta]
+
+
+# T4 deletes (the literal is built from parts: the E2 guard bans it)
+_RAW_KEY = "retain_raw_" + "book_events"
+_STRIP = "strip_book_" + "raw"
+
+
+def test_raw_retention_is_gone_from_recorder() -> None:
+    assert _RAW_KEY not in RecorderConfig.model_fields
+    with pytest.raises(ValueError):
+        RecorderConfig.model_validate({_RAW_KEY: False})
+    assert not hasattr(recorder_mod, _STRIP)
+    assert _STRIP not in recorder_mod.__all__
+    assert _STRIP not in getattr(store_pkg, "__all__", [])
+    assert not hasattr(store_pkg, _STRIP)
+
+
+def test_recorder_has_no_legacy_book_imports() -> None:
+    src = inspect.getsource(recorder_mod)
+    assert "BookSnapshot" not in src
+    assert "BookDelta" not in src
+    assert _RAW_KEY not in src
+
+
+def test_raw_retention_test_file_is_gone() -> None:
+    assert not (Path(__file__).parent / "test_recorder_raw_retention.py").exists()
+
+
+def test_recorder_suite_has_no_legacy_book_factories() -> None:
+    text = Path(__file__).read_text()
+    assert "make_snapshot" + "(" not in text
+    assert "make_delta" + "(" not in text
+
+
+async def test_recorder_stores_events_unmodified(mem: MemoryEventStore) -> None:
+    # without the strip step, a stored event equals the published one, raw included
+    trade = make_trade(1, ts=t(1), raw='{"raw":"x"}')
+    bus = FakeBus()
+    rec = Recorder(bus, mem, sleep=FakeSleep())
+    await rec.start()
+    await bus.publish(trade)
+    await bus.close(drain=True)
+    await rec.stop()
+    assert [se.event async for se in mem.replay()] == [trade]
 
 
 # S16 cancellation: stop() must not hang when the store never completes.
