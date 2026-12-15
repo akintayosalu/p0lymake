@@ -2,7 +2,8 @@
 
 Frames are synthetic NEX-shaped variants built in test code: a real old-engine frame from
 ``tests/fixtures/clob_ws/`` plus ``epoch`` and ``seq`` (plan fixture rule; see
-``tests/fixtures/README.md``). ``nex_session.jsonl`` (F1) does not exist yet.
+``tests/fixtures/README.md``). ``nex_session.jsonl`` (F1) now exists; these tests still use
+the synthetic variant.
 
 The plan names ``map_inputs``, ``InputResult``, ``BookInput`` and ``ChangeInput`` but not their
 fields. This file assumes (and the report lists) the following, all in

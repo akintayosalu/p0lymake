@@ -5,9 +5,9 @@ Covers M5 acceptance criteria 1 to 10 (criteria 18 to 20 live in ``test_connecti
 unsequenced book does not replace a sequenced one).
 
 Frames are NEX-shaped (F11): real fixture frames, or frames built here in the documented shape
-with ``epoch``/``seq``. ``nex_session.jsonl`` (F1) does not exist yet, so criterion 2 runs on a
-synthetic variant of ``session_nba_ml.jsonl`` (``epoch``/``seq`` added in test code, see
-``tests/fixtures/README.md``); its F1 half is a skipped placeholder.
+with ``epoch``/``seq``. Criterion 2 runs on a synthetic variant of ``session_nba_ml.jsonl``
+(``epoch``/``seq`` added in test code, see ``tests/fixtures/README.md``) and on the real
+post-cutover ``nex_session.jsonl`` (F1).
 
 Interface assumed (the plan names these but not their exact shape):
 
@@ -1293,10 +1293,40 @@ def test_c2_synthetic_nex_session_is_exact_contiguous_and_gap_free() -> None:
     assert total(rig.stats, "mirror_ok") + total(rig.stats, "mirror_violation") > 0
 
 
-@pytest.mark.skip(reason="F1: nex_session.jsonl is not captured yet (plan step F1)")
 def test_c2_nex_session_fixture_has_no_gaps_and_no_mirror_violations() -> None:
-    """When F1 lands: replay ``nex_session.jsonl`` as above, and if F1 marks W-MIRROR settled for
-    the binary market, also assert ``mirror_violation == 0``."""
+    """F1: the real post-cutover session (``nex_session.jsonl``, Spurs vs. Cavaliers, no negRisk).
+
+    W-MIRROR (NEX) is settled for this market (README: 0 violations in 983,820 deltas), so the
+    mirror counters must show no violation as well.
+    """
+    spurs, cavs = h.NEX_SPURS, h.NEX_CAVS
+    frames = h.recv_data("nex_session.jsonl")
+    assert any('"seq"' in f for f in frames)
+    rig = make_rig(tokens=(spurs, cavs))  # both tokens record
+    rig.connect(T0)
+    refs: dict[str, RefBook] = {}
+    folds = {spurs: BandBook(), cavs: BandBook()}
+    consumed = 0
+    for i, text in enumerate(frames):
+        rig.frame(text, at=T0 + timedelta(milliseconds=100 * (i + 1)))
+        _ref_apply(refs, text)
+        for e in rig.events[consumed:]:
+            if isinstance(e, BandSnapshot | BandDelta):
+                folds[e.payload.token_id].apply(e)
+        consumed = len(rig.events)
+        for token, fold in folds.items():  # BR4, after every frame
+            if fold.has_base:
+                assert _book_state(fold) == refs[token].band(), (i, token[:6])
+
+    assert rig.resyncs() == []  # no SEQ_GAP
+    assert rig.stats.resyncs_by_reason.get("seq_gap", 0) == 0
+    for token in (spurs, cavs):
+        seqs = [e.payload.local_seq for e in rig.band(token)]
+        assert len(seqs) > 100 and seqs == list(range(1, len(seqs) + 1))
+        exch = [e.payload.exchange_seq for e in rig.band(token) if e.payload.exchange_seq]
+        assert exch and exch == sorted(exch)  # exchange seqs only increase
+    assert total(rig.stats, "mirror_ok") > 0
+    assert total(rig.stats, "mirror_violation") == 0
 
 
 def test_c2_old_engine_session_publishes_unsequenced_band_events_only() -> None:

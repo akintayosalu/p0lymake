@@ -2,6 +2,7 @@
 
 Curated for market-data plan step S2 (`docs/plans/phase1-marketdata.md`, sections 4.1 and 4.2) from the operator's spike captures.
 They are real frames from the public CLOB market channel (no auth, W-AUTH; no headers or credentials are in the source or here).
+**Every file except `nex_session.jsonl` is "old engine"**: captured before the NEX cutover (2026-12-14), with no `epoch`/`seq` on any frame. `nex_session.jsonl` is post-cutover (plan step F1, `docs/plans/phase1-book-storage.md`); see the W-NEX section at the end.
 `tests/marketdata/test_clob_ws_fixtures.py` checks these files and this README. The README is the fixture manifest: its files table and facts table are parsed by
 that test, so keep the column layout.
 
@@ -11,6 +12,9 @@ that test, so keep the column layout.
 |---|---|---|---|
 | `20261129T201328Z` | 15-minute capture, 120 tokens (60 markets, 2 tokens each, 21 games). `ws.jsonl` has 365,967 lines: 365,870 `recv`, 90 `sent`, 7 `event` | 2026-11-29T20:13:28Z to 2026-11-29T20:28:49Z (manifest `started_at` and `finished_at`) | Conn 1 opened 20:13:40.322Z and was closed by the client at 20:21:19.905Z (source line 189848). Then `reconnect_test`, conn 2 opened 20:21:20.375Z and closed 20:28:49.933Z (source line 365967). Conn 1 sent the opening subscribe (60 tokens, line 3) and a mid-stream `operation: subscribe` for 60 more (line 9484). Conn 2 re-subscribed all 120 (line 189852). `custom_feature_enabled` was `true` on every opening frame. |
 | `game-nfl-car-tb-2026-12-01-20261130T023953Z` | single-game capture of the operator's NFL game (Panthers vs. Buccaneers, 2026-12-01), 2 lines | 2026-11-30T02:39:54Z | One `sent` subscribe (2 tokens, no `custom_feature_enabled`) and its initial-dump array. The source lines have no `conn` key; it is set to 1 here. |
+| `20261215T133157Z` | NEX (post-cutover) spike capture by `scripts/spike_capture.py`: 24 minutes pre-game, 47 markets (94 tokens) subscribed, 43 of them with `price_change` frames. `ws.jsonl` has 6,462 lines: 1 `connecting`, 1 `open`, 76 `sent` (2 subscribes and 74 `PING`), 6,384 `recv` (74 `PONG`, 2 subscribe-reply arrays of 47 books, 60 `book`, 34 `last_trade_price`, 6,214 `price_change`). One connection, no reconnect | 2026-12-15T13:31:57Z to 2026-12-15T13:56:09Z (manifest `started_at` and `finished_at`) | The opening subscribe (47 tokens, `custom_feature_enabled` true, line 3) was followed by a mid-stream `operation: subscribe` for the other 47 tokens (line 62). `recv_ns` is the receive time, but the client was repeatedly behind the exchange: receive minus exchange timestamp is 44 ms at best and up to 625 s in the kept lines, and source lines 3,631 to 6,448 were all received inside one second (13:55:59). Treat `recv_ns` as ordering, not as latency. |
+
+Also used read-only for the W-NEX measurements (no lines kept): the operator's F1 recorder store at `/Volumes/poly/polymake-nex/events.sqlite` (store format 1, raw on; 2026-12-14T23:36Z to 2026-12-15T01:54Z).
 
 Not used: `20261129T200357Z` (failed run, SSL errors only), `samples.json`, `report.md` (read only for cross-checks), and every line of the two
 `ws.jsonl` files that is not listed in the files table below. The captures live in `data/spike/<capture id>/`, which is git-ignored. Tests never read it.
@@ -31,6 +35,7 @@ Source line numbers are 1-based line numbers of the source `ws.jsonl`.
 - The game capture's two lines were re-written with the keys `recv_ns, conn, dir, data` (`conn` = 1). The `data` strings are the source strings.
 - Size. Each file is at most 1.5 MB (the test enforces 1,500,000 bytes).
 - No script is kept in the repo. The files were cut by a one-off read-only script outside the repo.
+- `nex_session.jsonl` follows the same rules (its source wrapper is already compact, so lines are copied byte for byte). Reproduce: from `20261215T133157Z/ws.jsonl`, take source lines 1 to 3700; keep every `sent` and `event` line, every `PONG`, and every other frame whose `market` is `0xcfaa352a…` (below); trim an array frame to the elements of that market and drop it if it has none (line 4: 47 to 2 elements; the reply at line 64 has none and is dropped); re-write nothing else. Kept: 1,068 lines, source lines 1 to 3685.
 
 ## Files
 
@@ -46,6 +51,7 @@ bytes describe the curated file; conns are the connection numbers in it; first a
 | `snapshot_check.jsonl` | 20261129T201328Z | 56195-57020, 149628-149849 | 56195-149849 | 19 | 28806 | 1 | 2026-11-29T20:15:41.332450Z | 2026-11-29T20:19:49.470657Z | none (no array frames in the windows) |
 | `custom_feature.jsonl` | 20261129T201328Z | 64, 71, 160, 211445, 301091 | 64-301091 | 5 | 4231 | 1,2 | 2026-11-29T20:13:41.336100Z | 2026-11-29T20:25:37.941422Z | none (single lines, no windows) |
 | `game_nfl_car_tb_initial_dump.jsonl` | game-nfl-car-tb-2026-12-01-20261130T023953Z | 1-2 | 1-2 | 2 | 6411 | 1 | 2026-11-30T02:39:54.496824Z | 2026-11-30T02:39:54.596471Z | none (untrimmed); `conn` added as 1 and the wrapper re-written compactly, `data` strings are the source strings |
+| `nex_session.jsonl` | 20261215T133157Z | 1-3700 | 1-3685 | 1068 | 897688 | 1 | 2026-12-15T13:32:05.316281Z | 2026-12-15T13:55:59.457781Z | array frame at source line 4 trimmed from 47 to 2 elements; the array at line 64 dropped (no element of this market) |
 
 Notes per file:
 
@@ -66,6 +72,7 @@ Notes per file:
 - `custom_feature.jsonl`: five single lines, no windows. Line 71 is the `last_trade_price` of the same market as line 64 (`0x7a58bf72…`; price 0.65, size 10002, timestamp 1795983221375, a BUY), kept verbatim for S4 and S5 trade decoding. Line 301,091 is the shortest `new_market` frame in the capture (2,416 characters) and is a global frame for a crypto up/down market (`bnb-updown-5m-1796070300`), not one of the subscribed markets.
   Lines 64, 160 and 211,445 are `best_bid_ask`; line 71 is the trade. Line 64 is an ordinary one (0.64/0.65), 160 has a spread of 0.02, 211,445 is the empty-bid case, reported as `best_bid` `"0"` (see W-SENTINEL).
 - `game_nfl_car_tb_initial_dump.jsonl`: both lines, untrimmed. The sent frame has `assets_ids` and `type: market` and no `custom_feature_enabled`. The array has 2 elements (the two tokens of the Panthers vs. Buccaneers moneyline) and ends with `]` and a newline.
+- `nex_session.jsonl` (post-cutover, NEX): the whole connection (window 1 to 3700) for the Spurs vs. Cavaliers moneyline, `negRisk` false. It holds 1 `connecting`, 1 `open`, the opening `sent` frame (line 3, 47 tokens, `custom_feature_enabled` true) and the mid-stream `operation: subscribe` frame (line 62, 47 other tokens), 73 `PING` and 57 `PONG`, the unsequenced subscribe reply (one array, 2 books), 918 `price_change` frames (1,960 entries, every entry with `epoch` and `seq`), 5 `last_trade_price` frames (`transaction_hash` is `""`) and 10 sequenced unprompted `book` objects (a pair of books after each trade). No `best_bid_ask`, `tick_size_change` or `new_market` frame is in it. Its receive times are bunched and lag the exchange (see Provenance), so the exchange-lag check of the old files does not apply to it. It was not cut from the recorder store because the store has only processing times (`ts`), no `PING`/`PONG`/`sent`/`event` lines, and no array frames.
 
 ## Chosen markets
 
@@ -81,6 +88,7 @@ Condition ids, token ids and questions are from `manifest.json` of `20261129T201
 | `snapshot_check.jsonl` | `0x44af95c871127be21c2a6879c7887001f43b8d6789a6a884ab91f0b4c172493a` | `85707502932316665257926047250475908015436839213639451335445166874059567321653` (Giants); `81972559078194208950810491300720422751495506986567898502959343590525311563496` (Colts) | Giants vs. Colts (moneyline, nfl-nyg-ind-2026-11-29) |
 | `snapshot_check.jsonl` | `0xab439ee176ba20c4223847b1652e163e706c2b27e41a0e7910bf048e31b3e110` | `28905955248207361532527910514886409095587733021941745027636953076679914830607` (Yes); `33094349853348993259332609223222512314493170095321944309858273055190695722062` (No) | Will Bayer 04 Leverkusen win on 2026-11-29? (moneyline, bun-dor-b04-2026-11-29) |
 | `game_nfl_car_tb_initial_dump.jsonl` | `0xe5b053ad780524af3cb1789a70e5269db7cd9ecbe1f25b4d4f02bce3ed896bbc` | `85340161720019873838486164968554865535415648825540419709314361747889257815275` (Panthers); `62492720046684371288489378906002882649295479089399528005869449296940175108432` (Buccaneers) | Panthers vs. Buccaneers moneyline (moneyline, game nfl-car-tb-2026-12-01) |
+| `nex_session.jsonl` | `0xcfaa352a2fa15a51ba8f6cbe3b08d1ba5f520cec395b18c3836ca650cb60b303` | `39573345916856861604839133489592666737360226874878187609588315388190075903383` (Spurs); `17577591869547368391896610621568921850445705281657944094886770383352712588058` (Cavaliers) | Spurs vs. Cavaliers (moneyline, nba-sas-cle-2026-12-15), negRisk false |
 
 ## Snapshot reconstruction cases in `snapshot_check.jsonl` (W-SNAPCHECK)
 
@@ -168,3 +176,113 @@ Status: `settled` (copied from the plan, section 0.1), `S2` (measured here), `UN
 | W-CLEAR | UNSETTLED | What the feed shows at the kickoff book clear (run 2). |
 | W-RESOLVED | UNSETTLED | The shape and timing of `market_resolved`, and whether it fires for a 50-50 (run 2 and the researcher). It does not occur in this capture. |
 | W-V2 | UNSETTLED | Whether v2 tokens use this same WebSocket (researcher). |
+
+## W-NEX facts (post-cutover re-verification, plan F1 and BS22)
+
+Every fact in the Facts table above is from the **old engine** (no `epoch`/`seq`). This section re-measures the ones BS22 names on post-cutover data, on the **full** sources (not on `nex_session.jsonl`, which is a one-market cut). All counts come from one-off read-only scripts outside the repo.
+
+Sources:
+1. **Spike capture `20261215T133157Z`** (`ws.jsonl`, 6,462 lines, 24 minutes, one connection): 47 markets, 94 tokens, 43 markets with `price_change` frames. Unfiltered, so seq contiguity is meaningful.
+2. **The F1 recorder run at `/Volumes/poly/polymake-nex/events.sqlite`** (store format 1, raw on; `ts` is processing time, `recv_ns` below is taken from it). Frames rebuilt from the events' `raw`: a `price_change` frame is stored once per token, so the 1,834,032 `book.delta` events are de-duplicated by text to 917,016 frames; each `book.snapshot` raw is one book (array replies are stored as their elements); 8,540 `trade.observed` raw frames. 2026-12-14T23:36Z to 2026-12-15T01:54Z (2.31 h), 26 markets (52 tokens), 10 connections (9 `server_close` disconnects and 44 `backpressure` resync requests in `feed.status`). The old pipeline stored only part of the stream (see the contiguity row).
+3. `nex_session.jsonl` is cut from source 1; the recorder store is not a source of any kept line.
+
+Method for W-MIRROR: a delta is the group of `price_changes` entries with one `seq` (a change and its mirror share it, F11). It mirrors when the two entries are for two different tokens, the sides are opposite, the prices add to exactly 1 and the sizes are equal (`Decimal`). `best_bid`/`best_ask` mirroring is not part of this check.
+
+| Id | Status | Fact |
+|---|---|---|
+| W-PAIR (NEX) | measured | Spike: 6,214 `price_change` frames, 5,793 with 2 entries and 421 with 4 to 24 entries (always an even count). Every `seq` group has exactly 2 entries, for the market's two distinct tokens (7,188 groups, 0 of any other size, 0 repeats, 0 foreign tokens). Store: 917,016 frames, 890,023 with 2 entries and 26,993 with 4 to 118 entries; 976,632 `seq` groups, all with exactly 2 entries of the two tokens (86,609 pairs sit in multi-entry frames). |
+| W-MIRROR (NEX), per delta by `negRisk` | measured | Spike, `negRisk` false (32 markets): 5,768 of 5,768 deltas mirror. Spike, `negRisk` true (15 markets): 1,420 of 1,420 mirror. Store, `negRisk` false: 976,632 of 976,632 mirror; the store's 26 markets are all `negRisk` false, so it has no `negRisk` true delta. Violations: 0 in 983,820 deltas (7,188 + 976,632). `negRisk` per market is in the tables below. |
+| W-TRADEPAIR (NEX) | measured | `transaction_hash` is `""` on every trade (34 of 34 in the spike, 8,540 of 8,540 in the store), so the old per-hash check is impossible; the identities used are (market, `timestamp`, `size`) and (market, `timestamp`), with no `side` (a mirrored print could flip it). Spike: 34 trades; 34 distinct (market, `timestamp`, `size`) keys and 30 distinct (market, `timestamp`) keys, every key on one token; 7 markets traded, 4 on both tokens and 3 on one. Store: 8,540 trades; 7,971 distinct (market, `timestamp`, `size`) keys, every one on one token (repeats are separate fills in the same millisecond on the same token); 4,559 distinct (market, `timestamp`) keys, 4,555 on one token and 4 on both (different trades in the same millisecond, with different sizes); 15 markets traded, 14 on both tokens and 1 on one. So no trade prints on both tokens. Same conclusion as the old engine: a trade prints on one token. |
+| W-BOOKRATE (NEX): books per token-hour | measured | Spike: 60 sequenced unprompted `book` objects over 94 tokens and 0.400 h of receive time = 1.59 per token-hour (all 60 are in the 7 markets that traded; the other 40 markets had none). Store: 9,167 sequenced unprompted books over 52 tokens and 2.308 h = 76.4 per token-hour, plus 2,498 unsequenced subscribe-reply books (one per token per connection). The old engine had 1,704 books in 15 minutes over 120 tokens = 56.2 per token-hour (W-BOOK). |
+| W-BOOKTRADE (NEX): books after a trade | measured | A trade is followed by a sequenced `book` of the same market within 2 s (receive time) for 34 of 34 spike trades (median 0.17 ms, max 4.2 ms after) and for 8,513 of 8,540 store trades (99.7%; median 0.39 ms, max 1,566 ms; processing time). Conversely every sequenced book follows a trade of its market within 2 s in the spike (60 of 60) and 9,149 of 9,167 (99.8%) in the store. The books come as a pair, one per token: spike 30 (market, `seq`) groups of 2 tokens, store 4,583 groups of 2 and 1 group of 1. A sequenced book carries the `seq` of a change entry of its market in 60 of 60 (spike) and 9,165 of 9,167 (store) cases, the same value on both tokens. So a book after a trade is the normal case, not a drift correction. |
+| W-SEQ (NEX): contiguity per market | measured | One `epoch` (`bfb120a8-6004-4742-a6d2-578541efa1a2`) in both sources, so no epoch change was seen. Spike, all 43 markets, one counter shared by both tokens: **0 gaps, 0 duplicates, 0 out-of-order** over 7,188 `seq` values. Store: 3,347 gaps covering 522,188 missing `seq` values, 0 duplicates, 0 out-of-order, over 976,632 stored values. The store gaps are an artefact of the old pipeline, which did not record the whole stream; the unfiltered spike capture is the evidence for the exchange. |
+| W-REPLYSEQ (NEX): subscribe replies | measured | Replies are unsequenced: 0 of 94 spike reply elements and 0 of 2,498 store reply elements have `seq` or `epoch`. Reply element keys in order: `market, asset_id, timestamp, hash, bids, asks, tick_size, event_type, last_trade_price` plus `version` (`"v2"`), which is on 80 of the 94 spike reply elements (33 of 47 in the reply at source line 4, 47 of 47 at line 64) and absent on 14: 7 hash-style-id markets, both tokens each, in the line-4 reply, including both elements kept in `nex_session.jsonl`. All 60 elements of zero-padded-style market ids (`0x…0000`) have it, and 20 of 34 hash-style ones do, so the split does not follow the id style exactly. It is absent on the store's 2,498 elements (recorded the day before). Sequenced unprompted `book` keys in order: `market, asset_id, bids, asks, hash, timestamp, event_type, epoch, seq`. The `hash` of books and change entries is non-empty (it is `""` only from 2026-12-29). |
+| W-RESYNC1 (NEX): single-token reply shape | UNSETTLED | No source has a single-token unsubscribe plus subscribe. The store keeps only each element of a reply, so it cannot say whether a one-token reply is an array of one or a bare object. `nex_resync.jsonl` (F1 criterion 3) is **deferred**: it is not created. It is to be captured on the first live run on the new code and added then. |
+| W-PRESEQ (NEX): frames without `seq` | measured | 0 of 917,016 store `price_change` frames (0 of 1,953,264 entries) and 0 of 6,214 spike frames lack `epoch`/`seq`: both sources are entirely post-cutover. The only frames without `seq` in this directory are the old-engine files and the subscribe replies. |
+
+### `negRisk` per market (source 1: spike capture markets)
+
+`negRisk` comes from the `negRisk` key of the stored `market.discovered` raw (24 of the 47 markets are in the store). The other 23 are not in the store, so their value comes from the spike's own on-disk Gamma capture (`gamma/`, recorded 2026-12-15) and not from the network. Counts: 32 false and 15 true. The 4 markets with 0 `price_change` frames are `0x02f087eb10bd9840da1a8fb8a6b5aa20ef007e00000000000000000000000100`, `0x014acc8fbd0264e801960156a4d060c4bd000000000000000000000000000000`, `0x0188bb63faa25d97c6d5be93e6b1683f2a000000000000000000000000000000` and `0x0184de9222c0e35e5dd82a416ba789d17a000000000000000000000000000000`.
+
+| condition id | question (type) | negRisk | source | price_change frames |
+|---|---|---|---|---|
+| `0xcfaa352a2fa15a51ba8f6cbe3b08d1ba5f520cec395b18c3836ca650cb60b303` | Spurs vs. Cavaliers (moneyline) | false | store | 1383 |
+| `0x9b200cce45e6e9b7cb1548ad7cd7642f7b50d3304f9c245e5c538c29a76f03de` | Spread: Spurs (-4.5) (spreads) | false | gamma | 458 |
+| `0x979a28efecfc608df6a349001d71d59cdb3aceb6abcd211d2f4df152617402c8` | Spread: Spurs (-5.5) (spreads) | false | gamma | 381 |
+| `0x6c4147a4e23b69b1e16b246950eb02a86d9fd5ae90fc7631b1f39768287d2517` | Nuggets vs. Trail Blazers (moneyline) | false | store | 734 |
+| `0x370940b7aed2ba1ee759293fffda662785bf4b003464bbe529c76df66c2ffec6` | Spread: Nuggets (-2.5) (spreads) | false | gamma | 358 |
+| `0x0c221e2c9b6f4ff8b6307cf5eb30404decbb98b189936affd4591266d10834ad` | Spread: Nuggets (-3.5) (spreads) | false | gamma | 400 |
+| `0xe6fc14e568c05a00cffd3ecdc505d0128a65420df66f078368b7d51a5b0bc784` | Wizards vs. Celtics (moneyline) | false | store | 187 |
+| `0x01558270408a8adc34cadb8e10b2f059ea000000000000000000000000000000` | 49ers vs. Chargers (moneyline) | false | store | 138 |
+| `0x013c095f41373b6d0b60aca3e041d4f717000000000000000000000000000000` | Spread: 49ers (-1.5) (spreads) | false | store | 27 |
+| `0x010c143ae4a6b08903a354541949920c3c000000000000000000000000000000` | Spread: 49ers (-2.5) (spreads) | false | store | 26 |
+| `0x02f087eb10bd9840da1a8fb8a6b5aa20ef007e00000000000000000000000000` | Will Charlie Kolar score the first touchdown? (first_touchdowns) | true | gamma | 367 |
+| `0x02f087eb10bd9840da1a8fb8a6b5aa20ef007e00000000000000000000000100` | Will Derius Davis score the first touchdown? (first_touchdowns) | true | gamma | 0 |
+| `0x02f087eb10bd9840da1a8fb8a6b5aa20ef007e00000000000000000000000200` | Will Justin Herbert score the first touchdown? (first_touchdowns) | true | gamma | 4 |
+| `0x014acc8fbd0264e801960156a4d060c4bd000000000000000000000000000000` | Brock Purdy: Passing Yards O/U 149.5 (passing_yards) | false | gamma | 0 |
+| `0x0188bb63faa25d97c6d5be93e6b1683f2a000000000000000000000000000000` | Brock Purdy: Passing Yards O/U 174.5 (passing_yards) | false | gamma | 0 |
+| `0x010a94d02e2dcf7476afe5e94a29974142000000000000000000000000000000` | Brock Purdy: Passing Yards O/U 199.5 (passing_yards) | false | gamma | 9 |
+| `0x02ca0a07eebd576bd7a47a366e275770eb000300000000000000000000000000` | Will Brentford FC win on 2026-12-19? (moneyline) | true | store | 63 |
+| `0x02ca0a07eebd576bd7a47a366e275770eb000300000000000000000000000100` | Will Brentford FC vs. Newcastle United FC end in a draw? (moneyline) | true | store | 155 |
+| `0x02ca0a07eebd576bd7a47a366e275770eb000300000000000000000000000200` | Will Newcastle United FC win on 2026-12-19? (moneyline) | true | store | 44 |
+| `0x010411a34bc5875ac55c0e2cf0b476a727000000000000000000000000000000` | Spread: Brentford FC (-1.5) (spreads) | false | store | 32 |
+| `0x016d795398f7318bfb470375afb688c150000000000000000000000000000000` | Spread: Newcastle United FC (-1.5) (spreads) | false | store | 26 |
+| `0x01222e5aa6f8f6cad1687f512cad2d6c80000000000000000000000000000000` | Spread: Brentford FC (-2.5) (spreads) | false | store | 21 |
+| `0x011aad774854d91fa06e4301ddc14314d7000000000000000000000000000000` | Brentford FC vs. Newcastle United FC: O/U 7.5 Total Corners (total_corners) | false | gamma | 22 |
+| `0x01059747abf958d45410cc154178dfffa6000000000000000000000000000000` | Brentford FC vs. Newcastle United FC: O/U 8.5 Total Corners (total_corners) | false | gamma | 23 |
+| `0x014175453c6f157a49a501c8cca5533a09000000000000000000000000000000` | Brentford FC vs. Newcastle United FC: O/U 9.5 Total Corners (total_corners) | false | gamma | 31 |
+| `0x021916dbf7bc55cc41dc44bff715588c05000300000000000000000000000000` | Will Sevilla FC win on 2026-12-19? (moneyline) | true | store | 84 |
+| `0x021916dbf7bc55cc41dc44bff715588c05000300000000000000000000000100` | Will Sevilla FC vs. Real Racing Club end in a draw? (moneyline) | true | store | 50 |
+| `0x021916dbf7bc55cc41dc44bff715588c05000300000000000000000000000200` | Will Real Racing Club win on 2026-12-19? (moneyline) | true | store | 39 |
+| `0x011f0f6cc5af863db801d2e02b0b99848c000000000000000000000000000000` | Spread: Sevilla FC (-1.5) (spreads) | false | store | 102 |
+| `0x015ecb0dedfa16328fb442a21655274196000000000000000000000000000000` | Spread: Real Racing Club (-1.5) (spreads) | false | store | 42 |
+| `0x01f8319a61564e821fdb2c777546f27628000000000000000000000000000000` | Spread: Sevilla FC (-2.5) (spreads) | false | store | 32 |
+| `0x01119633cdbc66d67b4ff5fa5a5fa57d81000000000000000000000000000000` | Sevilla FC vs. Real Racing Club: O/U 7.5 Total Corners (total_corners) | false | gamma | 84 |
+| `0x01e7544a244574c3261c5427076ee191f8000000000000000000000000000000` | Sevilla FC vs. Real Racing Club: O/U 8.5 Total Corners (total_corners) | false | gamma | 36 |
+| `0x0125b7f3fb8e3e502a6e299f07979347e2000000000000000000000000000000` | Sevilla FC vs. Real Racing Club: O/U 9.5 Total Corners (total_corners) | false | gamma | 57 |
+| `0x0293a12ffcbab19a51be24edbe7e01f916000300000000000000000000000000` | Will FC Bayern München win on 2026-12-18? (moneyline) | true | store | 113 |
+| `0x0293a12ffcbab19a51be24edbe7e01f916000300000000000000000000000100` | Will FC Bayern München vs. SV Werder Bremen end in a draw? (moneyline) | true | store | 70 |
+| `0x0293a12ffcbab19a51be24edbe7e01f916000300000000000000000000000200` | Will SV Werder Bremen win on 2026-12-18? (moneyline) | true | store | 97 |
+| `0x01d7b69dd853facd42afc19c0432221d4d000000000000000000000000000000` | Spread: FC Bayern München (-1.5) (spreads) | false | store | 118 |
+| `0x01d51fd57f7a7f3b0385c623c251ecebe1000000000000000000000000000000` | Spread: SV Werder Bremen (-1.5) (spreads) | false | store | 92 |
+| `0x01c3151fb43d5bba85e3b3d0c1d4768f6f000000000000000000000000000000` | Spread: FC Bayern München (-2.5) (spreads) | false | store | 89 |
+| `0x0184de9222c0e35e5dd82a416ba789d17a000000000000000000000000000000` | FC Bayern München vs. SV Werder Bremen: O/U 7.5 Total Corners (total_corners) | false | gamma | 0 |
+| `0x01363d3111edd55375078a394f7fd43cb6000000000000000000000000000000` | FC Bayern München vs. SV Werder Bremen: O/U 8.5 Total Corners (total_corners) | false | gamma | 15 |
+| `0x019c7e5f13f68113298ab9a834b3471052000000000000000000000000000000` | FC Bayern München vs. SV Werder Bremen: O/U 9.5 Total Corners (total_corners) | false | gamma | 9 |
+| `0x028ee014304e879d0845dab90e11ed408e000300000000000000000000000000` | Will Vancouver Whitecaps FC win on 2026-12-18? (moneyline) | true | gamma | 55 |
+| `0x028ee014304e879d0845dab90e11ed408e000300000000000000000000000100` | Will Vancouver Whitecaps FC vs. New England Revolution end in a draw? (moneyline) | true | gamma | 47 |
+| `0x028ee014304e879d0845dab90e11ed408e000300000000000000000000000200` | Will New England Revolution win on 2026-12-18? (moneyline) | true | gamma | 46 |
+| `0x013d66449a097ebebfffc663549c3f7a06000000000000000000000000000000` | Vancouver Whitecaps FC vs. New England Revolution: Team to Advance (soccer_team_to_advance) | false | gamma | 48 |
+
+### `negRisk` per market (source 2: recorder store, markets with book events)
+
+All 26 are false, from the stored `market.discovered` raw.
+
+| condition id | question (type) | negRisk | source |
+|---|---|---|---|
+| `0x1951d258087bdaf00e0c25407ade527d5698d7aa2e890fb9623198367081ffa9` | Warriors vs. Pacers (moneyline) | false | store `market.discovered` raw |
+| `0x2e7bc3724f3c7903db97cc3824c8d8ff6666b63d1071f185c5500613d675ffbc` | Heat vs. Bulls (moneyline) | false | store `market.discovered` raw |
+| `0x3f3db8a9ecb6443de9aa10f91573b19badeccb3d8f286e82b3f4720633c6226d` | Bucks vs. Mavericks (moneyline) | false | store `market.discovered` raw |
+| `0x40d297935a7458cb8c0517e9c50436a1ccf09e3a7f7fa56b73077fc15a6e642b` | Hawks vs. Suns (moneyline) | false | store `market.discovered` raw |
+| `0x49168bd0c3145638acec523f2c88d10e5ea64b6b07fcabb03ad75aa21da2632a` | Steelers vs. Jaguars (moneyline) | false | store `market.discovered` raw |
+| `0x56600d2cc3bbf07828af97d29a46b02a12edf2044edb16a4464103134e591259` | Nets vs. Pistons (moneyline) | false | store `market.discovered` raw |
+| `0x56c5f19d62034ac066611d5df04632540c8039a09954ab6568f99a034544dd0c` | Knicks vs. Pelicans (moneyline) | false | store `market.discovered` raw |
+| `0x57dd9ccd07ac811dda9851ff9c50d78098b00c1cfce0a02b65ac8ecdc8133fc1` | Bucks vs. Rockets (moneyline) | false | store `market.discovered` raw |
+| `0x65fc5733d1b7b41a249a7e17dd6a35e6007182ace5530424ce58324f33675928` | Timberwolves vs. Jazz (moneyline) | false | store `market.discovered` raw |
+| `0x6c4147a4e23b69b1e16b246950eb02a86d9fd5ae90fc7631b1f39768287d2517` | Nuggets vs. Trail Blazers (moneyline) | false | store `market.discovered` raw |
+| `0x707560d7f159dca9b12aaa9d60ed20923a9c72c331f09ee197a9ddb9b10c51e9` | Knicks vs. Rockets (moneyline) | false | store `market.discovered` raw |
+| `0x7fb9e8ec739ac0fdfabb812fc2cc6ae13d0f6ee8573144e77db2377f72fe3e81` | Mavericks vs. Nets (moneyline) | false | store `market.discovered` raw |
+| `0x96e5cafb5e1111f3ab229f98ebac5ed814a68199e472622093f9196d80cd0d87` | Raptors vs. Hornets (moneyline) | false | store `market.discovered` raw |
+| `0x974a38b4f93084db370f509e0ffb80d2cf254fad9d16ad92a00b658f16f037a4` | Suns vs. Pistons (moneyline) | false | store `market.discovered` raw |
+| `0x9f4b6dbb77e70634d5f16539c3616d642e665102823c4c3d9a5ac0c77b32f2e9` | 76ers vs. Magic (moneyline) | false | store `market.discovered` raw |
+| `0xa8ccead4371bd83e5c76f65868dc97689db36029c2d34e3cd9c1bb5fcf25ddb2` | Clippers vs. Hornets (moneyline) | false | store `market.discovered` raw |
+| `0xa8da8addd1d2564e9922daeeef0da78a354cecc7cd03822fedf2679fe12b58cc` | Heat vs. Grizzlies (moneyline) | false | store `market.discovered` raw |
+| `0xb26cc9693faa4bebf40aa1385399084d30ad1373858ce3babb0aafa7d9afd701` | Spurs vs. Raptors (moneyline) | false | store `market.discovered` raw |
+| `0xc7119e15b9496d7f3f8ab47d73c09325e5328d7fb30ca22f48e5970a44232248` | Jazz vs. Bulls (moneyline) | false | store `market.discovered` raw |
+| `0xca22ae3262f0e66d1414c14cd31a633528adbde6afb89816e0317c16b8b194dd` | Warriors vs. Grizzlies (moneyline) | false | store `market.discovered` raw |
+| `0xcfaa352a2fa15a51ba8f6cbe3b08d1ba5f520cec395b18c3836ca650cb60b303` | Spurs vs. Cavaliers (moneyline) | false | store `market.discovered` raw |
+| `0xd7585749e8fc3c682f4cd172a26ca640538a9ea5b5d7a0eb871310edb5f0b0f7` | Kings vs. Thunder (moneyline) | false | store `market.discovered` raw |
+| `0xde2e252764f469ce662352721277f3a993822aa61412d4841b769ee7f43f1804` | Pelicans vs. Lakers (moneyline) | false | store `market.discovered` raw |
+| `0xe1ee6ce5990b21a804fac4cb5af747c7ba3d1c1180eed0352fa16523ffa0c187` | Wizards vs. Celtics (moneyline) | false | store `market.discovered` raw |
+| `0xe6fc14e568c05a00cffd3ecdc505d0128a65420df66f078368b7d51a5b0bc784` | Wizards vs. Celtics (moneyline) | false | store `market.discovered` raw |
+| `0xf9f6d8a0f8aeb6ae6b18501ff3da039b07f1c7b9c41a3c8c68233b6cc2d06fce` | Cavaliers vs. Magic (moneyline) | false | store `market.discovered` raw |
