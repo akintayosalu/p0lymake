@@ -90,6 +90,7 @@ def test_c1_enum_values() -> None:
         "BACKPRESSURE": "backpressure",
         "SNAPSHOT_TIMEOUT": "snapshot_timeout",
         "SEQ_GAP": "seq_gap",
+        "RECORDS_BOOK_CHANGED": "records_book_changed",
         "LIFECYCLE": "lifecycle",
         "SCOPE": "scope",
     }
@@ -239,6 +240,7 @@ _RESYNC_REASONS = {
     R.BACKPRESSURE,
     R.SNAPSHOT_TIMEOUT,
     R.SEQ_GAP,
+    R.RECORDS_BOOK_CHANGED,
 }
 _UNSUB_REASONS = {R.LIFECYCLE, R.SCOPE}
 _ALLOWED: dict[FeedStatusKind, set[FeedReason | None]] = {

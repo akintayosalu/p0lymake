@@ -1,6 +1,7 @@
 """Market-data service: bus consumer, reconciler and the lifecycle of connections.
 
-Plan: docs/plans/phase1-marketdata.md step S13 (MD3, MD4, MD9b, MD11, MD12; CF6, CF14).
+Plans: docs/plans/phase1-marketdata.md step S13 (MD3, MD4, MD9b, MD11, MD12; CF6, CF14) and
+docs/plans/phase1-book-storage.md step M7 (OQ1, OQ1b, OQ1c, OQ14).
 
 - ``start()`` publishes ``STARTED``, subscribes to discovery's market events, reconciles once
   from the hydrated universe (MD11) and starts the universe task and the hourly rate log.
@@ -11,6 +12,12 @@ Plan: docs/plans/phase1-marketdata.md step S13 (MD3, MD4, MD9b, MD11, MD12; CF6,
   changes. They are applied through each shard's ``SessionCore`` and carried out by its
   ``ShardConnection``.
   A removal is ``LIFECYCLE`` when the market is no longer eligible, ``SCOPE`` otherwise.
+- Every core gets the service's ``run_id`` and each token's flags (``TokenFlags``): its
+  ``records_book`` from scope's ``TokenRef`` and its market's ``neg_risk`` for the mirror
+  class. Cores and tokens added mid-run get them the same way. Each reconcile also refreshes the
+  flags of every placed token from the desired set (a re-discovery can change them with no
+  subscription change, since ``plan_shards`` compares token ids); a ``records_book`` flip
+  resyncs that token with ``RECORDS_BOOK_CHANGED`` (OQ14).
 - Every event goes through ``_publish``, which counts ``stats.events_by_type`` after a
   successful publish. The clock is wrapped in ``MonotonicClock`` so ``ts`` never decreases.
 - ``stop()`` closes the subscription, stops every connection (``DISCONNECTED(SHUTDOWN)``) and
@@ -18,12 +25,9 @@ Plan: docs/plans/phase1-marketdata.md step S13 (MD3, MD4, MD9b, MD11, MD12; CF6,
   logs one CRITICAL line and stops every shard with ``DISCONNECTED(ERROR, detail)``, then
   ``STOPPED`` with no reason. Any other exception in a service or shard task takes the same
   fatal path. ``BusClosedError`` ends the service like ``stop()``, silently.
-
-**Runbook note (MD9).** Raw retention for book events is the recorder's
-``retain_raw_book_events``, not a market-data setting. Keep it ``True`` for the first 24 h of
-real recording, then set it to ``False``. Discovery, trade, tick-size and feed-status
-(``FeedStatus``) events always keep ``raw``. Book-event retention is a later store/runner
-plan (MD9b, CF20).
+- MD9b rate log: one INFO line per hour with the published events of the last hour and, since
+  start, the resyncs by reason, the band and overflow counters (every one by name, ``k=v``,
+  even at zero) and the mirror check's ``ok``/``violation`` per ``neg_risk`` class.
 """
 
 from __future__ import annotations
@@ -49,13 +53,14 @@ from polymake.events import (
     MarketLifecycleChanged,
 )
 from polymake.events.base import EventBase
+from polymake.events.feed import RESYNC_REASONS
 from polymake.marketdata.config import MarketDataConfig
 from polymake.marketdata.connection import ShardConnection
 from polymake.marketdata.mapping import SeqCounter
-from polymake.marketdata.scope import select_markets, tokens_for
-from polymake.marketdata.session import SessionCore
+from polymake.marketdata.scope import TokenRef, select_markets, tokens_for
+from polymake.marketdata.session import SessionCore, TokenFlags
 from polymake.marketdata.shards import plan_shards
-from polymake.marketdata.stats import MarketDataStats
+from polymake.marketdata.stats import MIRROR_CLASSES, MarketDataStats
 from polymake.marketdata.transport import WsTransport
 from polymake.marketdata.universe import Universe, eligible
 from polymake.marketdata.universe import apply as fold
@@ -65,6 +70,22 @@ __all__ = ["MarketDataService", "MonotonicClock"]
 _log = logging.getLogger(__name__)
 
 RATE_LOG_SECONDS = 3600.0
+
+BAND_COUNTERS = (
+    "out_of_band",
+    "awaiting_delta",
+    "snapshot_unchanged",
+    "book_not_recorded",
+    "duplicate_entry",
+    "unsequenced_entry",
+    "stale_unsequenced_book",
+    "pre_request_book",
+)
+"""``stats.dropped_by_reason`` keys the rate line always prints (book-storage M5, M6)."""
+
+RESYNC_KEYS = tuple(r.value for r in RESYNC_REASONS)
+"""``stats.resyncs_by_reason`` keys the rate line always prints: every ``RESYNC_REQUESTED``
+reason."""
 
 
 class MonotonicClock:
@@ -98,6 +119,27 @@ def _counts(counts: dict[str, int]) -> str:
     return " ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none"
 
 
+def _named(counts: dict[str, int], names: tuple[str, ...]) -> str:
+    """``k=v`` for every name, in order, zero when absent."""
+    return " ".join(f"{k}={counts.get(k, 0)}" for k in names)
+
+
+def _mirror(stats: MarketDataStats) -> str:
+    """``class ok=n violation=n`` for every mirror class, zero when unseen."""
+    parts: list[str] = []
+    for cls in MIRROR_CLASSES:
+        counts = stats.mirror.get(cls, {})
+        parts.append(f"{cls} ok={counts.get('ok', 0)} violation={counts.get('violation', 0)}")
+    return ", ".join(parts)
+
+
+def _token_flags(ref: TokenRef, universe: Universe) -> TokenFlags:
+    """A token's ``records_book`` (from scope) and its market's ``neg_risk``. ``ref`` comes from
+    ``tokens_for`` on the same universe, so its market is there."""
+    info = universe.markets[ref.market_id].info
+    return TokenFlags(records_book=ref.records_book, neg_risk=info.neg_risk)
+
+
 class MarketDataService:
     """Market data for the subscribed universe. See the module docstring."""
 
@@ -126,6 +168,9 @@ class MarketDataService:
         self._shards: dict[int, _Shard] = {}
         self._market_of: dict[str, str] = {}
         """Market id of every placed token; gives a removal its reason."""
+        self._flags: dict[str, TokenFlags] = {}
+        """Flags of every desired token as of the last reconcile; read by cores when a token
+        joins them."""
         self._window: dict[str, int] = {}
         """Events published per type since the last rate line."""
         self._sub: Subscription[EventBase] | None = None
@@ -201,6 +246,7 @@ class MarketDataService:
         current = {sid: frozenset(s.tokens) for sid, s in self._shards.items()}
         plan = plan_shards(desired, current, cfg)
         market_of = {ref.token_id: ref.market_id for ref in desired}
+        self._flags = {ref.token_id: _token_flags(ref, u) for ref in desired}
 
         for sid, gone in plan.remove.items():
             shard = self._shards[sid]
@@ -211,6 +257,10 @@ class MarketDataService:
                 del self._market_of[token]
             for reason, tokens in by_reason.items():
                 await shard.conn.apply(shard.core.remove_tokens(tokens, reason))
+
+        for shard in self._shards.values():
+            flags = {t: self._flags[t] for t in shard.tokens if t in self._flags}
+            await shard.conn.apply(shard.core.set_token_flags(flags))
 
         for sid, tokens in plan.add.items():
             self._market_of.update((t, market_of[t]) for t in tokens)
@@ -237,7 +287,15 @@ class MarketDataService:
 
     def _open_shard(self, sid: int, tokens: tuple[str, ...]) -> None:
         core = SessionCore(
-            sid, self.run_id, self._cfg, self._seq, self._clock, tokens=tokens, stats=self.stats
+            sid,
+            self.run_id,
+            self._cfg,
+            self._seq,
+            self._clock,
+            tokens=tokens,
+            stats=self.stats,
+            records_book=lambda t: self._flags[t].records_book,
+            neg_risk_of=lambda t: self._flags[t].neg_risk,
         )
         conn = ShardConnection(
             sid,
@@ -311,10 +369,18 @@ class MarketDataService:
             s = self.stats
             _log.info(
                 "market data, last hour: events %s; tokens=%d connections=%d; "
-                "since start: resyncs %s",
+                "since start: resyncs %s; band %s book_mismatch_at_seq=%d; "
+                "overflow inbound_overflows=%d overflow_frames_dropped=%d "
+                "overflow_trades_lost=%d; mirror %s",
                 _counts(self._window),
                 sum(len(shard.tokens) for shard in self._shards.values()),
                 len(self._shards),
-                _counts(s.resyncs_by_reason),
+                _named(s.resyncs_by_reason, RESYNC_KEYS),
+                _named(s.dropped_by_reason, BAND_COUNTERS),
+                s.book_mismatch_at_seq,
+                s.inbound_overflows,
+                s.overflow_frames_dropped,
+                s.overflow_trades_lost,
+                _mirror(s),
             )
             self._window = {}
