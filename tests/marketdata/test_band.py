@@ -650,8 +650,7 @@ def test_session_nba_ml_with_narrow_and_wide_bands() -> None:
 
 def test_nex_session_band_replay_equals_restrict() -> None:
     path = FIXTURES / "nex_session.jsonl"
-    if not path.exists():
-        pytest.skip("nex_session.jsonl is not recorded yet (F1 capture pending); M3 criterion 4")
+    assert path.exists()  # F1 (post-cutover capture); M3 criterion 4
     deltas, _ = _check_recorded_session(path, W5)
     assert deltas > 0
 

@@ -21,6 +21,8 @@ FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "clob_ws"
 README = FIXTURES / "README.md"
 RUN_1 = "20261129T201328Z"
 RUN_GAME = "game-nfl-car-tb-2026-12-01-20261130T023953Z"
+RUN_NEX = "20261215T133157Z"  # post-cutover (NEX) spike capture, plan step F1
+NEX_FILE = "nex_session.jsonl"
 SIZE_CAP = 1_500_000
 KEYS = ["recv_ns", "conn", "dir", "data"]
 
@@ -50,6 +52,8 @@ PLANNED_FILES = {
     "custom_feature.jsonl",
     "game_nfl_car_tb_initial_dump.jsonl",
 }
+# Old-engine files plus the post-cutover one: the structural checks cover all of them.
+ALL_FILES = PLANNED_FILES | {NEX_FILE}
 SETTLED_IDS = {
     "W-ABS",
     "W-BOOK",
@@ -383,7 +387,7 @@ def test_every_jsonl_file_is_listed() -> None:
     assert set(jsonl_names()) == set(file_entries())
 
 
-@pytest.mark.parametrize("name", sorted(PLANNED_FILES))
+@pytest.mark.parametrize("name", sorted(ALL_FILES))
 def test_every_line_is_a_wrapper_with_the_four_keys(name: str) -> None:
     lines = raw_lines(name)
     assert lines
@@ -398,13 +402,13 @@ def test_every_line_is_a_wrapper_with_the_four_keys(name: str) -> None:
         assert json.dumps(rec, separators=(",", ":")) == line
 
 
-@pytest.mark.parametrize("name", sorted(PLANNED_FILES))
+@pytest.mark.parametrize("name", sorted(ALL_FILES))
 def test_recv_ns_never_decreases(name: str) -> None:
     ns = [cast("int", r["recv_ns"]) for r in records(name)]
     assert ns == sorted(ns)
 
 
-@pytest.mark.parametrize("name", sorted(PLANNED_FILES))
+@pytest.mark.parametrize("name", sorted(ALL_FILES))
 def test_file_is_under_the_size_cap(name: str) -> None:
     assert (FIXTURES / name).stat().st_size <= SIZE_CAP
 
@@ -417,7 +421,7 @@ def test_readme_entries_have_run_window_times_and_trimming_note() -> None:
     window = re.compile(r"^\d+(-\d+)?(, \d+(-\d+)?)*$")
     for name, cells in entries.items():
         run, win, kept, n_lines, n_bytes, conns, first, last, trimming = cells
-        assert run in {RUN_1, RUN_GAME}, name
+        assert run in {RUN_1, RUN_GAME, RUN_NEX}, name
         assert window.match(win), (name, win)
         assert re.match(r"^\d+-\d+$", kept), (name, kept)
         assert first.endswith("Z")
@@ -431,9 +435,9 @@ def test_readme_entries_have_run_window_times_and_trimming_note() -> None:
         assert last == iso_utc(cast("int", recs[-1]["recv_ns"])), name
 
 
-def test_game_file_is_attributed_to_the_game_capture_and_the_rest_to_the_long_run() -> None:
+def test_each_file_is_attributed_to_its_capture() -> None:
     for name, cells in file_entries().items():
-        expected = RUN_GAME if name.startswith("game_") else RUN_1
+        expected = RUN_GAME if name.startswith("game_") else RUN_NEX if name == NEX_FILE else RUN_1
         assert cells[0] == expected, name
 
 
@@ -801,7 +805,7 @@ def test_game_dump_is_untrimmed_with_conn_1() -> None:
 
 def all_arrays() -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
-    for name in sorted(PLANNED_FILES):
+    for name in sorted(ALL_FILES):
         for rec in records(name):
             if rec["dir"] == "recv" and rec["data"].startswith("["):
                 out.append((name, cast("str", rec["data"])))
@@ -940,7 +944,7 @@ def test_timestamps_are_epoch_milliseconds_and_close_to_recv_time() -> None:
 # ------------------------------------------- no secrets, no personal data
 
 
-@pytest.mark.parametrize("name", sorted(PLANNED_FILES))
+@pytest.mark.parametrize("name", sorted(ALL_FILES))
 def test_fixtures_hold_no_credentials(name: str) -> None:
     for rec in records(name):
         data = cast("str", rec["data"])
@@ -959,7 +963,7 @@ def test_fixtures_hold_no_credentials(name: str) -> None:
 
 def test_files_and_readme_hold_no_local_paths_emails_or_key_material() -> None:
     texts = [README.read_text(encoding="utf-8")] + [
-        (FIXTURES / n).read_text(encoding="utf-8") for n in sorted(PLANNED_FILES)
+        (FIXTURES / n).read_text(encoding="utf-8") for n in sorted(ALL_FILES)
     ]
     for text in texts:
         assert "/Users/" not in text
@@ -988,7 +992,7 @@ def test_readme_states_the_reconnect_sequence() -> None:
     assert "one contiguous conn-1 to conn-2 sequence" in text
 
 
-@pytest.mark.parametrize("name", sorted(PLANNED_FILES))
+@pytest.mark.parametrize("name", sorted(ALL_FILES))
 def test_fixture_text_has_no_credential_words(name: str) -> None:
     text = (FIXTURES / name).read_text(encoding="utf-8").lower()
     for word in ("authorization", "cookie", "api_key", "apikey", "secret", "passphrase"):
@@ -1016,3 +1020,197 @@ def test_no_file_under_tests_names_the_drift_fixture() -> None:
         and needle in p.read_text(encoding="utf-8", errors="ignore")
     ]
     assert named == []
+
+
+# ------------------------------- F1: nex_session.jsonl (post-cutover, plan F1 criteria 2 and 4)
+
+NEX_MARKET = "0xcfaa352a2fa15a51ba8f6cbe3b08d1ba5f520cec395b18c3836ca650cb60b303"
+NEX_SPURS = "39573345916856861604839133489592666737360226874878187609588315388190075903383"
+NEX_CAVS = "17577591869547368391896610621568921850445705281657944094886770383352712588058"
+NEX_TOKENS = {NEX_SPURS, NEX_CAVS}
+
+
+def nex_objects(event_type: str) -> list[Rec]:
+    return [
+        cast("Rec", obj)
+        for _, _, obj in recv_frames(NEX_FILE)
+        if not isinstance(obj, list) and obj["event_type"] == event_type
+    ]
+
+
+def test_nex_session_has_at_least_200_price_change_frames_with_epoch_and_seq_on_every_entry() -> (
+    None
+):
+    frames = nex_objects("price_change")
+    assert len(frames) >= 200
+    for frame in frames:
+        assert frame["market"] == NEX_MARKET
+        for entry in cast("list[Rec]", frame["price_changes"]):
+            assert isinstance(entry["epoch"], str) and entry["epoch"]
+            assert isinstance(entry["seq"], int) and not isinstance(entry["seq"], bool)
+            assert entry["asset_id"] in NEX_TOKENS
+
+
+def test_nex_session_has_a_trade_an_unprompted_book_and_an_unsequenced_subscribe_reply() -> None:
+    trades = nex_objects("last_trade_price")
+    assert trades
+    assert {t["asset_id"] for t in trades} <= NEX_TOKENS
+    books = nex_objects("book")
+    assert books
+    for book in books:  # unprompted books are sequenced and are objects, not array elements
+        assert book["market"] == NEX_MARKET
+        assert isinstance(book["seq"], int)
+        assert isinstance(book["epoch"], str)
+    replies = array_frames(NEX_FILE)
+    assert len(replies) == 1
+    assert {e["asset_id"] for e in replies[0]} == NEX_TOKENS
+    for element in replies[0]:
+        assert "seq" not in element and "epoch" not in element  # the reply is unsequenced
+
+
+def test_nex_session_starts_with_connecting_open_and_the_opening_subscribe() -> None:
+    recs = records(NEX_FILE)
+    assert [(r["dir"], r["data"]) for r in recs[:2]] == [("event", "connecting"), ("event", "open")]
+    assert recs[2]["dir"] == "sent"
+    opening = cast("Rec", json.loads(recs[2]["data"]))
+    assert opening["type"] == "market"
+    assert opening["custom_feature_enabled"] is True
+    assert set(cast("list[str]", opening["assets_ids"])) >= NEX_TOKENS
+    assert {r["conn"] for r in recs} == {1}
+
+
+def test_nex_session_has_ping_pong_pairs_and_a_midstream_subscribe() -> None:
+    recs = records(NEX_FILE)
+    assert sum(1 for r in recs if r["dir"] == "sent" and r["data"] == "PING") >= 3
+    assert sum(1 for r in recs if r["dir"] == "recv" and r["data"] == "PONG") >= 3
+    ops = [
+        cast("Rec", json.loads(r["data"]))
+        for r in recs
+        if r["dir"] == "sent" and r["data"] != "PING"
+    ]
+    assert [o.get("operation") for o in ops] == [None, "subscribe"]
+
+
+def test_nex_session_seq_is_contiguous_and_shared_by_both_tokens() -> None:
+    """One counter per market (F11): consecutive, and a change and its mirror share it."""
+    seen: list[int] = []
+    tokens_by_seq: dict[int, set[str]] = {}
+    epochs: set[str] = set()
+    for frame in nex_objects("price_change"):
+        for entry in cast("list[Rec]", frame["price_changes"]):
+            seq = cast("int", entry["seq"])
+            epochs.add(cast("str", entry["epoch"]))
+            tokens_by_seq.setdefault(seq, set()).add(cast("str", entry["asset_id"]))
+            if not seen or seen[-1] != seq:
+                seen.append(seq)
+    assert len(epochs) == 1
+    assert seen == list(range(seen[0], seen[0] + len(seen)))  # +1 every time, no gap, no repeat
+    assert all(toks == NEX_TOKENS for toks in tokens_by_seq.values())
+
+
+def test_nex_session_every_delta_mirrors_exactly_with_decimal_arithmetic() -> None:
+    deltas = 0
+    for frame in nex_objects("price_change"):
+        by_seq: dict[int, list[Rec]] = {}
+        for entry in cast("list[Rec]", frame["price_changes"]):
+            by_seq.setdefault(cast("int", entry["seq"]), []).append(entry)
+        for group in by_seq.values():
+            assert len(group) == 2
+            a, b = group
+            assert a["asset_id"] != b["asset_id"]
+            assert a["side"] != b["side"]
+            assert Decimal(a["price"]) + Decimal(b["price"]) == Decimal(1)
+            assert Decimal(a["size"]) == Decimal(b["size"])
+            deltas += 1
+    assert deltas >= 200
+
+
+def test_nex_session_books_share_a_seq_with_a_change_and_come_in_token_pairs_after_a_trade() -> (
+    None
+):
+    change_seqs = {
+        cast("int", e["seq"])
+        for f in nex_objects("price_change")
+        for e in cast("list[Rec]", f["price_changes"])
+    }
+    by_seq: dict[int, set[str]] = {}
+    for book in nex_objects("book"):
+        assert cast("int", book["seq"]) in change_seqs
+        by_seq.setdefault(cast("int", book["seq"]), set()).add(cast("str", book["asset_id"]))
+    assert all(toks == NEX_TOKENS for toks in by_seq.values())
+    # each book pair follows a trade of the market within 2 s (receive time)
+    trade_ns = [
+        cast("int", rec["recv_ns"])
+        for _, rec, obj in recv_frames(NEX_FILE)
+        if not isinstance(obj, list) and obj["event_type"] == "last_trade_price"
+    ]
+    for _, rec, obj in recv_frames(NEX_FILE):
+        if not isinstance(obj, list) and obj["event_type"] == "book":
+            ns = cast("int", rec["recv_ns"])
+            assert any(0 <= ns - t <= 2_000_000_000 for t in trade_ns)
+
+
+def test_nex_session_levels_are_strings_that_parse_as_decimals() -> None:
+    for book in nex_objects("book"):
+        for level in cast("list[Rec]", book["bids"]) + cast("list[Rec]", book["asks"]):
+            assert isinstance(level["price"], str) and isinstance(level["size"], str)
+            assert Decimal(level["price"]) > 0
+            assert Decimal(level["size"]) > 0
+
+
+def test_nex_session_readme_row_matches_the_file_and_is_labelled_post_cutover() -> None:
+    cells = file_entries()[NEX_FILE]
+    assert cells[0] == RUN_NEX
+    assert "trimmed from 47 to 2" in cells[-1]
+    text = README.read_text(encoding="utf-8")
+    assert '"old engine"' in text
+    assert "post-cutover" in text
+
+
+def test_readme_w_nex_block_states_each_reverified_fact_with_numbers_or_unsettled() -> None:
+    block = section("W-NEX facts")
+    rows = {r[0]: (r[1], r[2]) for r in table_rows(block.split("###")[0]) if len(r) == 3}
+    for fid in (
+        "W-PAIR (NEX)",
+        "W-MIRROR (NEX), per delta by `negRisk`",
+        "W-TRADEPAIR (NEX)",
+        "W-BOOKRATE (NEX): books per token-hour",
+        "W-BOOKTRADE (NEX): books after a trade",
+        "W-SEQ (NEX): contiguity per market",
+        "W-REPLYSEQ (NEX): subscribe replies",
+        "W-RESYNC1 (NEX): single-token reply shape",
+        "W-PRESEQ (NEX): frames without `seq`",
+    ):
+        status, fact = rows[fid]
+        assert status in {"measured", "UNSETTLED"}, fid
+        assert status == "UNSETTLED" or re.search(r"\d", fact), fid
+    assert rows["W-RESYNC1 (NEX): single-token reply shape"][0] == "UNSETTLED"
+    assert "**0 gaps" in rows["W-SEQ (NEX): contiguity per market"][1]
+
+
+def test_readme_lists_negrisk_for_every_spike_market_and_every_store_market() -> None:
+    block = section("W-NEX facts")
+    spike_part = block.split("### `negRisk` per market (source 1")[1].split("### ")[0]
+    store_part = block.split("### `negRisk` per market (source 2")[1]
+    spike_rows = [r for r in table_rows(spike_part) if r[0].startswith("`0x")]
+    store_rows = [r for r in table_rows(store_part) if r[0].startswith("`0x")]
+    assert len(spike_rows) == 47
+    assert len(store_rows) == 26
+    for rows in (spike_rows, store_rows):
+        ids = [r[0].strip("`") for r in rows]
+        assert all(re.fullmatch(r"0x[0-9a-f]{64}", i) for i in ids), ids
+        assert len(set(ids)) == len(ids)  # full ids, so markets are distinguishable
+    for row in spike_rows + store_rows:
+        assert row[2] in {"true", "false"}, row
+    assert sum(1 for r in spike_rows if r[2] == "true") == 15
+    assert all(r[2] == "false" for r in store_rows)
+    mine = next(r for r in spike_rows if r[0] == f"`{NEX_MARKET}`")
+    assert mine[2] == "false"  # the market of nex_session.jsonl
+
+
+def test_nex_resync_is_recorded_as_deferred_while_the_file_is_absent() -> None:
+    if (FIXTURES / "nex_resync.jsonl").exists():
+        assert "nex_resync.jsonl" in file_entries()
+        return
+    text = README.read_text(encoding="utf-8")
+    assert "`nex_resync.jsonl` (F1 criterion 3) is **deferred**" in text
