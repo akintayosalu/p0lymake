@@ -44,10 +44,14 @@ async def test_live_session_records_for_180s(tmp_path: Path) -> None:
     con = sqlite3.connect(f"file:{store_file}?mode=ro", uri=True)
     try:
         counts = dict(con.execute("SELECT type, count(*) FROM events GROUP BY type"))
+        band_snapshots = con.execute("SELECT count(*) FROM book_event WHERE is_snapshot = 1")
+        n_band_snapshots = int(band_snapshots.fetchone()[0])
     finally:
         con.close()
     assert counts.get("market.discovered", 0) >= 1
-    assert counts.get("book.snapshot", 0) >= 1
+    # Band events live in the book tables, not in ``events`` (plan M5 criterion 20).
+    assert n_band_snapshots >= 1
+    assert not [t for t in counts if str(t).startswith("book.")]
     con = sqlite3.connect(f"file:{store_file}?mode=ro", uri=True)
     try:
         bodies = [b for (b,) in con.execute("SELECT body FROM events WHERE type = 'feed.status'")]

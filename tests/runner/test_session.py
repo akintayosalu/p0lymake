@@ -188,7 +188,7 @@ async def test_c6_one_hourly_row_and_log_line_with_the_published_change(
     assert len(rows) == before + 1
     row = rows[-1]
     assert row["final"] is False
-    assert row["published_per_hour"]["book.snapshot"] == 2  # the two books of the frame
+    assert row["published_per_hour"]["book.band_snapshot"] == 2  # the two books of the frame
     assert row["tokens_subscribed"] == 2  # the scripted CONNECTED
     measure = stage_lines(caplog.records, "measure:")
     assert len(measure) == len(rows)

@@ -18,7 +18,8 @@ from typing import Any
 import httpx
 import pytest
 
-from polymake.events import BookSnapshot, FeedReason, FeedStatus, FeedStatusKind
+from polymake.events import FeedReason, FeedStatus, FeedStatusKind
+from polymake.events.book import BandSnapshot
 from polymake.marketdata.config import MarketDataConfig
 from polymake.marketdata.frames import BookMsg, Malformed, Pong, parse_frame
 from polymake.marketdata.protocol import opening_frames
@@ -151,7 +152,7 @@ async def test_live_service_runs_20s_on_two_tokens() -> None:
     assert kinds[-2:] == [FeedStatusKind.DISCONNECTED, FeedStatusKind.STOPPED]
     last = [e.payload for e in bus.published if isinstance(e, FeedStatus)][-2]
     assert last.reason is FeedReason.SHUTDOWN
-    snaps = [e.payload for e in bus.published if isinstance(e, BookSnapshot)]
+    snaps = [e.payload for e in bus.published if isinstance(e, BandSnapshot)]
     assert {s.token_id for s in snaps} == {a, b}
     assert [s.local_seq for s in snaps if s.local_seq == 1] == [1, 1]
-    assert svc.stats.events_by_type.get("book.snapshot", 0) > 0
+    assert svc.stats.events_by_type.get("book.band_snapshot", 0) > 0

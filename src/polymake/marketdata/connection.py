@@ -292,7 +292,8 @@ class ShardConnection:
         while True:
             if self._overflow:
                 self._overflow = False
-                await self._carry_checked(self._core.on_overflow(), conn)
+                # Interim (M5): every token that is not awaiting, until M6 names them.
+                await self._carry_checked(self._core.on_overflow(None), conn)
                 continue
             if self._tick_due:
                 self._tick_due = False
@@ -300,7 +301,9 @@ class ShardConnection:
                 continue
             if self._queue:
                 msgs = parse_frame(self._queue.popleft())
-                await self._carry_checked(self._core.on_frame(msgs), conn)
+                # Interim (M5): processing time stands in for the receive time until M6.
+                actions = self._core.on_frame(msgs, received_at=self._clock.now())
+                await self._carry_checked(actions, conn)
                 continue
             self._wake.clear()
             await self._wake.wait()

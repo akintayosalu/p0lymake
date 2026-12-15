@@ -26,6 +26,7 @@ EXPECTED_FIELDS = {
     "snapshot_diff_levels",
     "unassigned_tokens",
     "snapshot_retries_exhausted",
+    "mirror",
 }
 
 

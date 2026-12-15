@@ -399,7 +399,7 @@ async def test_c11_hourly_rate_log_matches_stats_and_published_events(
         assert len(lines) == 1
         text = lines[0].getMessage()
         got = Counter(e.type for e in r.bus.published)
-        assert got["book.snapshot"] > 0
+        assert got["book.band_snapshot"] > 0
         assert dict(got) == r.svc.stats.events_by_type
         for typ, n in got.items():
             assert re.search(rf"{re.escape(typ)}={n}\b", text), (typ, n, text)

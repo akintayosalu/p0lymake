@@ -1,5 +1,10 @@
 """S10: session core (plan docs/plans/phase1-marketdata.md, S10, MD6, MD7, CF13).
 
+Updated for the band switch (book-storage plan M5a): ``on_frame(msgs, *, received_at)`` publishes
+``BandSnapshot``/``BandDelta`` (not the legacy book events); the drift backstop still runs on the
+full book until M5b, so the S10 drift criteria are kept (their frames sit outside the 5 cent band
+and publish nothing). The new behaviour is tested in ``test_session_band.py``.
+
 Interface under test (``polymake.marketdata.session``), assumed from the plan:
 
 - ``Actions(send: tuple[str, ...], publish: tuple[EventBase, ...])``
@@ -7,7 +12,8 @@ Interface under test (``polymake.marketdata.session``), assumed from the plan:
   clock: Clock, *, tokens: Iterable[str], stats: MarketDataStats)``
 - ``on_connected(conn_id: str)``, ``on_frame(msgs: Sequence[Msg])``, ``on_tick()``,
   ``add_tokens(tokens)``, ``remove_tokens(tokens, reason: FeedReason)``,
-  ``on_disconnected(reason: FeedReason, detail: str | None)``, ``on_overflow()``,
+  ``on_disconnected(reason: FeedReason, detail: str | None)``, ``on_overflow()`` (no argument
+  still works until M5b: it covers every token that is not awaiting),
   ``on_stop()``: each returns ``Actions``.
 - ``is_awaiting(token_id: str) -> bool`` (query used to check "marks a awaiting").
 
@@ -28,21 +34,21 @@ from uuid import UUID
 import pytest
 
 from polymake.events import (
-    BookDelta,
-    BookSnapshot,
     FeedReason,
     FeedStatus,
     FeedStatusKind,
     FeedStatusPayload,
+    TradeObserved,
 )
 from polymake.events.base import EventBase
+from polymake.events.book import BandDelta, BandSnapshot
 from polymake.marketdata.config import MarketDataConfig
-from polymake.marketdata.frames import Malformed, Msg, parse_frame
-from polymake.marketdata.mapping import SeqCounter, map_message
+from polymake.marketdata.frames import Malformed, Msg, PriceChangeMsg, parse_frame
+from polymake.marketdata.mapping import SeqCounter
 from polymake.marketdata.protocol import subscribe_frames, unsubscribe_frames
 from polymake.marketdata.session import Actions, SessionCore
 from polymake.marketdata.stats import MarketDataStats
-from tests.integration.gaps import gap_validity
+from tests.integration.gaps import gap_validity, valid_intervals
 
 from ..conftest import T0, FixedClock, StepClock
 from .ws_helpers import CAVS, HEAT, lines
@@ -114,6 +120,11 @@ def delta_frame(
     )
 
 
+def band_delta(token: str, size: str = "7") -> str:
+    """An in-band change (BUY 0.48; the default books have best 0.49/0.51, so the floor is 0.44)."""
+    return delta_frame(token, price="0.48", size=size, best_bid="0.49", best_ask="0.51")
+
+
 def mismatch_delta(token: str, price: str = "0.40") -> str:
     """Model best bid stays 0.49 but the exchange reports 0.45."""
     return delta_frame(token, price=price, best_bid="0.45")
@@ -136,26 +147,23 @@ class Rig:
     events: list[EventBase] = field(default_factory=lambda: list[EventBase]())
     sent: list[str] = field(default_factory=lambda: list[str]())
     tokens: tuple[str, ...] = (A, B)
-    delta_log: list[tuple[int, str, bool]] = field(
-        default_factory=lambda: list[tuple[int, str, bool]]()
-    )
-    """``(index in events, token, was it awaiting just before the frame)`` per delta."""
+    entry_log: list[tuple[str, bool]] = field(default_factory=lambda: list[tuple[str, bool]]())
+    """``(token, was it awaiting just before the frame)`` per ``price_change`` entry."""
 
     def _on_frame(self, msgs: list[Msg]) -> Actions:
         before: dict[str, bool] = {}
         for token in self.tokens:
             with contextlib.suppress(KeyError):  # token removed from the core
                 before[token] = self.core.is_awaiting(token)
-        start = len(self.events)
-        actions = self.take(self.core.on_frame(msgs))
-        for i, ev in enumerate(actions.publish):
-            if isinstance(ev, BookDelta) and ev.payload.token_id in before:
-                token = ev.payload.token_id
-                self.delta_log.append((start + i, token, before[token]))
-        return actions
+        for msg in msgs:
+            if isinstance(msg, PriceChangeMsg):
+                self.entry_log.extend(
+                    (e.asset_id, before[e.asset_id]) for e in msg.entries if e.asset_id in before
+                )
+        return self.take(self.core.on_frame(msgs, received_at=self.clock.now()))
 
     def checked_deltas(self, token: str) -> int:
-        return sum(1 for _, t, awaiting in self.delta_log if t == token and not awaiting)
+        return sum(1 for t, awaiting in self.entry_log if t == token and not awaiting)
 
     def take(self, actions: Actions) -> Actions:
         self.events.extend(actions.publish)
@@ -204,7 +212,7 @@ def resyncs(actions: Actions | Iterable[EventBase]) -> list[FeedStatusPayload]:
 
 @pytest.fixture
 def make_rig() -> Iterator[Callable[..., Rig]]:
-    """Builds rigs; on teardown checks CF13 (criterion 18)."""
+    """Builds rigs; on teardown checks CF21 (criterion 18)."""
     made: list[Rig] = []
 
     def build(
@@ -226,18 +234,10 @@ def make_rig() -> Iterator[Callable[..., Rig]]:
     yield build
 
     for rig in made:
-        _, breaks = gap_validity(rig.events)
-        assert breaks == [], f"CF13: local_seq discontinuity {breaks}"
-        # CF13 vs the core's own state: a delta is outside a gap exactly when its token
-        # was not awaiting when the frame arrived.
-        valid, _ = gap_validity(rig.events)
-        book_idx = [k for k, e in enumerate(rig.events) if isinstance(e, BookSnapshot | BookDelta)]
-        valid_at = dict(zip(book_idx, valid, strict=True))
-        for index, token, awaiting in rig.delta_log:
-            assert valid_at[index] == (not awaiting), (
-                f"CF13 says {'valid' if valid_at[index] else 'gap'} but core awaiting={awaiting}"
-                f" for {token[:6]} at event {index}"
-            )
+        valid, breaks = gap_validity(rig.events)
+        assert breaks == [], f"CF21: local_seq discontinuity {breaks}"
+        # BS8: entries of an awaiting token are dropped, so no published band event is in a gap.
+        assert all(valid), "a band event was published inside a CF21 gap"
 
 
 # --- 1. connect --------------------------------------------------------------------------
@@ -313,7 +313,7 @@ def test_c2_array_reply_publishes_snapshots_with_seq_1(make_rig: Callable[..., R
     rig = make_rig(step=True)
     rig.connect()
     actions = rig.frame(_session_recv()[0])
-    snaps = [e for e in actions.publish if isinstance(e, BookSnapshot)]
+    snaps = [e for e in actions.publish if isinstance(e, BandSnapshot)]
     assert {s.payload.token_id for s in snaps} == {A, B}
     assert all(s.payload.local_seq == 1 for s in snaps)
     assert not rig.core.is_awaiting(A)
@@ -324,39 +324,32 @@ def test_c2_array_reply_publishes_snapshots_with_seq_1(make_rig: Callable[..., R
 # --- 3. fixture replay -------------------------------------------------------------------
 
 
-def test_c3_first_200_frames_publish_in_order_with_contiguous_seq(
+def test_c3_first_200_frames_publish_band_events_with_contiguous_seq(
     make_rig: Callable[..., Rig],
 ) -> None:
     recv = _session_recv()
     rig = make_rig(step=True)
     rig.connect()
     rig.frame(recv[0])
-    n_before = len(rig.events)
     for text in recv[1:201]:
         rig.frame(text)
-    published = rig.events[n_before:]
-
-    # Reference: S5 mapped directly, one frame at a time, with its own counter.
-    ref_seq = SeqCounter()
-    ref_clock = StepClock(T0)
-    expected: list[EventBase] = []
-    for text in recv[:201]:
-        for msg in parse_frame(text):
-            expected.extend(
-                map_message(msg, subscribed={A, B}, seq=ref_seq, clock=ref_clock).events
-            )
-    expected = expected[n_before - 1 :]  # drop the 2 reply snapshots (CONNECTED is separate)
-    assert [(e.type, e.payload) for e in published] == [(e.type, e.payload) for e in expected]
     assert resyncs(rig.events) == []
-    assert any(isinstance(e, BookDelta) for e in published)
-
+    published = [e for e in rig.events if not isinstance(e, FeedStatus)]
+    assert {type(e) for e in published} <= {BandSnapshot, BandDelta, TradeObserved}
+    assert any(isinstance(e, BandDelta) for e in published)
     for token in (A, B):
         seqs = [
             e.payload.local_seq
             for e in rig.events
-            if isinstance(e, BookSnapshot | BookDelta) and e.payload.token_id == token
+            if isinstance(e, BandSnapshot | BandDelta) and e.payload.token_id == token
         ]
-        assert seqs == list(range(1, len(seqs) + 1))
+        assert seqs and seqs == list(range(1, len(seqs) + 1))
+    # The fixture is an old-engine capture: nothing carries an exchange sequence.
+    assert all(
+        e.payload.exchange_seq is None and e.payload.exchange_epoch is None
+        for e in rig.events
+        if isinstance(e, BandSnapshot | BandDelta)
+    )
 
 
 def test_c3_pong_frames_publish_nothing(make_rig: Callable[..., Rig]) -> None:
@@ -426,7 +419,7 @@ def test_c5_remove_tokens_unsubscribes_and_forgets(make_rig: Callable[..., Rig])
     assert after.publish == ()
     assert rig.stats.dropped_by_reason.get("unsubscribed_asset", 0) >= 2
     # b is untouched.
-    assert len(rig.frame(match_delta(B)).publish) == 1
+    assert len(rig.frame(band_delta(B)).publish) == 1
 
 
 def test_c5_removed_token_is_not_in_later_disconnect_scope(make_rig: Callable[..., Rig]) -> None:
@@ -453,8 +446,7 @@ def _three_mismatches(rig: Rig) -> None:
     for i, price in enumerate(("0.40", "0.39", "0.38"), start=1):
         rig.at(T0 + sec(i))
         actions = rig.frame(mismatch_delta(A, price))
-        assert len(actions.publish) == 1
-        assert isinstance(actions.publish[0], BookDelta)
+        assert actions.publish == ()  # out of band: applied to the full book, not published
         assert resyncs(actions) == []
 
 
@@ -501,13 +493,13 @@ def test_c6_crossed_book_reason(make_rig: Callable[..., Rig]) -> None:
     assert p.reason is FeedReason.CROSSED_BOOK
 
 
-def test_c6_delta_for_awaiting_token_published_but_not_checked(
+def test_c6_delta_for_awaiting_token_is_dropped_and_not_checked(
     make_rig: Callable[..., Rig],
 ) -> None:
     rig = make_rig()
     rig.connect()  # a and b awaiting
-    actions = rig.frame(mismatch_delta(A))
-    assert [type(e) for e in actions.publish] == [BookDelta]
+    actions = rig.frame(band_delta(A), mismatch_delta(A))
+    assert actions.publish == ()  # BS8: entries for awaiting tokens are dropped
     assert rig.stats.bbo_mismatch_total == 0
     assert rig.core.is_awaiting(A)
     # No episode was opened, so no backstop resync later (only snapshot timeouts).
@@ -744,7 +736,7 @@ def test_c13_disconnect_then_reconnect_continues_local_seq(make_rig: Callable[..
     rig.connect("s0.c2")
     actions = rig.frame(book_frame(A))
     (snap,) = actions.publish
-    assert isinstance(snap, BookSnapshot)
+    assert isinstance(snap, BandSnapshot)
     assert snap.payload.local_seq == 2
     assert not rig.core.is_awaiting(A)
 
@@ -839,8 +831,8 @@ def test_c14_parse_error_resync_is_published_after_the_frame_events(
             "price_changes": [
                 {
                     "asset_id": B,
-                    "price": "0.4",
-                    "size": "5",
+                    "price": "0.48",
+                    "size": "7",
                     "side": "BUY",
                     "hash": "h",
                     "best_bid": "0.49",
@@ -862,7 +854,7 @@ def test_c14_parse_error_resync_is_published_after_the_frame_events(
     )
     actions = rig.frame(frame)
     kinds = [type(e) for e in actions.publish]
-    assert kinds == [BookDelta, FeedStatus]
+    assert kinds == [BandDelta, FeedStatus]
     assert [p.token_ids for p in resyncs(actions)] == [(A,)]
 
 
@@ -884,7 +876,7 @@ def test_c15_snapshot_diff_levels_counted_and_book_replaced(
     new = book_frame(A, bids=(("0.47", "10"), ("0.49", "120")), asks=(("0.51", "100"),))
     actions = rig.frame(new)
     assert statuses(actions) == []
-    assert [type(e) for e in actions.publish] == [BookSnapshot]
+    assert [type(e) for e in actions.publish] == [BandSnapshot]
     assert rig.stats.snapshot_diff_levels == 3
     # An identical snapshot adds nothing.
     rig.frame(new)
@@ -918,6 +910,8 @@ def test_c16_overflow_resyncs_every_token_ignoring_min_interval(
     rig.at(T0 + sec(62))
     actions = rig.take(rig.core.on_overflow())  # < min_resync_interval (30 s) later
     (p,) = resyncs(actions)
+    # The interim no-argument form (until M6) also re-requests the books of awaiting tokens:
+    # the queue clear may have dropped their replies.
     assert p.token_ids == tuple(sorted((A, B)))
     assert p.reason is FeedReason.BACKPRESSURE
     assert actions.send == (
@@ -929,11 +923,16 @@ def test_c16_overflow_resyncs_every_token_ignoring_min_interval(
     assert rig.stats.resyncs_by_reason.get("backpressure", 0) == 1
 
 
-def test_c16_overflow_twice_in_a_row_resyncs_twice(make_rig: Callable[..., Rig]) -> None:
+def test_c16_overflow_twice_in_a_row_re_requests_awaiting_tokens_again(
+    make_rig: Callable[..., Rig],
+) -> None:
     rig = make_rig()
     rig.connect_with_snapshots()
     assert len(resyncs(rig.take(rig.core.on_overflow()))) == 1
-    assert len(resyncs(rig.take(rig.core.on_overflow()))) == 1
+    second = rig.take(rig.core.on_overflow(None))  # both tokens now await their books
+    (p,) = resyncs(second)
+    assert p.token_ids == tuple(sorted((A, B)))
+    assert rig.stats.resyncs_by_reason.get("backpressure", 0) == 2
 
 
 # --- 17. no periodic resync --------------------------------------------------------------
@@ -1070,6 +1069,7 @@ def test_feed_status_ts_comes_from_the_clock(make_rig: Callable[..., Rig]) -> No
     rig = make_rig()
     rig.at(T0 + sec(5))
     rig.connect()
+    rig.frame(book_frame(A))  # an awaiting token is skipped by the overflow resync (BS9)
     rig.at(T0 + sec(9))
     rig.take(rig.core.on_overflow())
     stamps = [e.ts for e in rig.events if isinstance(e, FeedStatus)]
@@ -1083,18 +1083,21 @@ def test_c18_gap_rule_on_a_scripted_sequence(make_rig: Callable[..., Rig]) -> No
     rig = make_rig()
     rig.connect()
     rig.frame(book_frame(A))
-    rig.frame(match_delta(A, "0.41"))  # valid
+    rig.frame(band_delta(A, "7"))  # valid
     rig.at(T0 + sec(1))
-    rig.frame(mismatch_delta(A))
+    rig.frame(mismatch_delta(A))  # out of band: not published, but opens a drift episode
     rig.tick(T0 + sec(61) + US)  # resync a: gap opens
-    rig.frame(match_delta(A, "0.42"))  # published but a is awaiting: in a gap
+    assert rig.frame(band_delta(A, "8")).publish == ()  # a is awaiting: dropped (BS8)
     rig.frame(book_frame(A))  # gap ends
-    rig.frame(match_delta(A, "0.43"))  # valid again
+    rig.frame(band_delta(A, "9"))  # valid again
     valid, breaks = gap_validity(rig.events)
-    book_events = [e for e in rig.events if isinstance(e, BookSnapshot | BookDelta)]
+    book_events = [e for e in rig.events if isinstance(e, BandSnapshot | BandDelta)]
     assert breaks == []
-    assert len(valid) == len(book_events) == 6
-    assert valid == [True, True, True, False, True, True]
+    assert len(valid) == len(book_events) == 4
+    assert valid == [True, True, True, True]
+    first, second = valid_intervals(rig.events)[A]
+    assert first.end_kind == "resync_requested" and second.end_kind == "open"
+    assert first.end is not None and second.start > first.end
 
 
 # --- 22, 23. parse-error loop is bounded; fail loudly (MD12) -----------------------------
@@ -1281,7 +1284,7 @@ def test_c24_frames_after_disconnect_are_ignored(make_rig: Callable[..., Rig]) -
     rig.connect_with_snapshots()
     rig.take(rig.core.on_disconnected(FeedReason.SERVER_CLOSE, None))
     n = len(rig.events)
-    actions = rig.frame(book_frame(A), match_delta(A), mismatch_delta(B))
+    actions = rig.frame(book_frame(A), band_delta(A), mismatch_delta(B))
     assert (actions.send, actions.publish, actions.fatal) == ((), (), None)
     actions = rig.msgs(_malformed("book", (A,)))
     assert (actions.send, actions.publish, actions.fatal) == ((), (), None)
@@ -1289,7 +1292,7 @@ def test_c24_frames_after_disconnect_are_ignored(make_rig: Callable[..., Rig]) -
     # No local_seq was used: the first snapshot after reconnect is the next one.
     rig.connect("s0.c2")
     (snap,) = rig.frame(book_frame(A)).publish
-    assert isinstance(snap, BookSnapshot)
+    assert isinstance(snap, BandSnapshot)
     assert snap.payload.local_seq == 2
 
 
@@ -1299,7 +1302,7 @@ def test_c24_frames_before_first_connect_are_ignored(make_rig: Callable[..., Rig
     assert (actions.send, actions.publish) == ((), ())
     rig.connect()
     (snap,) = rig.frame(book_frame(A)).publish
-    assert isinstance(snap, BookSnapshot)
+    assert isinstance(snap, BandSnapshot)
     assert snap.payload.local_seq == 1
 
 
