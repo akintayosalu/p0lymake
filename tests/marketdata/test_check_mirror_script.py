@@ -44,9 +44,9 @@ DUMP = FIXTURES / "game_nfl_car_tb_initial_dump.jsonl"
 SNAP = FIXTURES / "snapshot_check.jsonl"
 NEX_SESSION = FIXTURES / "nex_session.jsonl"
 
-DRIFT_MARKET = "0x2bdf08781c415b2cdb7b486588e42ed1ae26d63f1fb9982503bc142db5221d25"
+RECONNECT_MARKET = "0xb44baeecc0fa83f75ac0a97c56e6df8c680bbcc3ec1a38c27eafe0055c7f5184"
 SKEW_MARKET = "0xab439ee176ba20c4223847b1652e163e706c2b27e41a0e7910bf048e31b3e110"
-DRIFT = FIXTURES / "drift_cases.jsonl"
+RECONNECT = FIXTURES / "reconnect.jsonl"
 DUMP_MARKET = "0xe5b053ad780524af3cb1789a70e5269db7cd9ecbe1f25b4d4f02bce3ed896bbc"
 SNAP_MARKET = "0x44af95c871127be21c2a6879c7887001f43b8d6789a6a884ab91f0b4c172493a"
 EPOCH = "6f1c2f7a-0a54-4b8e-9d1d-3a1f2c0e7b11"
@@ -291,39 +291,52 @@ def test_script_has_no_network_imports() -> None:
 # --- review fixes: reconnect reset, book timestamp skew, missing asset_id, bad mapping ---------
 
 
-def test_reconnect_clears_rebuilt_books() -> None:
-    """Conn 2 sends one token's book before the other's; no false (c) violation."""
-    res = subprocess.run(
-        [sys.executable, "-I", str(SCRIPT), str(DRIFT)],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert res.returncode == 0, res.stderr
-    assert parse(res.stdout)[DRIFT_MARKET]["c_violation"] == 0
-
-
-def _reconnect_capture(tmp_path: Path, *, same_conn: bool) -> Path:
-    src = read_lines(DRIFT)
-    # conn 1 books (lines 163, 164), the reconnect events, then conn 2 books (227, 228).
-    picked = [src[i] for i in (163, 164, 223, 224, 227, 228)]
+def _reconnect_capture(tmp_path: Path, books: list[int], *, same_conn: bool) -> Path:
+    """Conn 1 sends snapshot_check lines 0 and 1; a reconnect follows (events from the
+    reconnect fixture); conn 2 sends the snapshot_check lines in ``books``."""
+    snap = read_lines(SNAP)
+    events = [x for x in read_lines(RECONNECT) if x["dir"] == "event" and x["conn"] == 2]
+    lines = [snap[0], snap[1], *events[:2], *(snap[i] for i in books)]
+    lines = [dict(x) for x in lines]
+    for line in lines[4:]:
+        line["conn"] = 2
     if same_conn:
-        for line in picked:
+        for line in lines:
             line["conn"] = 1
     path = tmp_path / ("same_conn" if same_conn else "new_conn") / "ws.jsonl"
     path.parent.mkdir()
-    write_lines(path, picked)
+    write_lines(path, lines)
     return path
 
 
-@pytest.mark.parametrize("same_conn", [False, True])
-def test_reconnect_or_open_event_resets_state(tmp_path: Path, same_conn: bool) -> None:
-    res = run(_reconnect_capture(tmp_path, same_conn=same_conn), cwd=tmp_path)
+def test_reconnect_fixture_has_no_c_violation(tmp_path: Path) -> None:
+    res = run(RECONNECT, cwd=tmp_path)
     assert res.returncode == 0, res.stderr
-    row = parse(res.stdout)[DRIFT_MARKET]
+    assert parse(res.stdout)[RECONNECT_MARKET]["c_violation"] == 0
+
+
+@pytest.mark.parametrize("same_conn", [False, True])
+def test_reconnect_or_open_event_resets_rebuilt_books(tmp_path: Path, same_conn: bool) -> None:
+    """Conn 2's books (lines 11, 12) differ from conn 1's and arrive one token at a time."""
+    path = _reconnect_capture(tmp_path, [11, 12], same_conn=same_conn)
+    res = run(path, cwd=tmp_path)
+    assert res.returncode == 0, res.stderr
+    row = parse(res.stdout)[SNAP_MARKET]
     assert row["c_violation"] == 0
-    assert row["b_violation"] == 0
+    assert row["b_violation"] == 0 and row["b_ok"] == 2
+
+
+@pytest.mark.parametrize("same_conn", [False, True])
+def test_reconnect_or_open_event_clears_pending_book_pair(tmp_path: Path, same_conn: bool) -> None:
+    """Token one's book before the reconnect and token two's after never form a pair."""
+    capture = _reconnect_capture(tmp_path, [12], same_conn=same_conn)
+    lines = read_lines(capture)
+    del lines[1]  # keep only the first token's book before the reconnect
+    write_lines(capture, lines)
+    res = run(capture, cwd=tmp_path)
+    assert res.returncode == 0, res.stderr
+    row = parse(res.stdout)[SNAP_MARKET]
+    assert row["b_ok"] + row["b_violation"] + row["b_skew"] == 0
 
 
 def test_different_timestamp_book_pair_is_skew_not_violation(tmp_path: Path) -> None:
