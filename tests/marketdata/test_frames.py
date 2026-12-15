@@ -33,7 +33,6 @@ ENTRY: dict[str, Any] = {
     "price": "0.52",
     "size": "30",
     "side": "BUY",
-    "hash": "h1",
     "best_bid": "0.52",
     "best_ask": "0.53",
 }
@@ -43,7 +42,6 @@ SAMPLES: dict[type[BaseModel], dict[str, Any]] = {
         "market": "0xm",
         "asset_id": "tok1",
         "timestamp_ms": 1700000000000,
-        "hash": "h",
         "bids": [["0.50", "10"], ["0.49", "5"]],
         "asks": [["0.52", "7"]],
         "raw": RAW,
@@ -144,9 +142,8 @@ def test_book_levels_are_decimal_tuples() -> None:
 
 
 def test_book_optional_fields_accept_none() -> None:
-    m = _make(BookMsg, timestamp_ms=None, hash=None, bids=[], asks=[])
+    m = _make(BookMsg, timestamp_ms=None, bids=[], asks=[])
     assert m.timestamp_ms is None
-    assert m.hash is None
     assert m.bids == ()
     assert m.asks == ()
 
@@ -186,7 +183,7 @@ def test_decimal_fields_from_strings_are_exact() -> None:
 
 
 def test_price_change_entry_side_is_side_enum_and_optional_bbo() -> None:
-    e = _make(PriceChangeEntry, best_bid=None, best_ask=None, hash=None)
+    e = _make(PriceChangeEntry, best_bid=None, best_ask=None)
     assert e.side is Side.BUY
     assert e.best_bid is None
     assert e.best_ask is None
@@ -261,7 +258,6 @@ EXPECTED_FIELDS: dict[type[BaseModel], set[str]] = {
         "market",
         "asset_id",
         "timestamp_ms",
-        "hash",
         "bids",
         "asks",
         "raw",
@@ -273,7 +269,6 @@ EXPECTED_FIELDS: dict[type[BaseModel], set[str]] = {
         "price",
         "size",
         "side",
-        "hash",
         "best_bid",
         "best_ask",
         "epoch",

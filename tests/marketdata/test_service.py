@@ -403,6 +403,9 @@ async def test_c11_hourly_rate_log_matches_stats_and_published_events(
         assert dict(got) == r.svc.stats.events_by_type
         for typ, n in got.items():
             assert re.search(rf"{re.escape(typ)}={n}\b", text), (typ, n, text)
+        assert "bbo_mismatch" not in text  # the drift counter is gone (M5b)
+        assert "crossed" not in text
+        assert "resyncs" in text
 
 
 # --- 12 -----------------------------------------------------------------------------------
@@ -418,6 +421,12 @@ def test_c12_service_imports_no_other_component() -> None:
             mods += [node.module or "", *(f"{node.module}.{a.name}" for a in node.names)]
     bad = ("polymake.discovery", "polymake.store", "polymake.bus", "polymake.execution")
     assert [x for x in mods if any(x == b or x.startswith(b + ".") for b in bad)] == []
+
+
+def test_service_source_has_no_drift_counter() -> None:
+    text = SRC.read_text()
+    assert "bbo_mismatch" not in text
+    assert "crossed_total" not in text
 
 
 # --- 13 -----------------------------------------------------------------------------------

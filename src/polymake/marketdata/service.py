@@ -311,11 +311,10 @@ class MarketDataService:
             s = self.stats
             _log.info(
                 "market data, last hour: events %s; tokens=%d connections=%d; "
-                "since start: bbo_mismatches=%d resyncs %s",
+                "since start: resyncs %s",
                 _counts(self._window),
                 sum(len(shard.tokens) for shard in self._shards.values()),
                 len(self._shards),
-                s.bbo_mismatch_total,
                 _counts(s.resyncs_by_reason),
             )
             self._window = {}

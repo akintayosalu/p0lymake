@@ -406,7 +406,7 @@ async def test_c12_no_tasks_leak_after_run_returns() -> None:
 # --- 11 -----------------------------------------------------------------------------------
 
 
-async def test_c11_tick_runs_each_second_so_drift_backstop_fires(
+async def test_c11_tick_runs_each_second_and_a_far_delta_never_resyncs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     script: list[Step] = [
@@ -426,17 +426,14 @@ async def test_c11_tick_runs_each_second_so_drift_backstop_fires(
             return real_tick()
 
         monkeypatch.setattr(r.core, "on_tick", spy)
-        # The mismatching change is out of the 5 cent band, so no band event is published;
-        # the drift check (kept until M5b) still sees it on the full book.
-        await r.until(lambda: r.stats.bbo_mismatch_total == 1)
         await r.vt.advance(62)
-        resyncs = [p for p in r.statuses() if p.kind is K.RESYNC_REQUESTED]
-        assert [(p.token_ids, p.reason) for p in resyncs] == [((HEAT,), FeedReason.BBO_MISMATCH)]
+        # The change disagrees with the reported best prices and is outside the band: nothing
+        # is checked or resynced (BS20; the drift backstop is gone).
+        assert [p for p in r.statuses() if p.kind is K.RESYNC_REQUESTED] == []
         assert ticks >= 60
-        assert [json.loads(s)["operation"] for _, s in r.transport.sent[-2:]] == [
-            "unsubscribe",
-            "subscribe",
-        ]
+        assert r.stats.frames_by_type.get("price_change") == 1  # the far delta was processed
+        ops = [json.loads(s).get("operation") for _, s in r.transport.sent if s != "PING"]
+        assert "unsubscribe" not in ops
 
 
 # --- 13 to 16 -----------------------------------------------------------------------------
@@ -551,12 +548,12 @@ def assert_contiguous(events: Sequence[EventBase]) -> None:
 
 
 async def test_c17_overflow_during_blocked_tick_resyncs_before_any_later_frame() -> None:
-    gate = Gate(status_is(K.RESYNC_REQUESTED, FeedReason.BBO_MISMATCH))
+    # A tick resync (CAVS never gets its book, so it times out) is held in publish while the
+    # inbound queue overflows.
+    gate = Gate(status_is(K.RESYNC_REQUESTED, FeedReason.SNAPSHOT_TIMEOUT))
     script: list[Step] = [
         AwaitSend(is_opening),
         Recv(book_frame(HEAT)),
-        Recv(book_frame(CAVS)),
-        Recv(mismatch_delta(HEAT)),
         *pongs(12),
         Wait(1.5),
         *(Recv(book_frame(CAVS)) for _ in range(8)),
@@ -571,7 +568,7 @@ async def test_c17_overflow_during_blocked_tick_resyncs_before_any_later_frame()
         i = next(
             i
             for i, e in enumerate(gate.events)
-            if status_is(K.RESYNC_REQUESTED, FeedReason.BBO_MISMATCH)(e)
+            if status_is(K.RESYNC_REQUESTED, FeedReason.SNAPSHOT_TIMEOUT)(e)
         )
         nxt = gate.events[i + 1]
         assert status_is(K.RESYNC_REQUESTED, FeedReason.BACKPRESSURE)(nxt)

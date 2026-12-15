@@ -1,9 +1,9 @@
 """S10: session core (plan docs/plans/phase1-marketdata.md, S10, MD6, MD7, CF13).
 
 Updated for the band switch (book-storage plan M5a): ``on_frame(msgs, *, received_at)`` publishes
-``BandSnapshot``/``BandDelta`` (not the legacy book events); the drift backstop still runs on the
-full book until M5b, so the S10 drift criteria are kept (their frames sit outside the 5 cent band
-and publish nothing). The new behaviour is tested in ``test_session_band.py``.
+``BandSnapshot``/``BandDelta`` (not the legacy book events). M5b deleted the drift backstop and
+the S10 drift criteria 6 to 11 with it, and made ``on_overflow``'s ``tokens`` argument required.
+The new behaviour is tested in ``test_session_band.py``.
 
 Interface under test (``polymake.marketdata.session``), assumed from the plan:
 
@@ -12,8 +12,8 @@ Interface under test (``polymake.marketdata.session``), assumed from the plan:
   clock: Clock, *, tokens: Iterable[str], stats: MarketDataStats)``
 - ``on_connected(conn_id: str)``, ``on_frame(msgs: Sequence[Msg])``, ``on_tick()``,
   ``add_tokens(tokens)``, ``remove_tokens(tokens, reason: FeedReason)``,
-  ``on_disconnected(reason: FeedReason, detail: str | None)``, ``on_overflow()`` (no argument
-  still works until M5b: it covers every token that is not awaiting),
+  ``on_disconnected(reason: FeedReason, detail: str | None)``, ``on_overflow(tokens)`` (``tokens``
+  is required: a ``frozenset`` or ``None``),
   ``on_stop()``: each returns ``Actions``.
 - ``is_awaiting(token_id: str) -> bool`` (query used to check "marks a awaiting").
 
@@ -22,12 +22,13 @@ Time is injected (``FixedClock`` moved by the tests, or ``StepClock``); no real 
 
 from __future__ import annotations
 
-import contextlib
+import ast
 import json
 import logging
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
@@ -43,7 +44,7 @@ from polymake.events import (
 from polymake.events.base import EventBase
 from polymake.events.book import BandDelta, BandSnapshot
 from polymake.marketdata.config import MarketDataConfig
-from polymake.marketdata.frames import Malformed, Msg, PriceChangeMsg, parse_frame
+from polymake.marketdata.frames import Malformed, Msg, parse_frame
 from polymake.marketdata.mapping import SeqCounter
 from polymake.marketdata.protocol import subscribe_frames, unsubscribe_frames
 from polymake.marketdata.session import Actions, SessionCore
@@ -125,12 +126,8 @@ def band_delta(token: str, size: str = "7") -> str:
     return delta_frame(token, price="0.48", size=size, best_bid="0.49", best_ask="0.51")
 
 
-def mismatch_delta(token: str, price: str = "0.40") -> str:
-    """Model best bid stays 0.49 but the exchange reports 0.45."""
-    return delta_frame(token, price=price, best_bid="0.45")
-
-
-def match_delta(token: str, price: str = "0.40") -> str:
+def far_delta(token: str, price: str = "0.40") -> str:
+    """A change outside the 5 cent band (best 0.49/0.51, floor 0.44): nothing is published."""
     return delta_frame(token, price=price, best_bid="0.49", best_ask="0.51")
 
 
@@ -147,23 +144,9 @@ class Rig:
     events: list[EventBase] = field(default_factory=lambda: list[EventBase]())
     sent: list[str] = field(default_factory=lambda: list[str]())
     tokens: tuple[str, ...] = (A, B)
-    entry_log: list[tuple[str, bool]] = field(default_factory=lambda: list[tuple[str, bool]]())
-    """``(token, was it awaiting just before the frame)`` per ``price_change`` entry."""
 
     def _on_frame(self, msgs: list[Msg]) -> Actions:
-        before: dict[str, bool] = {}
-        for token in self.tokens:
-            with contextlib.suppress(KeyError):  # token removed from the core
-                before[token] = self.core.is_awaiting(token)
-        for msg in msgs:
-            if isinstance(msg, PriceChangeMsg):
-                self.entry_log.extend(
-                    (e.asset_id, before[e.asset_id]) for e in msg.entries if e.asset_id in before
-                )
         return self.take(self.core.on_frame(msgs, received_at=self.clock.now()))
-
-    def checked_deltas(self, token: str) -> int:
-        return sum(1 for t, awaiting in self.entry_log if t == token and not awaiting)
 
     def take(self, actions: Actions) -> Actions:
         self.events.extend(actions.publish)
@@ -283,17 +266,15 @@ def test_c1_connect_with_many_tokens_sends_opening_then_subscribe_frames(
     assert p.token_ids == tuple(sorted(tokens))
 
 
-def test_c1_connect_resets_books_and_backstops(make_rig: Callable[..., Rig]) -> None:
-    """A mismatch episode from a previous connection must not survive on_connected."""
+def test_c1_connect_resets_books(make_rig: Callable[..., Rig]) -> None:
     rig = make_rig()
     rig.connect_with_snapshots()
     rig.at(T0 + sec(1))
-    rig.frame(mismatch_delta(A))
+    rig.frame(far_delta(A))
     rig.take(rig.core.on_disconnected(FeedReason.SERVER_CLOSE, None))
     rig.at(T0 + sec(2))
     rig.connect("s0.c2")
     rig.frame(book_frame(A), book_frame(B))
-    # The old episode began at T0+1s; it would be due at T0+61s+1us if it had survived.
     assert resyncs(rig.tick(T0 + sec(61) + US)) == []
     assert rig.stats.snapshot_diff_levels == 0  # book was reset: first snapshot has no base
 
@@ -439,216 +420,6 @@ def test_c5_remove_tokens_while_disconnected_publishes_nothing(
     assert set(json.loads(rig.connect().send[0])["assets_ids"]) == {B}
 
 
-# --- 6 to 10. drift backstop -------------------------------------------------------------
-
-
-def _three_mismatches(rig: Rig) -> None:
-    for i, price in enumerate(("0.40", "0.39", "0.38"), start=1):
-        rig.at(T0 + sec(i))
-        actions = rig.frame(mismatch_delta(A, price))
-        assert actions.publish == ()  # out of band: applied to the full book, not published
-        assert resyncs(actions) == []
-
-
-def test_c6_backstop_fires_after_60s_and_not_before(make_rig: Callable[..., Rig]) -> None:
-    rig = make_rig()
-    rig.connect_with_snapshots()  # snapshot for a at T0
-    _three_mismatches(rig)
-    assert rig.stats.bbo_mismatch_total == 3
-    assert rig.stats.bbo_mismatch_by_token[A] == 3
-    assert resyncs(rig.events) == []
-
-    assert rig.tick(T0 + sec(61)).publish == ()  # episode began at T0+1s: not yet exceeded
-    actions = rig.tick(T0 + sec(61) + US)
-    (p,) = resyncs(actions)
-    assert p.token_ids == (A,)
-    assert p.reason is FeedReason.BBO_MISMATCH
-    assert p.connection_id == CONN
-    assert actions.send == (*unsubscribe_frames([A], rig.cfg), *subscribe_frames([A], rig.cfg))
-    assert json.loads(actions.send[0])["operation"] == "unsubscribe"
-    assert json.loads(actions.send[1])["operation"] == "subscribe"
-    assert rig.core.is_awaiting(A)
-    assert not rig.core.is_awaiting(B)
-    assert rig.stats.resyncs_by_reason.get("bbo_mismatch", 0) == 1
-
-
-def test_c6_mismatch_alone_triggers_no_resync_at_any_delta(make_rig: Callable[..., Rig]) -> None:
-    rig = make_rig()
-    rig.connect_with_snapshots()
-    for i in range(1, 200):
-        rig.at(T0 + sec(i))
-        assert resyncs(rig.frame(mismatch_delta(A, f"0.{i % 30 + 10}"))) == []  # no tick
-
-
-def test_c6_crossed_book_reason(make_rig: Callable[..., Rig]) -> None:
-    rig = make_rig()
-    rig.connect_with_snapshots()
-    rig.at(T0 + sec(1))
-    # BUY 0.52 x 5 crosses the model's ask at 0.51.
-    rig.frame(delta_frame(A, price="0.52", size="5", best_bid="0.52", best_ask="0.51"))
-    assert rig.stats.crossed_total == 1
-    assert rig.stats.crossed_by_token[A] == 1
-    assert resyncs(rig.tick(T0 + sec(61))) == []
-    (p,) = resyncs(rig.tick(T0 + sec(61) + US))
-    assert p.reason is FeedReason.CROSSED_BOOK
-
-
-def test_c6_delta_for_awaiting_token_is_dropped_and_not_checked(
-    make_rig: Callable[..., Rig],
-) -> None:
-    rig = make_rig()
-    rig.connect()  # a and b awaiting
-    actions = rig.frame(band_delta(A), mismatch_delta(A))
-    assert actions.publish == ()  # BS8: entries for awaiting tokens are dropped
-    assert rig.stats.bbo_mismatch_total == 0
-    assert rig.core.is_awaiting(A)
-    # No episode was opened, so no backstop resync later (only snapshot timeouts).
-    rig.frame(book_frame(A), book_frame(B))
-    assert resyncs(rig.tick(T0 + sec(200))) == []
-
-
-def test_c7_unprompted_snapshot_ends_the_episode(make_rig: Callable[..., Rig]) -> None:
-    rig = make_rig()
-    rig.connect_with_snapshots()
-    _three_mismatches(rig)
-    rig.at(T0 + sec(30))
-    rig.frame(book_frame(A))
-    for s in range(31, 121):
-        assert resyncs(rig.tick(T0 + sec(s))) == []
-    assert not rig.core.is_awaiting(A)
-
-
-def test_c8_match_delta_ends_the_episode(make_rig: Callable[..., Rig]) -> None:
-    rig = make_rig()
-    rig.connect_with_snapshots()
-    _three_mismatches(rig)
-    rig.at(T0 + sec(20))
-    rig.frame(match_delta(A, "0.37"))
-    assert resyncs(rig.tick(T0 + sec(70))) == []
-    assert resyncs(rig.tick(T0 + sec(200))) == []
-
-
-def _resync_a_at_61s(rig: Rig) -> datetime:
-    rig.connect_with_snapshots()
-    _three_mismatches(rig)
-    when = T0 + sec(61) + US
-    assert len(resyncs(rig.tick(when))) == 1
-    return when
-
-
-def test_c9_min_resync_interval_default_allows_second_resync(
-    make_rig: Callable[..., Rig],
-) -> None:
-    rig = make_rig()
-    _resync_a_at_61s(rig)
-    rig.at(T0 + sec(62))
-    rig.frame(book_frame(A))
-    rig.at(T0 + sec(63))
-    rig.frame(mismatch_delta(A))
-    assert resyncs(rig.tick(T0 + sec(123))) == []  # 60 s exactly since the episode began
-    (p,) = resyncs(rig.tick(T0 + sec(124)))
-    assert p.reason is FeedReason.BBO_MISMATCH
-    assert p.token_ids == (A,)
-
-
-def test_c9_min_resync_interval_120s_defers_second_resync(make_rig: Callable[..., Rig]) -> None:
-    cfg = MarketDataConfig(min_resync_interval=sec(120))
-    rig = make_rig(cfg=cfg)
-    last = _resync_a_at_61s(rig)
-    rig.at(T0 + sec(62))
-    rig.frame(book_frame(A))
-    rig.at(T0 + sec(63))
-    rig.frame(mismatch_delta(A))
-    for s in (124, 150, 181):
-        assert resyncs(rig.tick(T0 + sec(s))) == []
-    assert last + sec(120) == T0 + sec(181) + US
-    (p,) = resyncs(rig.tick(T0 + sec(181) + US))
-    assert p.reason is FeedReason.BBO_MISMATCH
-
-
-def test_c10_quiet_mismatched_token_is_caught_by_tick(make_rig: Callable[..., Rig]) -> None:
-    rig = make_rig()
-    rig.connect_with_snapshots()
-    rig.at(T0 + sec(1))
-    rig.frame(mismatch_delta(A))
-    assert resyncs(rig.tick(T0 + sec(61))) == []
-    (p,) = resyncs(rig.tick(T0 + sec(61) + US))
-    assert p.token_ids == (A,)
-    assert p.reason is FeedReason.BBO_MISMATCH
-
-
-def test_backstop_is_per_token(make_rig: Callable[..., Rig]) -> None:
-    rig = make_rig()
-    rig.connect_with_snapshots()
-    rig.at(T0 + sec(1))
-    rig.frame(mismatch_delta(A))
-    rig.at(T0 + sec(40))
-    rig.frame(mismatch_delta(B))
-    (p,) = resyncs(rig.tick(T0 + sec(61) + US))
-    assert p.token_ids == (A,)  # b's episode is only 21 s old
-    (q,) = resyncs(rig.tick(T0 + sec(100) + US))
-    assert q.token_ids == (B,)
-
-
-def test_backstop_after_resync_needs_a_new_episode(make_rig: Callable[..., Rig]) -> None:
-    rig = make_rig()
-    _resync_a_at_61s(rig)
-    rig.frame(book_frame(A))  # snapshot answers the resync
-    assert resyncs(rig.tick(T0 + sec(500))) == []
-
-
-# --- 11. drift_cases replay --------------------------------------------------------------
-
-
-def _ns_to_dt(ns: int) -> datetime:
-    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=ns // 1000)
-
-
-def _asset_ids(msgs: Iterable[Msg]) -> set[str]:
-    ids: set[str] = set()
-    for m in msgs:
-        asset_id = getattr(m, "asset_id", None)
-        if isinstance(asset_id, str):
-            ids.add(asset_id)
-        for entry in getattr(m, "entries", ()):
-            ids.add(entry.asset_id)
-    return ids
-
-
-def test_c11_drift_cases_replay_gives_no_drift_resyncs(make_rig: Callable[..., Rig]) -> None:
-    rows = lines("drift_cases.jsonl")
-    tokens: set[str] = set()
-    for r in rows:
-        if r["dir"] == "recv":
-            tokens |= _asset_ids(parse_frame(cast("str", r["data"])))
-    assert len(tokens) >= 10
-    rig = make_rig(tokens=tokens)
-    clock = rig.clock
-    assert isinstance(clock, FixedClock)
-    first = next(r for r in rows if r["dir"] == "recv")
-    clock.set(_ns_to_dt(int(first["recv_ns"])))
-    rig.connect()
-    for r in rows:
-        if r["dir"] != "recv":
-            continue
-        clock.set(_ns_to_dt(int(r["recv_ns"])))
-        rig.tick()
-        rig.frame(cast("str", r["data"]))
-    rig.tick()
-
-    drift = [
-        p
-        for p in resyncs(rig.events)
-        if p.reason in (FeedReason.BBO_MISMATCH, FeedReason.CROSSED_BOOK)
-    ]
-    assert drift == []  # README: 0 under the sentinel rule (the literal rule would give 2)
-    # The replay did check deltas: the real episodes of the README were seen.
-    assert rig.stats.bbo_mismatch_total + rig.stats.crossed_total >= 5
-    # The Toulouse tokens (sentinel artefact episodes) had deltas applied and checked.
-    for toulouse in (TOULOUSE_OVER, TOULOUSE_UNDER):
-        assert rig.checked_deltas(toulouse) > 0
-
-
 # --- 12. snapshot timeout ----------------------------------------------------------------
 
 
@@ -741,15 +512,15 @@ def test_c13_disconnect_then_reconnect_continues_local_seq(make_rig: Callable[..
     assert not rig.core.is_awaiting(A)
 
 
-def test_c13_delta_after_reconnect_before_snapshot_is_not_checked(
+def test_c13_delta_after_reconnect_before_snapshot_is_dropped(
     make_rig: Callable[..., Rig],
 ) -> None:
     rig = make_rig()
     rig.connect_with_snapshots()
     rig.take(rig.core.on_disconnected(FeedReason.ERROR, None))
     rig.connect("s0.c2")
-    rig.frame(mismatch_delta(A))
-    assert rig.stats.bbo_mismatch_total == 0
+    assert rig.frame(band_delta(A)).publish == ()
+    assert rig.core.is_awaiting(A)
 
 
 # --- 14. parse errors --------------------------------------------------------------------
@@ -881,9 +652,7 @@ def test_c15_snapshot_diff_levels_counted_and_book_replaced(
     # An identical snapshot adds nothing.
     rig.frame(new)
     assert rig.stats.snapshot_diff_levels == 3
-    # The model was replaced: a delta that matches the NEW book gives no mismatch.
     rig.frame(delta_frame(A, price="0.40", best_bid="0.49", best_ask="0.51"))
-    assert rig.stats.bbo_mismatch_total == 0
     # The diff is against the model with deltas applied: re-sending `new` drops the 0.40 bid.
     rig.frame(new)
     assert rig.stats.snapshot_diff_levels == 4
@@ -900,18 +669,12 @@ def test_c15_snapshot_after_resync_has_no_diff_base_noise(make_rig: Callable[...
 # --- 16. overflow ------------------------------------------------------------------------
 
 
-def test_c16_overflow_resyncs_every_token_ignoring_min_interval(
-    make_rig: Callable[..., Rig],
-) -> None:
+def test_c16_overflow_none_resyncs_every_token(make_rig: Callable[..., Rig]) -> None:
     rig = make_rig()
     rig.connect_with_snapshots()
-    _three_mismatches(rig)  # clock now T0+3s
-    rig.tick(T0 + sec(61) + US)  # a resyncs
     rig.at(T0 + sec(62))
-    actions = rig.take(rig.core.on_overflow())  # < min_resync_interval (30 s) later
+    actions = rig.take(rig.core.on_overflow(None))
     (p,) = resyncs(actions)
-    # The interim no-argument form (until M6) also re-requests the books of awaiting tokens:
-    # the queue clear may have dropped their replies.
     assert p.token_ids == tuple(sorted((A, B)))
     assert p.reason is FeedReason.BACKPRESSURE
     assert actions.send == (
@@ -928,7 +691,7 @@ def test_c16_overflow_twice_in_a_row_re_requests_awaiting_tokens_again(
 ) -> None:
     rig = make_rig()
     rig.connect_with_snapshots()
-    assert len(resyncs(rig.take(rig.core.on_overflow()))) == 1
+    assert len(resyncs(rig.take(rig.core.on_overflow(None)))) == 1
     second = rig.take(rig.core.on_overflow(None))  # both tokens now await their books
     (p,) = resyncs(second)
     assert p.token_ids == tuple(sorted((A, B)))
@@ -962,7 +725,7 @@ def test_c20_empty_scope_publishes_nothing(make_rig: Callable[..., Rig]) -> None
     rig.take(rig.core.remove_tokens({A, B}, FeedReason.LIFECYCLE))
     n = len(statuses(rig.events))
     for call in (
-        lambda: rig.core.on_overflow(),
+        lambda: rig.core.on_overflow(None),
         lambda: rig.core.on_tick(),
         lambda: rig.core.on_disconnected(FeedReason.SERVER_CLOSE, "1006"),
         lambda: rig.core.on_stop(),
@@ -976,7 +739,7 @@ def test_c20_empty_scope_stop_and_disconnect_each_alone(make_rig: Callable[..., 
     calls: list[Callable[[Rig], Actions]] = [
         lambda r: r.core.on_stop(),
         lambda r: r.core.on_disconnected(FeedReason.PING_TIMEOUT, None),
-        lambda r: r.core.on_overflow(),
+        lambda r: r.core.on_overflow(None),
     ]
     for call in calls:
         rig = make_rig()
@@ -998,7 +761,7 @@ def test_c20_partial_removal_reports_only_remaining(make_rig: Callable[..., Rig]
     rig = make_rig()
     rig.connect_with_snapshots()
     rig.take(rig.core.remove_tokens({A}, FeedReason.LIFECYCLE))
-    (p,) = resyncs(rig.take(rig.core.on_overflow()))
+    (p,) = resyncs(rig.take(rig.core.on_overflow(None)))
     assert p.token_ids == (B,)
 
 
@@ -1071,7 +834,7 @@ def test_feed_status_ts_comes_from_the_clock(make_rig: Callable[..., Rig]) -> No
     rig.connect()
     rig.frame(book_frame(A))  # an awaiting token is skipped by the overflow resync (BS9)
     rig.at(T0 + sec(9))
-    rig.take(rig.core.on_overflow())
+    rig.take(rig.core.on_overflow(None))
     stamps = [e.ts for e in rig.events if isinstance(e, FeedStatus)]
     assert stamps == [T0 + sec(5), T0 + sec(9)]
 
@@ -1085,8 +848,8 @@ def test_c18_gap_rule_on_a_scripted_sequence(make_rig: Callable[..., Rig]) -> No
     rig.frame(book_frame(A))
     rig.frame(band_delta(A, "7"))  # valid
     rig.at(T0 + sec(1))
-    rig.frame(mismatch_delta(A))  # out of band: not published, but opens a drift episode
-    rig.tick(T0 + sec(61) + US)  # resync a: gap opens
+    rig.frame(far_delta(A))  # out of band: not published
+    rig.take(rig.core.on_overflow(frozenset({A})))  # resync a: gap opens
     assert rig.frame(band_delta(A, "8")).publish == ()  # a is awaiting: dropped (BS8)
     rig.frame(book_frame(A))  # gap ends
     rig.frame(band_delta(A, "9"))  # valid again
@@ -1284,7 +1047,7 @@ def test_c24_frames_after_disconnect_are_ignored(make_rig: Callable[..., Rig]) -
     rig.connect_with_snapshots()
     rig.take(rig.core.on_disconnected(FeedReason.SERVER_CLOSE, None))
     n = len(rig.events)
-    actions = rig.frame(book_frame(A), band_delta(A), mismatch_delta(B))
+    actions = rig.frame(book_frame(A), band_delta(A), far_delta(B))
     assert (actions.send, actions.publish, actions.fatal) == ((), (), None)
     actions = rig.msgs(_malformed("book", (A,)))
     assert (actions.send, actions.publish, actions.fatal) == ((), (), None)
@@ -1310,7 +1073,7 @@ def test_c24_frames_after_stop_are_ignored(make_rig: Callable[..., Rig]) -> None
     rig = make_rig()
     rig.connect_with_snapshots()
     rig.take(rig.core.on_stop())
-    actions = rig.frame(match_delta(A))
+    actions = rig.frame(far_delta(A))
     assert (actions.send, actions.publish) == ((), ())
 
 
@@ -1359,5 +1122,46 @@ def test_c19_frames_by_type_counts_parsed_messages(make_rig: Callable[..., Rig])
     rig.connect()
     rig.frame(book_frame(A))
     rig.frame(book_frame(B))
-    rig.frame(match_delta(A))
+    rig.frame(far_delta(A))
     assert rig.stats.frames_by_type == {"book": 2, "price_change": 1}
+
+
+# --- M5b: overflow needs its argument; the drift path is gone (criteria 11, 15, 16) ---------
+
+
+def test_on_overflow_requires_tokens(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    rig.connect_with_snapshots()
+    overflow = cast("Callable[[], Actions]", rig.core.on_overflow)
+    with pytest.raises(TypeError):
+        overflow()
+
+
+def test_on_overflow_explicit_tokens_and_none_both_work(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    rig.connect_with_snapshots()
+    (p,) = resyncs(rig.take(rig.core.on_overflow(frozenset({A}))))
+    assert p.token_ids == (A,)
+    assert len(resyncs(rig.take(rig.core.on_overflow(None)))) == 1
+
+
+def test_no_drift_resync_from_ticks_or_far_deltas(make_rig: Callable[..., Rig]) -> None:
+    """A book that disagrees with the reported best for a long time no longer resyncs (BS20)."""
+    rig = make_rig()
+    rig.connect_with_snapshots()
+    for i in range(1, 200):
+        rig.at(T0 + sec(i))
+        rig.frame(delta_frame(A, price="0.40", best_bid="0.45"))
+        assert resyncs(rig.tick()) == []
+    assert rig.stats.resyncs_by_reason == {}
+
+
+def test_session_module_has_no_legacy_or_drift_names() -> None:
+    import polymake.marketdata.session as session_module
+
+    tree = ast.parse(Path(str(session_module.__file__)).read_text())
+    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    used |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    used |= {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
+    for name in ("BookSnapshot", "BookDelta", "DriftBackstop", "BBO_MISMATCH", "CROSSED_BOOK"):
+        assert name not in used, name

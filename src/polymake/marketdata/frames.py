@@ -10,6 +10,10 @@ object frame, and the element's exact substring for an element of an array frame
 Book-storage plan M4 adds the NEX sequence keys (F11): ``BookMsg`` and each
 ``PriceChangeEntry`` carry optional ``epoch`` (a JSON string) and ``seq`` (a JSON integer).
 Both are ``None`` when absent or null. Any other type makes the message ``Malformed``.
+
+The exchange ``hash`` key (on books and price-change entries) is not parsed: nothing used it
+after the legacy mapping went (book-storage BS23), and NEX sends it empty. Its value, of any
+type, is ignored.
 """
 
 from __future__ import annotations
@@ -73,7 +77,6 @@ class BookMsg(BaseModel):
     market: str
     asset_id: str
     timestamp_ms: TimestampMs | None
-    hash: str | None
     bids: tuple[Level, ...]
     asks: tuple[Level, ...]
     raw: str
@@ -90,7 +93,6 @@ class PriceChangeEntry(BaseModel):
     price: FrameDecimal
     size: FrameDecimal
     side: Side
-    hash: str | None
     best_bid: FrameDecimal | None
     best_ask: FrameDecimal | None
     epoch: str | None = None
@@ -430,7 +432,6 @@ def _book(obj: _Obj, raw: str) -> BookMsg:
         market=_str(obj, "market"),
         asset_id=_str(obj, "asset_id"),
         timestamp_ms=_timestamp_ms(obj),
-        hash=_opt_str(obj, "hash"),
         bids=_levels(obj, "bids"),
         asks=_levels(obj, "asks"),
         raw=raw,
@@ -446,7 +447,6 @@ def _price_change_entry(item: object) -> PriceChangeEntry:
         price=_req_decimal(entry, "price"),
         size=_req_decimal(entry, "size"),
         side=_side(entry.get("side")),
-        hash=_opt_str(entry, "hash"),
         best_bid=_opt_decimal(entry, "best_bid"),
         best_ask=_opt_decimal(entry, "best_ask"),
         epoch=_opt_str(entry, "epoch"),

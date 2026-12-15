@@ -1,8 +1,8 @@
 """M5a: the session core publishes band events (plan docs/plans/phase1-book-storage.md, M5).
 
 Covers M5 acceptance criteria 1 to 10 (criteria 18 to 20 live in ``test_connection.py``,
-``tests/integration/`` and ``tests/runner/``). The drift backstop and the legacy mapping stay in
-place until M5b, so nothing here depends on them.
+``tests/integration/`` and ``tests/runner/``). The OQ15 tests at the end are M5b (a late
+unsequenced book does not replace a sequenced one).
 
 Frames are NEX-shaped (F11): real fixture frames, or frames built here in the documented shape
 with ``epoch``/``seq``. ``nex_session.jsonl`` (F1) does not exist yet, so criterion 2 runs on a
@@ -1447,3 +1447,192 @@ def test_epoch_and_unsequenced_resyncs_are_stamped_after_the_frame() -> None:
         assert p.detail == detail
         status = next(e for e in rig.events if isinstance(e, FeedStatus) and e.payload is p)
         assert status.ts > T1
+
+
+# =============================================================================================
+# OQ15 (M5b): a late unsequenced book does not replace a sequenced one
+# =============================================================================================
+
+STALE = "stale_unsequenced_book"
+OTHER_BIDS = (("0.46", "999"), ("0.49", "888"))  # differs from A_BIDS inside the band
+OTHER_ASKS = (("0.51", "777"),)
+
+
+def test_oq15_identical_unsequenced_book_with_a_cursor_is_only_counted() -> None:
+    rig = section4()  # A and B hold cursor (P, 1000) and are not awaiting
+    before = len(rig.events)
+    actions = rig.frame(book_text(A, A_BIDS, A_ASKS), at=T1)
+    assert actions.publish == ()
+    assert len(rig.events) == before
+    assert counter(rig.stats, STALE) == 1
+    assert counter(rig.stats, "snapshot_unchanged") == 0
+    assert not rig.core.is_awaiting(A)
+    assert rig.resyncs() == []
+
+
+def test_oq15_identical_unsequenced_book_does_not_unset_the_cursor() -> None:
+    rig = section4()
+    rig.frame(book_text(A, A_BIDS, A_ASKS), at=T1)
+    # The cursor is still (P, 1000): an unsequenced entry is a SEQ_GAP (it would be applied
+    # if the book had unset the cursor).
+    rig.frame(
+        change_text(*pair(None, "BUY", "0.48", "251", a_bid="0.5", a_ask="0.52", epoch=None)),
+        at=T2,
+    )
+    (p,) = rig.resyncs()
+    assert (p.reason, p.detail) == (FeedReason.SEQ_GAP, "unsequenced")
+    assert A in p.token_ids
+
+
+def test_oq15_the_delta_after_a_dropped_book_applies_to_the_sequenced_book() -> None:
+    rig = section4()
+    rig.frame(book_text(A, A_BIDS, A_ASKS), at=T1)
+    actions = rig.frame(
+        change_text(*pair(1001, "BUY", "0.48", "250", a_bid="0.5", a_ask="0.52")), at=T2
+    )
+    assert rig.resyncs() == []
+    (delta,) = [e for e in actions.publish if isinstance(e, BandDelta)]
+    assert delta.payload.best_bid == D("0.5") and delta.payload.best_ask == D("0.52")
+    assert [(c.side, c.price, c.size) for c in delta.payload.changes] == [
+        (Side.BUY, D("0.48"), D("250"))
+    ]
+
+
+def test_oq15_is_counted_once_per_dropped_book() -> None:
+    rig = section4()
+    rig.frame(book_text(A, A_BIDS, A_ASKS), book_text(B, B_BIDS, B_ASKS), at=T1)
+    rig.frame(book_text(A, A_BIDS, A_ASKS), at=T2)
+    assert counter(rig.stats, STALE) == 3
+    assert rig.resyncs() == []
+
+
+# =============================================================================================
+# OQ16 (M5b review): a differing stale unsequenced book resyncs
+# =============================================================================================
+
+
+def test_oq16_differing_unsequenced_book_with_a_cursor_resyncs_that_token() -> None:
+    rig = section4()
+    actions = rig.frame(book_text(A, OTHER_BIDS, OTHER_ASKS), at=T1)
+    (p,) = rig.resyncs()
+    assert (p.reason, p.detail) == (FeedReason.SEQ_GAP, "stale_book_differs")
+    assert p.token_ids == (A,)
+    assert rig.core.is_awaiting(A) and not rig.core.is_awaiting(B)
+    assert [e for e in actions.publish if isinstance(e, BandSnapshot | BandDelta)] == []
+    assert counter(rig.stats, STALE) == 0
+    assert actions.send == (
+        *unsubscribe_frames([A], rig.cfg),
+        *subscribe_frames([A], rig.cfg),
+    )
+
+
+def test_oq16_the_reply_book_is_then_applied_and_the_cursor_is_unset() -> None:
+    rig = section4()
+    rig.frame(book_text(A, OTHER_BIDS, OTHER_ASKS), at=T1)
+    reply = rig.frame(book_text(A, OTHER_BIDS, OTHER_ASKS), at=T2)
+    (snap,) = [e for e in reply.publish if isinstance(e, BandSnapshot)]
+    assert snap.payload.bids == _levels(OTHER_BIDS) and snap.payload.exchange_seq is None
+    assert not rig.core.is_awaiting(A)
+    assert counter(rig.stats, STALE) == 0
+    # The cursor is unset: an unsequenced entry for A is not a gap.
+    rig.frame(
+        change_text(
+            entry(A, "BUY", "0.46", "5", seq=None, best_bid="0.49", best_ask="0.51", epoch=None)
+        ),
+        at=T3,
+    )
+    assert [p.detail for p in rig.resyncs()] == ["stale_book_differs"]
+
+
+def test_oq16_a_differing_book_without_a_cursor_does_not_resync() -> None:
+    rig = make_rig(records_book=a_only)
+    rig.connect(T0)
+    rig.frame(book_text(A, A_BIDS, A_ASKS), book_text(B, B_BIDS, B_ASKS), at=T0 + sec(1))
+    rig.frame(book_text(A, OTHER_BIDS, OTHER_ASKS), at=T1)
+    assert rig.resyncs() == []
+
+
+# =============================================================================================
+# OQ17 (M5b review): a sequenced book at the cursor that differs is counted
+# =============================================================================================
+
+
+def test_oq17_differing_book_at_the_cursor_seq_is_counted_and_still_replaces() -> None:
+    rig = section4()
+    actions = rig.frame(book_text(A, OTHER_BIDS, OTHER_ASKS, seq=1000, epoch=EP_P), at=T1)
+    assert rig.stats.book_mismatch_at_seq == 1
+    assert rig.resyncs() == []
+    (snap,) = [e for e in actions.publish if isinstance(e, BandSnapshot)]
+    assert snap.payload.bids == _levels(OTHER_BIDS) and snap.payload.exchange_seq == 1000
+    assert not rig.core.is_awaiting(A)
+
+
+def test_oq17_an_equal_book_at_the_cursor_seq_is_not_counted() -> None:
+    rig = section4()
+    rig.frame(book_text(A, A_BIDS, A_ASKS, seq=1000, epoch=EP_P), at=T1)
+    assert rig.stats.book_mismatch_at_seq == 0
+    assert rig.resyncs() == []
+
+
+def test_oq17_a_differing_book_at_another_seq_or_epoch_is_not_counted() -> None:
+    rig = section4()
+    rig.frame(book_text(A, OTHER_BIDS, OTHER_ASKS, seq=1010, epoch=EP_P), at=T1)
+    rig.frame(book_text(A, A_BIDS, A_ASKS, seq=1010, epoch=EP_Q), at=T2)
+    assert rig.stats.book_mismatch_at_seq == 0
+
+
+def test_oq17_a_differing_book_while_awaiting_is_not_counted() -> None:
+    rig = section4()
+    rig.overflow(frozenset({A}), T1)
+    rig.frame(book_text(A, OTHER_BIDS, OTHER_ASKS, seq=1000, epoch=EP_P), at=T2)
+    assert rig.stats.book_mismatch_at_seq == 0
+
+
+def test_oq15_a_book_while_awaiting_is_applied_as_before() -> None:
+    rig = section4()
+    rig.overflow(frozenset({A}), T1)
+    assert rig.core.is_awaiting(A)
+    actions = rig.frame(book_text(A, OTHER_BIDS, OTHER_ASKS), at=T2)
+    (snap,) = actions.publish
+    assert isinstance(snap, BandSnapshot)
+    assert snap.payload.exchange_seq is None
+    assert snap.payload.bids == _levels(OTHER_BIDS)
+    assert not rig.core.is_awaiting(A)
+    assert counter(rig.stats, STALE) == 0
+    # The unsequenced book unset the cursor: an unsequenced entry is applied, not a gap.
+    rig.frame(
+        change_text(
+            entry(A, "BUY", "0.46", "5", seq=None, best_bid="0.49", best_ask="0.51", epoch=None)
+        ),
+        at=T3,
+    )
+    assert [p for p in rig.resyncs() if p.detail == "unsequenced"] == []
+    assert counter(rig.stats, "unsequenced_entry") == 1
+
+
+def test_oq15_unsequenced_book_without_a_cursor_is_applied() -> None:
+    rig = make_rig(records_book=a_only)
+    rig.connect(T0)
+    rig.frame(book_text(A, A_BIDS, A_ASKS), book_text(B, B_BIDS, B_ASKS), at=T0 + sec(1))
+    actions = rig.frame(book_text(A, OTHER_BIDS, OTHER_ASKS), at=T1)  # no cursor, not awaiting
+    (snap,) = actions.publish
+    assert isinstance(snap, BandSnapshot) and snap.payload.bids == _levels(OTHER_BIDS)
+    assert counter(rig.stats, STALE) == 0
+
+
+def test_oq15_a_sequenced_book_with_a_cursor_still_replaces_the_book() -> None:
+    rig = section4()
+    actions = rig.frame(book_text(A, OTHER_BIDS, OTHER_ASKS, seq=1010, epoch=EP_P), at=T1)
+    (snap,) = actions.publish
+    assert isinstance(snap, BandSnapshot) and snap.payload.exchange_seq == 1010
+    assert counter(rig.stats, STALE) == 0
+
+
+def test_oq15_reconnect_clears_the_cursor_so_the_reply_is_applied() -> None:
+    rig = section4()
+    rig.disconnect(T1)
+    rig.connect(T2, conn="s0.c2")
+    actions = rig.frame(book_text(A, OTHER_BIDS, OTHER_ASKS), at=T3)
+    (snap,) = actions.publish
+    assert isinstance(snap, BandSnapshot) and snap.payload.bids == _levels(OTHER_BIDS)
+    assert counter(rig.stats, STALE) == 0

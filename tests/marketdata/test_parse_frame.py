@@ -115,7 +115,6 @@ def test_c3_first_book_fields() -> None:
     assert first.asset_id == src["asset_id"]
     assert first.timestamp_ms == int(src["timestamp"])
     assert isinstance(first.timestamp_ms, int)
-    assert first.hash == src["hash"]
     assert first.bids[0] == (Decimal("0.01"), Decimal("23677"))
     assert first.bids == tuple((Decimal(x["price"]), Decimal(x["size"])) for x in src["bids"])
     assert first.asks == tuple((Decimal(x["price"]), Decimal(x["size"])) for x in src["asks"])
@@ -139,7 +138,6 @@ def test_c4_price_change_two_entries() -> None:
     assert first.side is Side.BUY
     assert first.best_bid == Decimal("0.25")
     assert first.best_ask == Decimal("0.26")
-    assert first.hash == "939646e5794039990e432adb9278a2fed41d8e32"
     assert second.asset_id == h.PC_TOKEN_B
     assert second.side is Side.SELL
     assert second.price == Decimal("0.85")
@@ -382,7 +380,6 @@ FIXTURE_FILES = [
     "reconnect.jsonl",
     "midstream_subscribe.jsonl",
     "tick_size_change.jsonl",
-    "drift_cases.jsonl",
     "snapshot_check.jsonl",
     "custom_feature.jsonl",
     "game_nfl_car_tb_initial_dump.jsonl",
