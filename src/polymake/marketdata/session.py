@@ -1,7 +1,7 @@
 """Session core: one connection's tokens, books, sequence cursors and gaps (no I/O).
 
-Plans: docs/plans/phase1-marketdata.md step S10 (MD7, MD8, MD12, CF2, FS1 to FS5) and
-docs/plans/phase1-book-storage.md step M5 (BS6 to BS9, BS15, BS18, BS19, BS21; 2.5, CF21).
+Plans: docs/plans/phase1-marketdata.md step S10 (MD8, MD12, CF2, FS1 to FS5) and
+docs/plans/phase1-book-storage.md step M5 (BS6 to BS9, BS15, BS18 to BS21, OQ15; 2.5, CF21).
 
 Every method returns ``Actions``: frames to send and events to publish, in order. The runner
 (S11) carries them out. Pure apart from the injected clock and ``SeqCounter``.
@@ -9,8 +9,13 @@ Every method returns ``Actions``: frames to send and events to publish, in order
 - ``on_frame(msgs, *, received_at)`` maps each message with ``map_inputs``. Every event built
   from a frame has ``ts = received_at`` (BS6); ``FeedStatus`` events use the clock.
 - **Books.** A book replaces the token's full book (size-0 levels dropped), ends its awaiting
-  state and any drift episode, and sets its cursor to the book's ``(epoch, seq)``, or unsets it
-  for an unsequenced book (F11). A book-recorded token publishes a ``BandSnapshot`` of
+  state, and sets its cursor to the book's ``(epoch, seq)``, or unsets it for an unsequenced
+  book (F11). Except (OQ15, OQ16): an unsequenced book for a token that is not awaiting and
+  holds a cursor is a late cached subscribe reply. If it equals the full book it changes nothing
+  and counts ``stale_unsequenced_book``; if it differs, the token is resynced (``SEQ_GAP``,
+  detail ``"stale_book_differs"``) and the book is not applied. A sequenced book at the token's
+  cursor that differs from the full book counts ``book_mismatch_at_seq`` and is applied (OQ17;
+  not while awaiting). A book-recorded token publishes a ``BandSnapshot`` of
   ``restrict(book)`` when it was awaiting, when that band differs from its current band (after
   deltas), or when its last recorded snapshot is at least ``snapshot_record_interval`` old;
   otherwise ``snapshot_unchanged`` is counted (BS7).
@@ -36,15 +41,13 @@ Every method returns ``Actions``: frames to send and events to publish, in order
   ``a' = 1 - b``; sentinels mirror arithmetically); otherwise, or when an entry has no partner,
   it is a ``violation``. A ``seq`` already counted for the market (same epoch) is not counted
   again. Counted in ``stats.mirror`` by the class of ``neg_risk_of``.
-- **Drift backstop (MD7, kept until M5b).** After a token's applied entries, the full book is
-  checked against the last applied entry's best prices; mismatches are counted and fed to the
-  token's ``DriftBackstop`` but never resync on their own. ``on_tick`` resyncs tokens whose
-  backstop is due (at most once per ``min_resync_interval``) and tokens that waited
-  ``snapshot_timeout`` for a snapshot (up to ``max_snapshot_retries``; the exhaustion ERROR is
-  logged once per token per connection).
+- **Ticks.** ``on_tick`` resyncs tokens that waited ``snapshot_timeout`` for a snapshot (up to
+  ``max_snapshot_retries``; the exhaustion ERROR is logged once per token per connection). The
+  full book is never checked against the exchange's best prices (the drift backstop was
+  deleted, BS20); the sequence gate replaces it.
 - **Overflow (BS9).** ``on_overflow(tokens)`` resyncs the named tokens that are not awaiting.
-  Interim until M6: ``None`` (or no argument, until M5b) re-requests every token, awaiting ones
-  included, because the reader's queue clear may have dropped their book replies.
+  Interim until M6: ``None`` re-requests every token, awaiting ones included, because the
+  reader's queue clear may have dropped their book replies.
 - A resync status raised by a frame (``SEQ_GAP``, ``PARSE_ERROR``) has ``ts`` strictly after
   that frame's ``received_at`` (``max(clock.now(), received_at + 1 us)``), so a CF21 replay
   merged by ``ts`` orders it after the frame's band events.
@@ -52,7 +55,7 @@ Every method returns ``Actions``: frames to send and events to publish, in order
   clean snapshot; a ``price_change`` error on an awaiting token is ignored. Past
   ``max_snapshot_retries`` the core returns ``Actions(fatal=...)`` from then on (MD12).
 - While disconnected every token counts as awaiting and frames are ignored; ``on_connected``
-  starts every token afresh (new book, cursor, backstop, retry and parse-error counts). A resync
+  starts every token afresh (new book, cursor, retry and parse-error counts). A resync
   unsets the token's cursor. ``local_seq`` is never reset (CF2).
 - ``stats.resyncs_by_reason`` counts once per ``RESYNC_REQUESTED`` event, not per token;
   ``stats.frames_by_type`` counts every parsed message by its exchange ``event_type`` (S11 c19).
@@ -88,16 +91,7 @@ from polymake.events.book import (
     SideLevel,
 )
 from polymake.events.primitives import to_micros
-from polymake.marketdata.book import (
-    Crossed,
-    DriftBackstop,
-    Mismatch,
-    TokenBook,
-    band_step,
-    check,
-    diff_levels,
-    restrict,
-)
+from polymake.marketdata.book import TokenBook, band_step, diff_levels, restrict
 from polymake.marketdata.config import MarketDataConfig
 from polymake.marketdata.frames import (
     BestBidAskMsg,
@@ -130,6 +124,7 @@ __all__ = [
     "DROP_DUPLICATE_ENTRY",
     "DROP_OUT_OF_BAND",
     "DROP_SNAPSHOT_UNCHANGED",
+    "DROP_STALE_UNSEQUENCED_BOOK",
     "DROP_UNSEQUENCED_ENTRY",
     "Actions",
     "SessionCore",
@@ -149,6 +144,9 @@ DROP_DUPLICATE_ENTRY: Final = "duplicate_entry"
 """An entry at or below the cursor in the cursor's epoch (BS18)."""
 DROP_UNSEQUENCED_ENTRY: Final = "unsequenced_entry"
 """An unsequenced entry applied while the token has no cursor (BS19); counted, not dropped."""
+DROP_STALE_UNSEQUENCED_BOOK: Final = "stale_unsequenced_book"
+"""An unsequenced book equal to the full book of a token that is not awaiting and holds a
+cursor (OQ15): ignored. A differing one resyncs the token instead (OQ16)."""
 
 _BOOK_EVENT_TYPES = frozenset({"book", "price_change"})
 """``Malformed`` messages of these types resync their asset ids (S10 parse errors)."""
@@ -183,14 +181,12 @@ class Actions:
 @dataclass(slots=True)
 class _Token:
     book: TokenBook
-    backstop: DriftBackstop
     awaiting_since: datetime | None = None
     """``None`` once a snapshot arrived on the current connection."""
     retries: int = 0
     """Snapshot-timeout resyncs since the last snapshot; ``max + 1`` means exhausted."""
     parse_errors: int = 0
     """Consecutive parse errors since the last clean snapshot (MD12)."""
-    last_resync: datetime | None = None
     cursor: Cursor | None = None
     """The exchange cursor (BS18); ``None`` is the reset cursor ``("", 0)``."""
     recorded_at: datetime | None = None
@@ -203,6 +199,8 @@ class _Gate(Enum):
     GAP = "gap"
     EPOCH = "epoch"
     UNSEQUENCED = "unsequenced"
+    STALE_BOOK_DIFFERS = "stale_book_differs"
+    """Not an entry outcome: an unsequenced book differing from a sequenced token's (OQ16)."""
 
 
 def _bump(counts: dict[str, int], key: str, n: int = 1) -> None:
@@ -363,13 +361,13 @@ class SessionCore:
     def on_stop(self) -> Actions:
         return self.on_disconnected(FeedReason.SHUTDOWN, None)
 
-    def on_overflow(self, tokens: frozenset[str] | None = None) -> Actions:
-        """Resync after inbound backpressure, ignoring ``min_resync_interval``.
+    def on_overflow(self, tokens: frozenset[str] | None) -> Actions:
+        """Resync after inbound backpressure.
 
         - ``tokens`` given (BS9): the named tokens of this core that are not awaiting.
         - ``None`` (interim, until M6 names the dropped frames' tokens): every token of this
           core, awaiting ones included, because the reader's queue clear may have dropped their
-          book replies. The default keeps the no-argument call working until M5b.
+          book replies.
         """
         if tokens is None:
             targets = self._own_sorted(self._tokens)
@@ -454,29 +452,48 @@ class SessionCore:
         gaps: dict[_Gate, list[str]],
     ) -> tuple[EventBase, ...]:
         if isinstance(item, BookInput):
-            return self._apply_book(item, bad, received_at)
+            return self._apply_book(item, bad, received_at, gaps)
         return self._apply_changes(item, received_at, gaps)
 
     def _apply_book(
-        self, book: BookInput, bad: Collection[str], received_at: datetime
+        self,
+        book: BookInput,
+        bad: Collection[str],
+        received_at: datetime,
+        gaps: dict[_Gate, list[str]],
     ) -> tuple[EventBase, ...]:
-        """Replace the full book, set the cursor, and record it by BS7 (P5)."""
+        """Replace the full book, set the cursor, and record it by BS7 (P5).
+
+        A token that is not awaiting and holds a cursor gets two checks against its full book:
+        an unsequenced book (a late cached subscribe reply) is ignored and counted if equal
+        (OQ15) or resyncs the token if it differs (OQ16); a sequenced book at the cursor that
+        differs counts ``book_mismatch_at_seq`` and is still applied (OQ17).
+        """
         token = book.token_id
         state = self._tokens[token]
+        seq = _sequence(book.epoch, book.seq)
+        awaiting = state.awaiting_since is not None
+        diff = diff_levels(state.book, book.bids, book.asks)
+        differs = isinstance(diff, int) and diff > 0
+        if not awaiting and state.cursor is not None:
+            if seq is None:
+                if differs:
+                    gaps.setdefault(_Gate.STALE_BOOK_DIFFERS, []).append(token)
+                else:
+                    _bump(self._stats.dropped_by_reason, DROP_STALE_UNSEQUENCED_BOOK)
+                return ()
+            if seq == state.cursor and differs:
+                self._stats.book_mismatch_at_seq += 1
         width = self._cfg.band_width
         records = self._records_book(token)
-        awaiting = state.awaiting_since is not None
         before = restrict(state.book, width) if records and state.book.has_base else None
-        diff = diff_levels(state.book, book.bids, book.asks)
         if isinstance(diff, int):
             self._stats.snapshot_diff_levels += diff
         state.book.apply_snapshot(book.bids, book.asks)  # size-0 levels are dropped
-        state.backstop.on_snapshot(received_at)
         state.awaiting_since = None
         state.retries = 0
         if token not in bad:
             state.parse_errors = 0
-        seq = _sequence(book.epoch, book.seq)
         state.cursor = seq
         if not records:
             _bump(self._stats.dropped_by_reason, DROP_BOOK_NOT_RECORDED)
@@ -551,7 +568,6 @@ class SessionCore:
             step = None
             state.book.apply_side_levels(levels)
             _bump(self._stats.dropped_by_reason, DROP_BOOK_NOT_RECORDED)
-        self._observe_drift(state, token, last, received_at)
         if step is None or not step.changes:
             return ()
         seq = _sequence(last.epoch, last.seq)
@@ -569,19 +585,6 @@ class SessionCore:
             entered=step.entered,
         )
         return (BandDelta.create(received_at, payload),)
-
-    def _observe_drift(
-        self, state: _Token, token: str, last: ChangeEntry, received_at: datetime
-    ) -> None:
-        """MD7 on the full book (kept until M5b): never resyncs on its own."""
-        result = check(state.book, last.best_bid, last.best_ask)
-        state.backstop.observe(result, received_at)
-        if isinstance(result, Mismatch):
-            self._stats.bbo_mismatch_total += 1
-            _bump(self._stats.bbo_mismatch_by_token, token)
-        elif isinstance(result, Crossed):
-            self._stats.crossed_total += 1
-            _bump(self._stats.crossed_by_token, token)
 
     def _check_mirror(self, inputs: Sequence[Input]) -> None:
         """BS21 over one ``price_change`` message's mapped inputs, before the sequence gate.
@@ -653,30 +656,22 @@ class SessionCore:
         return Actions(send=tuple(send), publish=tuple(publish))
 
     def _tick_reason(self, token: str, state: _Token, now: datetime) -> FeedReason | None:
-        if state.awaiting_since is not None:
-            if now - state.awaiting_since < self._cfg.snapshot_timeout:
-                return None
-            if state.retries < self._cfg.max_snapshot_retries:
-                state.retries += 1
-                return FeedReason.SNAPSHOT_TIMEOUT
-            if state.retries == self._cfg.max_snapshot_retries:
-                state.retries += 1
-                self._stats.snapshot_retries_exhausted += 1
-                _log.error(
-                    "shard %d: token %s got no snapshot after %d retries; in a gap until reconnect",
-                    self.shard_id,
-                    token,
-                    self._cfg.max_snapshot_retries,
-                )
+        """``SNAPSHOT_TIMEOUT`` for a token that waited too long for its book, else ``None``."""
+        if state.awaiting_since is None or now - state.awaiting_since < self._cfg.snapshot_timeout:
             return None
-        if not state.backstop.due(now):
-            return None
-        last = state.last_resync
-        if last is not None and now - last < self._cfg.min_resync_interval:
-            return None
-        if state.backstop.last_kind is Crossed:
-            return FeedReason.CROSSED_BOOK
-        return FeedReason.BBO_MISMATCH
+        if state.retries < self._cfg.max_snapshot_retries:
+            state.retries += 1
+            return FeedReason.SNAPSHOT_TIMEOUT
+        if state.retries == self._cfg.max_snapshot_retries:
+            state.retries += 1
+            self._stats.snapshot_retries_exhausted += 1
+            _log.error(
+                "shard %d: token %s got no snapshot after %d retries; in a gap until reconnect",
+                self.shard_id,
+                token,
+                self._cfg.max_snapshot_retries,
+            )
+        return None
 
     # --- helpers ----------------------------------------------------------------------------
 
@@ -693,9 +688,7 @@ class SessionCore:
         for token in tokens:
             state = self._tokens[token]
             state.awaiting_since = now
-            state.last_resync = now
             state.cursor = None
-            state.backstop.clear()
         _bump(self._stats.resyncs_by_reason, reason.value)
         return Actions(
             # Unsubscribe + subscribe per asset is the documented resync (RQ-B5).
@@ -714,11 +707,7 @@ class SessionCore:
         return sorted(t for t in set(tokens) if t in self._tokens)
 
     def _fresh(self, awaiting_since: datetime | None = None) -> _Token:
-        return _Token(
-            book=TokenBook(),
-            backstop=DriftBackstop(self._cfg.drift_backstop),
-            awaiting_since=awaiting_since,
-        )
+        return _Token(book=TokenBook(), awaiting_since=awaiting_since)
 
     def _status(
         self,

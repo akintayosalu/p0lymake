@@ -63,10 +63,6 @@ class MarketDataConfig(BaseModel):
     snapshot_timeout: timedelta = timedelta(seconds=60)
     """W-FIRSTBOOK."""
     max_snapshot_retries: int = Field(default=3, ge=0)
-    drift_backstop: timedelta = timedelta(seconds=60)
-    """MD7: resync only after a mismatch lasts this long with no snapshot arriving."""
-    min_resync_interval: timedelta = timedelta(seconds=30)
-    """MD7: per-token minimum gap between resyncs."""
     inbound_queue_max: int = Field(default=10_000, ge=1)
     """MD8: frames per connection."""
     market_types: frozenset[str] = Field(default=frozenset({"moneyline"}), min_length=1)
@@ -107,10 +103,6 @@ def _config_problems(c: MarketDataConfig) -> list[str]:
         problems.append("max_tokens_per_frame must not exceed max_tokens_per_connection")
     if c.snapshot_timeout < MIN_SNAPSHOT_TIMEOUT:
         problems.append(f"snapshot_timeout must be >= {MIN_SNAPSHOT_TIMEOUT}")
-    if c.drift_backstop <= zero:
-        problems.append("drift_backstop must be > 0")
-    if c.min_resync_interval <= zero:
-        problems.append("min_resync_interval must be > 0")
     if c.snapshot_record_interval <= zero:
         problems.append("snapshot_record_interval must be > 0")
     return problems

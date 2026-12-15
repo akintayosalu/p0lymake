@@ -86,8 +86,6 @@ def test_c1_enum_values() -> None:
         "ERROR": "error",
         "PING_TIMEOUT": "ping_timeout",
         "SHUTDOWN": "shutdown",
-        "BBO_MISMATCH": "bbo_mismatch",
-        "CROSSED_BOOK": "crossed_book",
         "PARSE_ERROR": "parse_error",
         "BACKPRESSURE": "backpressure",
         "SNAPSHOT_TIMEOUT": "snapshot_timeout",
@@ -229,7 +227,7 @@ def test_c6_fs5_named_examples() -> None:
     with pytest.raises(ValidationError):
         _scoped(K.RESYNC_REQUESTED, R.SERVER_CLOSE)
     with pytest.raises(ValidationError):
-        _scoped(K.UNSUBSCRIBED, R.BBO_MISMATCH)
+        _scoped(K.UNSUBSCRIBED, R.SEQ_GAP)
     assert _scoped(K.RESYNC_REQUESTED, R.BACKPRESSURE).payload.reason is R.BACKPRESSURE
     with pytest.raises(ValidationError):
         _status(K.STOPPED, reason=R.ERROR)
@@ -237,8 +235,6 @@ def test_c6_fs5_named_examples() -> None:
 
 _DISCONNECT_REASONS = {R.SERVER_CLOSE, R.CLIENT_CLOSE, R.ERROR, R.PING_TIMEOUT, R.SHUTDOWN}
 _RESYNC_REASONS = {
-    R.BBO_MISMATCH,
-    R.CROSSED_BOOK,
     R.PARSE_ERROR,
     R.BACKPRESSURE,
     R.SNAPSHOT_TIMEOUT,
@@ -254,6 +250,17 @@ _ALLOWED: dict[FeedStatusKind, set[FeedReason | None]] = {
     K.DISCONNECTED: set(_DISCONNECT_REASONS),
     K.STOPPED: {None, R.SHUTDOWN},
 }
+
+
+def test_m5b_drift_reasons_are_gone_and_seq_gap_still_builds() -> None:
+    assert not [r for r in R if r.value in ("bbo_mismatch", "crossed_book")]
+    assert not hasattr(R, "BBO_MISMATCH")
+    assert not hasattr(R, "CROSSED_BOOK")
+    with pytest.raises(ValueError):
+        R("bbo_mismatch")
+    with pytest.raises(ValueError):
+        R("crossed_book")
+    assert _scoped(K.RESYNC_REQUESTED, R.SEQ_GAP).payload.reason is R.SEQ_GAP
 
 
 def test_c6_reason_groups_partition_all_reasons() -> None:

@@ -45,12 +45,9 @@ from polymake.marketdata.frames import (
 from polymake.marketdata.mapping import (
     BookInput,
     ChangeInput,
-    SeqCounter,
     map_inputs,
-    map_message,
 )
 
-from ..conftest import FixedClock
 from . import ws_helpers as h
 
 A, B = h.PC_TOKEN_A, h.PC_TOKEN_B
@@ -475,17 +472,6 @@ def test_repeating_a_book_gives_equal_inputs_and_no_hidden_counter() -> None:
     first = _books(_map(msg, (h.GAME_TOKEN_1,)))
     second = _books(_map(msg, (h.GAME_TOKEN_1,)))
     assert first == second
-
-
-def test_legacy_map_message_still_works_on_nex_shaped_frames() -> None:
-    clock = FixedClock()
-    counter = SeqCounter()
-    _map(_one(json.dumps(nex_price_change(1005))))
-    legacy = map_message(
-        _one(json.dumps(nex_price_change(1005))), subscribed=BOTH, seq=counter, clock=clock
-    )
-    assert len(legacy.events) == 2  # legacy path still works on NEX-shaped frames
-    assert counter.peek(A) == 2
 
 
 # --- real fixture frames, old engine and synthetic NEX over the same session -------------------

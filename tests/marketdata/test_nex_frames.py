@@ -58,15 +58,12 @@ def nex_book(seq: int | None = None, epoch: str | None = None) -> dict[str, Any]
 
 
 def test_frame_types_construct_without_epoch_and_seq() -> None:
-    book = BookMsg(
-        market="0xm", asset_id="t", timestamp_ms=1, hash=None, bids=(), asks=(), raw="{}"
-    )
+    book = BookMsg(market="0xm", asset_id="t", timestamp_ms=1, bids=(), asks=(), raw="{}")
     entry = PriceChangeEntry(
         asset_id="t",
         price=Decimal("0.5"),
         size=Decimal("1"),
         side=Side.BUY,
-        hash=None,
         best_bid=None,
         best_ask=None,
     )
@@ -81,7 +78,6 @@ def test_frame_types_accept_epoch_and_seq() -> None:
         market="0xm",
         asset_id="t",
         timestamp_ms=1,
-        hash=None,
         bids=(),
         asks=(),
         raw="{}",
@@ -115,12 +111,23 @@ def test_parse_old_engine_frames_have_no_epoch_or_seq() -> None:
 
 
 def test_parse_empty_hash_still_parses() -> None:
-    """NEX sends ``"hash": ""`` from 2026-12-29 (F11)."""
+    """NEX sends ``"hash": ""`` from 2026-12-29 (F11); the field is ignored (BS23)."""
     frame = nex_price_change(5)
     for entry in frame["price_changes"]:
         entry["hash"] = ""
     msg = _one(json.dumps(frame))
     assert isinstance(msg, PriceChangeMsg)
+    assert all(not hasattr(e, "hash") for e in msg.entries)
+
+
+def test_parse_book_with_empty_hash_still_parses_and_has_no_hash_field() -> None:
+    frame = nex_book(seq=4, epoch=EPOCH1)
+    frame["hash"] = ""
+    msg = _one(json.dumps(frame))
+    assert isinstance(msg, BookMsg)
+    assert not hasattr(msg, "hash")
+    assert "hash" not in BookMsg.model_fields
+    assert "hash" not in PriceChangeEntry.model_fields
 
 
 @pytest.mark.parametrize("bad_seq", ["x", "12", 1.5, [1], {"n": 1}, -1, True])

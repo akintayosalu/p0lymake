@@ -4,9 +4,12 @@ Plan: docs/plans/phase1-marketdata.md section 2.4. Plain mutable counters owned 
 service and exposed read-only; the first-run measurement reads them (CF14).
 
 Band counters (book-storage plan M5): ``dropped_by_reason`` gains ``out_of_band``,
-``awaiting_delta``, ``snapshot_unchanged``, ``book_not_recorded``, ``duplicate_entry`` and
-``unsequenced_entry`` (the runner reports them per hour), ``resyncs_by_reason`` gains
-``seq_gap``, and ``mirror`` holds the live mirror check (BS21) by ``neg_risk`` class.
+``awaiting_delta``, ``snapshot_unchanged``, ``book_not_recorded``, ``duplicate_entry``,
+``unsequenced_entry`` and ``stale_unsequenced_book`` (an unsequenced book equal to the full book
+of a token that holds a cursor, OQ15; the runner reports them per hour), ``resyncs_by_reason``
+gains ``seq_gap``, and ``mirror`` holds the live mirror check (BS21) by ``neg_risk`` class.
+``book_mismatch_at_seq`` counts sequenced books at the token's cursor that differ from its full
+book (OQ17), a live health signal. The drift counters were deleted with the drift check (BS20).
 """
 
 from __future__ import annotations
@@ -33,14 +36,13 @@ class MarketDataStats:
     """Events published, by event type."""
     dropped_by_reason: dict[str, int] = field(default_factory=dict[str, int])
     """Dropped messages, by reason (MD5 types, parse errors, ...)."""
-    bbo_mismatch_by_token: dict[str, int] = field(default_factory=dict[str, int])
-    bbo_mismatch_total: int = 0
-    crossed_by_token: dict[str, int] = field(default_factory=dict[str, int])
-    crossed_total: int = 0
     resyncs_by_reason: dict[str, int] = field(default_factory=dict[str, int])
     reconnects: int = 0
     inbound_overflows: int = 0
     snapshot_diff_levels: int = 0
+    book_mismatch_at_seq: int = 0
+    """Sequenced books at the token's cursor ``(epoch, seq)`` that differ from its full book
+    (OQ17). The book still replaces the full book; not counted while awaiting."""
     unassigned_tokens: int = 0
     snapshot_retries_exhausted: int = 0
     """Tokens that hit ``max_snapshot_retries`` without a snapshot (S10)."""

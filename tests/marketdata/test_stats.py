@@ -16,10 +16,6 @@ EXPECTED_FIELDS = {
     "frames_by_type",
     "events_by_type",
     "dropped_by_reason",
-    "bbo_mismatch_by_token",
-    "bbo_mismatch_total",
-    "crossed_by_token",
-    "crossed_total",
     "resyncs_by_reason",
     "reconnects",
     "inbound_overflows",
@@ -27,6 +23,7 @@ EXPECTED_FIELDS = {
     "unassigned_tokens",
     "snapshot_retries_exhausted",
     "mirror",
+    "book_mismatch_at_seq",
 }
 
 
@@ -49,6 +46,14 @@ def test_counter_field_set_is_pinned() -> None:
     assert {f.name for f in dataclasses.fields(MarketDataStats)} == EXPECTED_FIELDS
 
 
+def test_no_drift_counter_fields() -> None:
+    names = {f.name for f in dataclasses.fields(MarketDataStats)}
+    assert not [n for n in names if n.startswith(("bbo_mismatch", "crossed_"))]
+    stats = MarketDataStats(started_at=T0)
+    assert not hasattr(stats, "bbo_mismatch_total")
+    assert not hasattr(stats, "crossed_total")
+
+
 def test_counters_start_at_zero_and_maps_are_independent() -> None:
     a = MarketDataStats(started_at=T0)
     b = MarketDataStats(started_at=T0)
@@ -57,8 +62,7 @@ def test_counters_start_at_zero_and_maps_are_independent() -> None:
     assert a.inbound_overflows == 0
     assert a.snapshot_diff_levels == 0
     assert a.unassigned_tokens == 0
-    assert a.bbo_mismatch_total == 0
-    assert a.crossed_total == 0
+    assert a.book_mismatch_at_seq == 0
     assert a.frames_by_type == {}
     a.frames_by_type["book"] = 1
     a.snapshot_retries_exhausted += 1

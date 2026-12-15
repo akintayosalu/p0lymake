@@ -39,8 +39,6 @@ def test_criterion_1_defaults_table_field_by_field() -> None:
     assert c.max_frame_bytes == 16 * 1024 * 1024
     assert c.snapshot_timeout == 60 * S
     assert c.max_snapshot_retries == 3
-    assert c.drift_backstop == 60 * S
-    assert c.min_resync_interval == 30 * S
     assert c.inbound_queue_max == 10_000
 
 
@@ -70,8 +68,6 @@ def test_criterion_1_exact_field_set_has_no_removed_or_fixed_behaviour_fields() 
         "max_frame_bytes",
         "snapshot_timeout",
         "max_snapshot_retries",
-        "drift_backstop",
-        "min_resync_interval",
         "inbound_queue_max",
         "market_types",
         "band_width",
@@ -84,6 +80,8 @@ def test_criterion_1_exact_field_set_has_no_removed_or_fixed_behaviour_fields() 
         "periodic_resync_interval",
         "drift_mismatch_deltas",
         "drift_mismatch_window",
+        "drift_backstop",
+        "min_resync_interval",
         "record_raw_frames",
     ):
         assert removed not in fields
@@ -92,6 +90,8 @@ def test_criterion_1_exact_field_set_has_no_removed_or_fixed_behaviour_fields() 
 def test_criterion_1_unknown_field_rejected() -> None:
     _bad(periodic_resync_interval="PT5M")
     _bad(drift_mismatch_deltas=3)
+    _bad(drift_backstop="PT60S")
+    _bad(min_resync_interval="PT30S")
     _bad(custom_feature_enabled=False)
     _bad(record_raw_frames=True)
 
@@ -160,16 +160,11 @@ def test_criterion_5_snapshot_timeout_below_31s_rejected() -> None:
     assert MarketDataConfig.model_validate({"snapshot_timeout": "PT31S"}).snapshot_timeout == 31 * S
 
 
-@pytest.mark.parametrize("field", ["drift_backstop", "min_resync_interval"])
-@pytest.mark.parametrize("value", ["PT0S", "-PT1S"])
-def test_criterion_6_non_positive_rejected(field: str, value: str) -> None:
-    _bad(**{field: value})
-
-
-@pytest.mark.parametrize("field", ["drift_backstop", "min_resync_interval"])
-def test_criterion_6_positive_accepted(field: str) -> None:
-    c = MarketDataConfig.model_validate({field: "PT1S"})
-    assert getattr(c, field) == S
+def test_m5b_drift_settings_are_gone() -> None:
+    for name in ("drift_backstop", "min_resync_interval"):
+        assert name not in MarketDataConfig.model_fields
+        _bad(**{name: "PT1S"})
+        _bad(**{name: "PT0S"})
 
 
 @pytest.mark.parametrize("value", [list[str](), frozenset[str]()])
@@ -220,16 +215,12 @@ def test_criterion_8_model_validate_plain_dict_with_iso_durations() -> None:
         {
             "ping_interval": "PT5S",
             "pong_timeout": "PT20S",
-            "drift_backstop": "PT60S",
-            "min_resync_interval": "PT45S",
             "backoff_reset_after": "PT2M",
             "snapshot_timeout": "PT1M",
         }
     )
     assert c.ping_interval == 5 * S
     assert c.pong_timeout == 20 * S
-    assert c.drift_backstop == 60 * S
-    assert c.min_resync_interval == 45 * S
     assert c.backoff_reset_after == 120 * S
 
 

@@ -56,8 +56,6 @@ class FeedReason(StrEnum):
     PING_TIMEOUT = "ping_timeout"
     SHUTDOWN = "shutdown"
     # RESYNC_REQUESTED
-    BBO_MISMATCH = "bbo_mismatch"
-    CROSSED_BOOK = "crossed_book"
     PARSE_ERROR = "parse_error"
     BACKPRESSURE = "backpressure"
     SNAPSHOT_TIMEOUT = "snapshot_timeout"
@@ -79,8 +77,6 @@ _ALLOWED_REASONS: dict[FeedStatusKind, frozenset[FeedReason]] = {
     FeedStatusKind.SUBSCRIBED: frozenset(),
     FeedStatusKind.RESYNC_REQUESTED: frozenset(
         {
-            FeedReason.BBO_MISMATCH,
-            FeedReason.CROSSED_BOOK,
             FeedReason.PARSE_ERROR,
             FeedReason.BACKPRESSURE,
             FeedReason.SNAPSHOT_TIMEOUT,

@@ -46,7 +46,6 @@ PLANNED_FILES = {
     "reconnect.jsonl",
     "midstream_subscribe.jsonl",
     "tick_size_change.jsonl",
-    "drift_cases.jsonl",
     "snapshot_check.jsonl",
     "custom_feature.jsonl",
     "game_nfl_car_tb_initial_dump.jsonl",
@@ -466,7 +465,6 @@ def test_chosen_markets_appear_in_their_files() -> None:
         "reconnect.jsonl",
         "midstream_subscribe.jsonl",
         "tick_size_change.jsonl",
-        "drift_cases.jsonl",
         "snapshot_check.jsonl",
         "game_nfl_car_tb_initial_dump.jsonl",
     } <= seen_files
@@ -501,7 +499,6 @@ def test_s2_facts_carry_measured_numbers() -> None:
         assert re.search(r"\d", facts[fid][1]), fid
         assert len(facts[fid][1]) > 80, fid
     assert "60 s" in facts["W-DRIFT"][1]
-    assert "drift_backstop" in facts["W-DRIFT"][1]
 
 
 # ------------------------------------------- 4. session_nba_ml (criterion 4)
@@ -703,66 +700,6 @@ def test_ticks_come_in_identical_pairs() -> None:
         assert 0 <= int(pair[1]["timestamp"]) - int(pair[0]["timestamp"]) <= 20
 
 
-# ------------------------------------------- drift_cases
-
-
-def test_drift_cases_under_the_empty_side_rule_are_real_mismatches_ended_by_a_match() -> None:
-    episodes, _, entries, matched = fold("drift_cases.jsonl", empty_sides=True)
-    assert len(episodes) >= 3
-    assert entries > matched
-    for ep in episodes:
-        assert ep.end_kind == "match"
-        assert ep.end is not None
-        assert ep.duration_ms < Decimal(60_000)
-        assert ep.duration_ms >= 0
-
-
-def test_drift_cases_include_the_reports_buy_0_24_x_60() -> None:
-    episodes, _, _, _ = fold("drift_cases.jsonl", empty_sides=True)
-    hits = [e for e in episodes if e.trigger == ("BUY", "0.24", "60")]
-    assert len(hits) == 1
-    assert hits[0].ours == (Decimal("0.25"), Decimal("0.26"))
-    assert hits[0].theirs == ("0.24", "0.26")
-    assert hits[0].end_kind == "match"
-
-
-def test_drift_cases_have_a_crossed_local_book() -> None:
-    episodes, _, _, _ = fold("drift_cases.jsonl", empty_sides=True)
-    assert any(e.crossed for e in episodes)
-
-
-def test_drift_cases_under_the_literal_rule_end_by_snapshot_and_exceed_60_s() -> None:
-    """The plan's literal rule counts the exchange's "0"/"1" empty sides as mismatches."""
-    literal, _, _, _ = fold("drift_cases.jsonl", empty_sides=False)
-    real, _, _, _ = fold("drift_cases.jsonl", empty_sides=True)
-    assert len(literal) > len(real)
-    ended_by_snapshot = [e for e in literal if e.end_kind == "snapshot"]
-    assert ended_by_snapshot
-    long_ones = [e for e in ended_by_snapshot if e.duration_ms > Decimal(60_000)]
-    assert long_ones
-    for ep in ended_by_snapshot:
-        # every artefact episode starts on an empty local side
-        bid, ask = ep.ours
-        assert (bid is None and ep.theirs[0] == "0") or (ask is None and ep.theirs[1] == "1")
-
-
-def test_drift_episodes_have_no_snapshot_inside_them() -> None:
-    """An episode that ends at index j had no snapshot before j (snapshots end episodes)."""
-    recs = records("drift_cases.jsonl")
-    literal, _, _, _ = fold("drift_cases.jsonl", empty_sides=False)
-    for ep in literal:
-        end = ep.end if ep.end is not None else len(recs)
-        for i in range(ep.start + 1, end):
-            rec = recs[i]
-            if rec["dir"] != "recv" or rec["data"] == "PONG":
-                continue
-            obj = parsed(rec)
-            if isinstance(obj, list):
-                assert all(e["asset_id"] != ep.token for e in cast("list[Rec]", obj))
-            elif obj["event_type"] == "book":
-                assert obj["asset_id"] != ep.token
-
-
 # ------------------------------------------- snapshot_check
 
 
@@ -873,7 +810,7 @@ def all_arrays() -> list[tuple[str, str]]:
 
 def test_array_frames_are_compact_with_comma_separated_elements() -> None:
     arrays = all_arrays()
-    assert len(arrays) >= 6
+    assert len(arrays) >= 4  # six before the drift fixture was deleted (M5b)
     for name, data in arrays:
         for element in elements_of(data):
             obj = json.loads(element)
@@ -1046,22 +983,9 @@ def test_custom_feature_has_the_source_line_71_trade_next_to_line_64() -> None:
     assert re.match(r"^0x[0-9a-f]{64}$", trade["transaction_hash"])
 
 
-def test_readme_states_the_reconnect_sequence_and_drift_expectations() -> None:
+def test_readme_states_the_reconnect_sequence() -> None:
     text = README.read_text(encoding="utf-8")
     assert "one contiguous conn-1 to conn-2 sequence" in text
-    assert "**0** backstop resyncs" in text
-    assert "**2**" in text
-    assert "negative cases" in text
-    assert "SNAPSHOT_TIMEOUT" in text
-    assert "45,180 sentinel-false, 734 real" in text
-
-
-def test_literal_rule_gives_two_resyncs_at_60_s_and_the_sentinel_rule_none() -> None:
-    literal, _, _, _ = fold("drift_cases.jsonl", empty_sides=False)
-    real, _, _, _ = fold("drift_cases.jsonl", empty_sides=True)
-    limit = Decimal(60_000)
-    assert sum(1 for e in literal if e.duration_ms > limit) == 2
-    assert sum(1 for e in real if e.duration_ms > limit) == 0
 
 
 @pytest.mark.parametrize("name", sorted(PLANNED_FILES))
@@ -1069,3 +993,26 @@ def test_fixture_text_has_no_credential_words(name: str) -> None:
     text = (FIXTURES / name).read_text(encoding="utf-8").lower()
     for word in ("authorization", "cookie", "api_key", "apikey", "secret", "passphrase"):
         assert word not in text, (name, word)
+
+
+# ------------------------------------------- M5b: the drift fixture is gone (criterion 17)
+
+_DRIFT_FIXTURE = "drift" + "_cases.jsonl"  # split so this file does not name it
+
+
+def test_the_drift_fixture_is_deleted() -> None:
+    assert not (FIXTURES / _DRIFT_FIXTURE).exists()
+    assert _DRIFT_FIXTURE not in jsonl_names()
+
+
+def test_no_file_under_tests_names_the_drift_fixture() -> None:
+    tests_dir = Path(__file__).resolve().parents[1]
+    needle = _DRIFT_FIXTURE.removesuffix(".jsonl")
+    named = [
+        str(p.relative_to(tests_dir))
+        for p in tests_dir.rglob("*")
+        if p.is_file()
+        and p.suffix in {".py", ".md", ".jsonl", ".json", ".txt", ".toml"}
+        and needle in p.read_text(encoding="utf-8", errors="ignore")
+    ]
+    assert named == []
