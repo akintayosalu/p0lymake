@@ -674,7 +674,9 @@ Acceptance criteria:
 6. The other S11 criteria pass, and the reader has no `_queue.clear()`.
 
 ### M7. marketdata: service wiring, docstring, rate log
-Files: `src/polymake/marketdata/service.py`, `tests/marketdata/{test_service,test_stats}.py`
+Files: `src/polymake/marketdata/{service,session}.py`, `src/polymake/events/feed.py`, `tests/marketdata/{test_service,test_stats}.py`, `tests/events/test_feed_status.py`
+
+**Implementation notes (2026-12-15):** the session stores per-token `TokenFlags(records_book, neg_risk)` and applies refreshed flags with one batched call `SessionCore.set_token_flags(...)`; OQ14's resync uses a new `FeedReason.RECORDS_BOOK_CHANGED` (allowed only on `RESYNC_REQUESTED`). The rate line prints every band, overflow and mirror counter by name, even at zero.
 
 **Changes:** the service passes `records_book` (from `TokenRef`) and `run_id` to the cores (including mid-run additions). The rate line adds the M5 and M6 counters.
 **Deletes:** the MD9 runbook note in `service.py`'s docstring (the last `retain_raw_book_events` mention in src). The sticky set and drift counters were already removed in M2 and M5.

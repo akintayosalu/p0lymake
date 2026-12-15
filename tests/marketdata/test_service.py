@@ -45,6 +45,7 @@ from polymake.events import (
     MarketLifecycleChanged,
     ResolutionKind,
 )
+from polymake.events.book import BandDelta, BandSnapshot
 from polymake.marketdata.config import MarketDataConfig
 from polymake.marketdata.service import MarketDataService
 from polymake.marketdata.universe import Universe, rehydrate_universe
@@ -52,7 +53,16 @@ from polymake.marketdata.universe import Universe, rehydrate_universe
 from ..conftest import FixedClock, t
 from ._universe_helpers import discovered, info, lifecycle
 from .fake_bus import FakeBus
-from .fakes import AwaitSend, Close, Recv, ScriptedConnection, ScriptedWsTransport, Step, VTime
+from .fakes import (
+    AwaitSend,
+    Close,
+    Recv,
+    ScriptedConnection,
+    ScriptedWsTransport,
+    Step,
+    VTime,
+    Wait,
+)
 from .ws_helpers import CAVS, HEAT, recv_data
 
 RUN_ID = UUID(int=13)
@@ -668,3 +678,286 @@ def test_m2_criterion_7_service_source_has_no_sticky_or_ranking() -> None:
     src = SRC.read_text()
     assert "sticky" not in src.lower()
     assert "top_n" not in src
+
+
+# --- M7: records_book / neg_risk_of / run id wiring, rate line, docstring ---------------------
+# Plan docs/plans/phase1-book-storage.md M7 criteria 1, 2, 2a, 3, 4; OQ1, OQ1b, OQ1c, OQ14.
+
+EP = "6f1c2f7a-0a54-4b8e-9d1d-3a1f2c0e7b11"
+BOOK_MS = 1795983222229
+_RAW_KEY = "retain_raw_" + "book_events"  # built from parts: the literal is banned by the E2 guard
+LONG = MarketDataConfig(pong_timeout=timedelta(hours=2))
+
+
+def sbook(market: MarketInfo, token: str, seq: int, size: str = "100") -> Recv:
+    """A sequenced NEX-shaped book for ``token``: bid 0.48 x ``size``, ask 0.52 x 100."""
+    return Recv(
+        json.dumps(
+            {
+                "market": market.condition_id,
+                "asset_id": token,
+                "timestamp": str(BOOK_MS),
+                "hash": "",
+                "bids": [{"price": "0.48", "size": size}],
+                "asks": [{"price": "0.52", "size": "100"}],
+                "event_type": "book",
+                "epoch": EP,
+                "seq": seq,
+            }
+        )
+    )
+
+
+def mirror_pair(market: MarketInfo, seq: int) -> Recv:
+    """A mirrored price_change on both tokens of ``market`` (BS21)."""
+    a, b = tokens(market)
+
+    def one(token: str, side: str, price: str, bid: str, ask: str) -> dict[str, Any]:
+        return {
+            "asset_id": token,
+            "price": price,
+            "size": "10",
+            "side": side,
+            "hash": "",
+            "best_bid": bid,
+            "best_ask": ask,
+            "epoch": EP,
+            "seq": seq,
+        }
+
+    return Recv(
+        json.dumps(
+            {
+                "market": market.condition_id,
+                "price_changes": [
+                    one(a, "BUY", "0.49", "0.49", "0.52"),
+                    one(b, "SELL", "0.51", "0.48", "0.51"),
+                ],
+                "timestamp": str(BOOK_MS),
+                "event_type": "price_change",
+            }
+        )
+    )
+
+
+def band_tokens(r: Rig) -> list[str]:
+    """Token of every band snapshot or delta published, in order."""
+    return [e.payload.token_id for e in r.bus.published if isinstance(e, BandSnapshot | BandDelta)]
+
+
+def binary(n: int) -> MarketInfo:
+    return m(n, neg_risk=False)
+
+
+def negrisk(n: int) -> MarketInfo:
+    return m(n, neg_risk=True)
+
+
+async def test_m7_c1_binary_and_negrisk_subscribe_four_tokens_and_record_three() -> None:
+    bin_, neg = binary(1), negrisk(2)
+    (ba, bb), (na, nb) = tokens(bin_), tokens(neg)
+    script = [
+        *OPEN,
+        sbook(bin_, ba, 1),
+        sbook(bin_, bb, 1),
+        sbook(neg, na, 1),
+        sbook(neg, nb, 1),
+    ]
+    async with service([script], bin_, neg, cfg=LONG) as r:
+        await r.start()
+        assert r.subscribed() == {ba, bb, na, nb}
+        snaps = [e for e in r.bus.published if isinstance(e, BandSnapshot)]
+        assert sorted(e.payload.token_id for e in snaps) == sorted([ba, na, nb])
+        assert {e.payload.run_id for e in snaps} == {RUN_ID}  # run id reaches the core
+        assert band_tokens(r).count(bb) == 0
+        assert r.svc.stats.dropped_by_reason.get("book_not_recorded") == 1
+
+
+@pytest.mark.parametrize(
+    ("neg_risk", "cls"), [(True, "neg_risk"), (False, "binary"), (None, "unknown")]
+)
+async def test_m7_neg_risk_of_is_wired_to_the_mirror_class(neg_risk: bool | None, cls: str) -> None:
+    mk = m(1, neg_risk=neg_risk)
+    a, b = tokens(mk)
+    script = [*OPEN, sbook(mk, a, 1), sbook(mk, b, 1), mirror_pair(mk, 2)]
+    async with service([script], mk, cfg=LONG) as r:
+        await r.start()
+        mirror = r.svc.stats.mirror
+        assert set(mirror) == {cls}
+        assert mirror[cls]["ok"] == 1
+        assert mirror[cls]["violation"] == 0
+
+
+async def test_m7_c2_mid_run_addition_on_an_existing_shard_follows_the_rule() -> None:
+    first, bin_, neg = binary(1), binary(3), negrisk(4)
+    (ba, bb), (na, nb) = tokens(bin_), tokens(neg)
+    script = [
+        *OPEN,
+        Wait(1),
+        sbook(bin_, ba, 1),
+        sbook(bin_, bb, 1),
+        sbook(neg, na, 1),
+        sbook(neg, nb, 1),
+    ]
+    async with service([script], first, cfg=LONG) as r:
+        await r.start()
+        await r.feed(*watching(bin_), *watching(neg))
+        assert r.subscribed() >= {ba, bb, na, nb}
+        await r.vt.advance(1)
+        assert sorted(band_tokens(r)) == sorted([ba, na, nb])
+        assert len(r.transport.conns) == 1
+        snaps = [e for e in r.bus.published if isinstance(e, BandSnapshot)]
+        assert {e.payload.run_id for e in snaps} == {RUN_ID}
+
+
+async def test_m7_c2_mid_run_addition_on_a_new_shard_follows_the_rule() -> None:
+    cfg = MarketDataConfig(
+        pong_timeout=timedelta(hours=2), max_tokens_per_connection=2, max_tokens_per_frame=2
+    )
+    first, neg, bin_ = binary(1), negrisk(5), binary(6)
+    (na, nb), (ba, bb) = tokens(neg), tokens(bin_)
+    second = [*OPEN, sbook(neg, na, 1), sbook(neg, nb, 1)]
+    third = [*OPEN, sbook(bin_, ba, 1), sbook(bin_, bb, 1)]
+    async with service([OPEN, second, third], first, cfg=cfg) as r:
+        await r.start()
+        await r.feed(*watching(neg))
+        await r.feed(*watching(bin_))
+        assert len(r.transport.conns) == 3
+        assert sorted(band_tokens(r)) == sorted([na, nb, ba])
+        assert {e.payload.run_id for e in r.bus.published if isinstance(e, BandSnapshot)} == {
+            RUN_ID
+        }
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "records_before", "records_after"),
+    [(None, False, True, False), (False, True, False, True)],
+)
+async def test_m7_c2a_rediscovery_flips_records_book_without_a_subscription_change(
+    before: bool | None, after: bool, records_before: bool, records_after: bool
+) -> None:
+    old, new = m(1, neg_risk=before), m(1, neg_risk=after)
+    a, b = tokens(old)
+    script = [
+        *OPEN,
+        sbook(old, a, 1),
+        sbook(old, b, 1),
+        Wait(1),
+        sbook(old, a, 2, "200"),
+        sbook(old, b, 2, "200"),
+    ]
+    async with service([script], old, cfg=LONG) as r:
+        await r.start()
+        assert (b in band_tokens(r)) is records_before
+        subs_before = r.statuses(K.SUBSCRIBED, K.UNSUBSCRIBED)
+        wire_before = r.subscribed()
+        await r.feed(discovered(new))
+        # No subscription change: same tokens, no SUBSCRIBED/UNSUBSCRIBED status.
+        assert r.subscribed() == wire_before == {a, b}
+        assert r.statuses(K.SUBSCRIBED, K.UNSUBSCRIBED) == subs_before
+        published_before = len(r.bus.published)
+        await r.vt.advance(1)
+        later = [e for e in r.bus.published[published_before:] if isinstance(e, BandSnapshot)]
+        assert (b in [e.payload.token_id for e in later]) is records_after
+        assert a in [e.payload.token_id for e in later]  # outcomes[0] always records
+
+
+@pytest.mark.parametrize(("before", "after"), [(None, False), (False, True)])
+async def test_m7_oq14_flip_resyncs_only_the_flipped_token(
+    before: bool | None, after: bool
+) -> None:
+    old, new = m(1, neg_risk=before), m(1, neg_risk=after)
+    a, b = tokens(old)
+    script = [*OPEN, sbook(old, a, 1), sbook(old, b, 1)]
+    async with service([script], old, cfg=LONG) as r:
+        await r.start()
+        assert r.statuses(K.RESYNC_REQUESTED) == []
+        sent_before = len(ops(r.transport.conns[0]))
+        await r.feed(discovered(new))
+        (resync,) = r.statuses(K.RESYNC_REQUESTED)
+        assert resync.token_ids == (b,)
+        assert resync.reason == FeedReason.RECORDS_BOOK_CHANGED
+        assert ops(r.transport.conns[0])[sent_before:] == [
+            ("unsubscribe", frozenset({b})),
+            ("subscribe", frozenset({b})),
+        ]
+        assert r.statuses(K.SUBSCRIBED, K.UNSUBSCRIBED) == []
+
+
+async def test_m7_oq14_unchanged_flag_does_not_resync() -> None:
+    old, new = m(1, neg_risk=None), m(1, neg_risk=True)  # both record every token
+    a, b = tokens(old)
+    script = [
+        *OPEN,
+        sbook(old, a, 1),
+        sbook(old, b, 1),
+        mirror_pair(old, 2),
+        Wait(1),
+        mirror_pair(old, 3),
+    ]
+    async with service([script], old, cfg=LONG) as r:
+        await r.start()
+        assert set(r.svc.stats.mirror) == {"unknown"}
+        assert r.svc.stats.mirror["unknown"]["ok"] == 1
+        await r.feed(discovered(new))
+        assert r.statuses(K.RESYNC_REQUESTED) == []
+        assert len(ops(r.transport.conns[0])) == 1
+        await r.vt.advance(1)
+        # A neg_risk-only change updates the mirror class without a resync.
+        mirror = r.svc.stats.mirror
+        assert mirror["unknown"]["ok"] == 1
+        assert mirror["neg_risk"]["ok"] == 1
+        assert mirror["neg_risk"]["violation"] == 0
+        assert r.statuses(K.RESYNC_REQUESTED) == []
+
+
+NEW_COUNTERS = (
+    "out_of_band",
+    "awaiting_delta",
+    "snapshot_unchanged",
+    "book_not_recorded",
+    "duplicate_entry",
+    "unsequenced_entry",
+    "stale_unsequenced_book",
+    "pre_request_book",
+    "seq_gap",
+    "book_mismatch_at_seq",
+    "overflow_frames_dropped",
+    "overflow_trades_lost",
+    "inbound_overflows",
+)
+
+
+async def test_m7_c3_rate_line_has_the_band_overflow_and_mirror_counters(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bin_ = binary(1)
+    a, b = tokens(bin_)
+    script = [*OPEN, sbook(bin_, a, 1), sbook(bin_, b, 1), mirror_pair(bin_, 2)]
+    async with service([script], bin_, cfg=LONG) as r:
+        await r.start()
+        caplog.set_level(logging.INFO)
+        caplog.clear()
+        await r.vt.advance(3600)
+        (line,) = [
+            rec
+            for rec in caplog.records
+            if rec.levelno == logging.INFO and rec.name == "polymake.marketdata.service"
+        ]
+        text = line.getMessage()
+        for name in NEW_COUNTERS:
+            assert name in text, (name, text)
+        # 2: counted per book or change input of a non-recording token; token b gets its
+        # book and its half of the mirror pair.
+        assert re.search(r"book_not_recorded=2\b", text), text
+        assert re.search(r"inbound_overflows=0\b", text), text
+        tail = text[text.index("mirror") :]
+        for word in ("binary", "neg_risk", "unknown", "ok", "violation"):
+            assert word in tail, (word, text)
+
+
+def test_m7_c4_service_source_has_no_md9_note_or_raw_retention_key() -> None:
+    text = SRC.read_text()
+    assert "MD9" not in text.replace("MD9b", "")  # MD9b (the rate log) stays
+    assert _RAW_KEY not in text
+    assert "Runbook note" not in text

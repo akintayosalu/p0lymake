@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 from polymake.events.base import EventBase
 
 __all__ = [
+    "RESYNC_REASONS",
     "FeedName",
     "FeedReason",
     "FeedStatus",
@@ -62,10 +63,24 @@ class FeedReason(StrEnum):
     SEQ_GAP = "seq_gap"
     """The exchange ``(epoch, seq)`` sequence gate failed for the asset (BS18, BS19);
     ``detail`` is ``"gap"``, ``"epoch"`` or ``"unsequenced"``."""
+    RECORDS_BOOK_CHANGED = "records_book_changed"
+    """A re-discovery flipped whether the token's band book is recorded (OQ14,
+    docs/plans/phase1-book-storage.md 0.2), so its recorded band restarts from a fresh
+    snapshot and CF21 replay sees a break."""
     # UNSUBSCRIBED
     LIFECYCLE = "lifecycle"
     SCOPE = "scope"
 
+
+RESYNC_REASONS: tuple[FeedReason, ...] = (
+    FeedReason.PARSE_ERROR,
+    FeedReason.BACKPRESSURE,
+    FeedReason.SNAPSHOT_TIMEOUT,
+    FeedReason.SEQ_GAP,
+    FeedReason.RECORDS_BOOK_CHANGED,
+)
+"""The reasons ``RESYNC_REQUESTED`` may carry (FS5), in a fixed order (market data's rate
+line prints each by name)."""
 
 _UNSCOPED_KINDS: frozenset[FeedStatusKind] = frozenset(
     {FeedStatusKind.STARTED, FeedStatusKind.STOPPED}
@@ -75,14 +90,7 @@ _ALLOWED_REASONS: dict[FeedStatusKind, frozenset[FeedReason]] = {
     FeedStatusKind.STARTED: frozenset(),
     FeedStatusKind.CONNECTED: frozenset(),
     FeedStatusKind.SUBSCRIBED: frozenset(),
-    FeedStatusKind.RESYNC_REQUESTED: frozenset(
-        {
-            FeedReason.PARSE_ERROR,
-            FeedReason.BACKPRESSURE,
-            FeedReason.SNAPSHOT_TIMEOUT,
-            FeedReason.SEQ_GAP,
-        }
-    ),
+    FeedStatusKind.RESYNC_REQUESTED: frozenset(RESYNC_REASONS),
     FeedStatusKind.UNSUBSCRIBED: frozenset({FeedReason.LIFECYCLE, FeedReason.SCOPE}),
     FeedStatusKind.DISCONNECTED: frozenset(
         {

@@ -67,12 +67,17 @@ Every method returns ``Actions``: frames to send and events to publish, in order
 - ``stats.resyncs_by_reason`` counts once per ``RESYNC_REQUESTED`` event, not per token;
   ``stats.frames_by_type`` counts every parsed message by its exchange ``event_type`` (S11 c19).
 - A ``FeedStatus`` whose token set would be empty is never published (criterion 20).
+- **Token flags (book-storage M7, OQ14).** Each token's ``records_book`` and market
+  ``neg_risk`` are read from the ``records_book``/``neg_risk_of`` callables when it joins the
+  core, and replaced only by ``set_token_flags``. A ``records_book`` flip (either way) resyncs
+  that token with ``RECORDS_BOOK_CHANGED``, so the recorded band restarts from a fresh snapshot;
+  a ``neg_risk``-only change just moves later mirror counts to the new class.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -135,6 +140,7 @@ __all__ = [
     "DROP_UNSEQUENCED_ENTRY",
     "Actions",
     "SessionCore",
+    "TokenFlags",
 ]
 
 _log = logging.getLogger(__name__)
@@ -185,6 +191,15 @@ class Actions:
     publish: tuple[EventBase, ...] = ()
     fatal: str | None = None
     """Set when parse errors persist (MD12); the service then stops market data."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TokenFlags:
+    """Per-token settings from the desired set (M7): whether its band book is recorded (BS15)
+    and its market's ``neg_risk`` (the mirror class, BS21)."""
+
+    records_book: bool
+    neg_risk: bool | None
 
 
 @dataclass(slots=True)
@@ -321,7 +336,8 @@ class SessionCore:
     ) -> None:
         """``records_book`` says whether a token's band book is published (BS15; default:
         every token). ``neg_risk_of`` gives a token's market ``neg_risk`` for the mirror
-        counters (default: unknown)."""
+        counters (default: unknown). Both are read when a token joins the core (here and in
+        ``add_tokens``); ``set_token_flags`` replaces them later."""
         self.shard_id = shard_id
         self._run_id = run_id
         self._cfg = cfg
@@ -337,6 +353,8 @@ class SessionCore:
         self._mirror_seen: dict[str, Cursor] = {}
         """The last mirror-counted ``(epoch, seq)`` per market (BS21 de-duplication)."""
         self._tokens: dict[str, _Token] = {t: self._fresh() for t in tokens}
+        self._flags: dict[str, TokenFlags] = {t: self._initial_flags(t) for t in self._tokens}
+        """Each token's current flags; changed only by ``add_tokens`` and ``set_token_flags``."""
 
     def is_awaiting(self, token_id: str) -> bool:
         if self._conn_id is None:
@@ -384,6 +402,7 @@ class SessionCore:
 
     def add_tokens(self, tokens: Iterable[str]) -> Actions:
         new = sorted(set(tokens) - self._tokens.keys())
+        self._flags.update((t, self._initial_flags(t)) for t in new)
         if self._conn_id is None:
             self._tokens.update((t, self._fresh()) for t in new)
             return Actions()
@@ -400,12 +419,28 @@ class SessionCore:
         gone = self._own_sorted(set(tokens))
         for token in gone:
             del self._tokens[token]
+            del self._flags[token]
         if self._conn_id is None:
             return Actions()
         return Actions(
             send=unsubscribe_frames(gone, self._cfg),
             publish=self._status(FeedStatusKind.UNSUBSCRIBED, gone, self._clock.now(), reason),
         )
+
+    def set_token_flags(self, flags: Mapping[str, TokenFlags]) -> Actions:
+        """Replace the flags of this core's tokens named in ``flags`` (M7 criterion 2a).
+
+        Every token whose ``records_book`` flips (either way) is resynced in one
+        ``RESYNC_REQUESTED(RECORDS_BOOK_CHANGED)`` with its unsubscribe and subscribe (OQ14); a
+        ``neg_risk``-only change is applied silently. Tokens not on this core are ignored.
+        """
+        flipped: list[str] = []
+        for token in self._own_sorted(flags):
+            new = flags[token]
+            if new.records_book != self._flags[token].records_book:
+                flipped.append(token)
+            self._flags[token] = new
+        return self._resync(flipped, FeedReason.RECORDS_BOOK_CHANGED, self._clock.now())
 
     # --- frames -----------------------------------------------------------------------------
 
@@ -492,7 +527,7 @@ class SessionCore:
             if seq == state.cursor and differs:
                 self._stats.book_mismatch_at_seq += 1
         width = self._cfg.band_width
-        records = self._records_book(token)
+        records = self._flags[token].records_book
         before = restrict(state.book, width) if records and state.book.has_base else None
         if isinstance(diff, int):
             self._stats.snapshot_diff_levels += diff
@@ -565,7 +600,7 @@ class SessionCore:
         token = changes.token_id
         levels = [SideLevel(side=e.side, price=e.price, size=e.size) for e in applied]
         last = applied[-1]
-        records = self._records_book(token)
+        records = self._flags[token].records_book
         if records:
             step = band_step(state.book, levels, self._cfg.band_width)
             unique = len({(lv.side, to_micros(lv.price)) for lv in levels})
@@ -610,7 +645,7 @@ class SessionCore:
         seen = self._mirror_seen.get(market)
         groups = [c.entries for c in changes]
         pairs = _mirror_pairs(groups[0], groups[1] if len(groups) == 2 else ())
-        cls = _mirror_class(self._neg_risk_of(changes[0].token_id))
+        cls = _mirror_class(self._flags[changes[0].token_id].neg_risk)
         top = seen
         for a, b in pairs:
             found = (_sequence(e.epoch, e.seq) for e in (a, b) if e is not None)
@@ -722,6 +757,9 @@ class SessionCore:
     def _own_sorted(self, tokens: Collection[str]) -> list[str]:
         """Sorted, de-duplicated, and limited to this core's tokens (criterion 21)."""
         return sorted(t for t in set(tokens) if t in self._tokens)
+
+    def _initial_flags(self, token: str) -> TokenFlags:
+        return TokenFlags(records_book=self._records_book(token), neg_risk=self._neg_risk_of(token))
 
     def _fresh(self, awaiting_since: datetime | None = None) -> _Token:
         return _Token(book=TokenBook(), awaiting_since=awaiting_since)
