@@ -43,11 +43,18 @@ Every method returns ``Actions``: frames to send and events to publish, in order
   again. Counted in ``stats.mirror`` by the class of ``neg_risk_of``.
 - **Ticks.** ``on_tick`` resyncs tokens that waited ``snapshot_timeout`` for a snapshot (up to
   ``max_snapshot_retries``; the exhaustion ERROR is logged once per token per connection). The
+  wait is measured in stream time (M6 review): ``on_tick(stream_time=...)``, which the runner
+  sets to the ``received_at`` of the last processed frame (any frame, ``PONG`` included) while
+  frames are queued, so no retry fires while the reply may still be queued; ``None`` (the
+  stream is caught up) uses the clock. The
   full book is never checked against the exchange's best prices (the drift backstop was
   deleted, BS20); the sequence gate replaces it.
-- **Overflow (BS9).** ``on_overflow(tokens)`` resyncs the named tokens that are not awaiting.
-  Interim until M6: ``None`` re-requests every token, awaiting ones included, because the
-  reader's queue clear may have dropped their book replies.
+- **Overflow (BS9, OQ18).** ``on_overflow(tokens)`` resyncs every named token, awaiting ones
+  included: an awaiting token's queued reply may be older than a dropped change. ``None``
+  re-requests every token.
+- **Books from before the request (M6 B1).** A book received strictly before its awaiting
+  token's resync request (``awaiting_since``, the resync status's ``ts``) is not the reply: it
+  is discarded first (``pre_request_book``), the token stays awaiting and nothing is published.
 - A resync status raised by a frame (``SEQ_GAP``, ``PARSE_ERROR``) has ``ts`` strictly after
   that frame's ``received_at`` (``max(clock.now(), received_at + 1 us)``), so a CF21 replay
   merged by ``ts`` orders it after the frame's band events.
@@ -136,6 +143,8 @@ DROP_OUT_OF_BAND: Final = "out_of_band"
 """A collapsed change of a book-recorded token outside band(F') (P2), per (side, price)."""
 DROP_AWAITING_DELTA: Final = "awaiting_delta"
 """An entry of a token awaiting its book (BS8), or after its sequence gap in the frame."""
+DROP_PRE_REQUEST_BOOK: Final = "pre_request_book"
+"""A book received before its awaiting token's resync request: not the reply (M6 B1)."""
 DROP_SNAPSHOT_UNCHANGED: Final = "snapshot_unchanged"
 """A book of a book-recorded token not recorded by the snapshot rule (BS7)."""
 DROP_BOOK_NOT_RECORDED: Final = "book_not_recorded"
@@ -364,17 +373,11 @@ class SessionCore:
     def on_overflow(self, tokens: frozenset[str] | None) -> Actions:
         """Resync after inbound backpressure.
 
-        - ``tokens`` given (BS9): the named tokens of this core that are not awaiting.
-        - ``None`` (interim, until M6 names the dropped frames' tokens): every token of this
-          core, awaiting ones included, because the reader's queue clear may have dropped their
-          book replies.
+        - ``tokens`` given (BS9, OQ18): every named token of this core, awaiting ones included
+          (an awaiting token's queued reply may be older than a dropped change; B1 discards it).
+        - ``None`` (a dropped frame could not be classified): every token of this core.
         """
-        if tokens is None:
-            targets = self._own_sorted(self._tokens)
-        else:
-            targets = [
-                t for t in self._own_sorted(tokens) if self._tokens[t].awaiting_since is None
-            ]
+        targets = self._own_sorted(self._tokens if tokens is None else tokens)
         return self._resync(targets, FeedReason.BACKPRESSURE, self._clock.now())
 
     # --- token set --------------------------------------------------------------------------
@@ -464,6 +467,7 @@ class SessionCore:
     ) -> tuple[EventBase, ...]:
         """Replace the full book, set the cursor, and record it by BS7 (P5).
 
+        A book received before an awaiting token's resync request is discarded first (B1).
         A token that is not awaiting and holds a cursor gets two checks against its full book:
         an unsequenced book (a late cached subscribe reply) is ignored and counted if equal
         (OQ15) or resyncs the token if it differs (OQ16); a sequenced book at the cursor that
@@ -471,6 +475,9 @@ class SessionCore:
         """
         token = book.token_id
         state = self._tokens[token]
+        if state.awaiting_since is not None and received_at < state.awaiting_since:
+            _bump(self._stats.dropped_by_reason, DROP_PRE_REQUEST_BOOK)  # not the reply (B1)
+            return ()
         seq = _sequence(book.epoch, book.seq)
         awaiting = state.awaiting_since is not None
         diff = diff_levels(state.book, book.bids, book.asks)
@@ -638,13 +645,17 @@ class SessionCore:
 
     # --- tick -------------------------------------------------------------------------------
 
-    def on_tick(self) -> Actions:
+    def on_tick(self, *, stream_time: datetime | None = None) -> Actions:
+        """Resync tokens whose snapshot wait reached ``snapshot_timeout``, measured on
+        ``stream_time`` (the runner's last processed ``received_at`` while frames are queued) or,
+        when ``None``, on the clock (M6 review). Status ``ts`` is always the clock."""
         if self._conn_id is None:
             return Actions()
         now = self._clock.now()
+        stream = now if stream_time is None else stream_time
         due: dict[FeedReason, list[str]] = {}
         for token in self._own_sorted(self._tokens):
-            reason = self._tick_reason(token, self._tokens[token], now)
+            reason = self._tick_reason(token, self._tokens[token], stream)
             if reason is not None:
                 due.setdefault(reason, []).append(token)
         send: list[str] = []
@@ -655,9 +666,11 @@ class SessionCore:
             publish.extend(actions.publish)
         return Actions(send=tuple(send), publish=tuple(publish))
 
-    def _tick_reason(self, token: str, state: _Token, now: datetime) -> FeedReason | None:
-        """``SNAPSHOT_TIMEOUT`` for a token that waited too long for its book, else ``None``."""
-        if state.awaiting_since is None or now - state.awaiting_since < self._cfg.snapshot_timeout:
+    def _tick_reason(self, token: str, state: _Token, stream: datetime) -> FeedReason | None:
+        """``SNAPSHOT_TIMEOUT`` for a token that waited too long for its book, measured in stream
+        time (``stream``), else ``None``."""
+        since = state.awaiting_since
+        if since is None or stream - since < self._cfg.snapshot_timeout:
             return None
         if state.retries < self._cfg.max_snapshot_retries:
             state.retries += 1
@@ -682,7 +695,11 @@ class SessionCore:
         now: datetime,
         detail: str | None = None,
     ) -> Actions:
-        """Declare ``tokens`` untrusted, unset their cursors and re-request their books."""
+        """Declare ``tokens`` untrusted, unset their cursors and re-request their books.
+
+        ``now`` is the status ``ts`` and becomes ``awaiting_since``, the request time that B1
+        compares a book's ``received_at`` with (exact CF21 order on every clock).
+        """
         if not tokens or self._conn_id is None:
             return Actions()
         for token in tokens:

@@ -934,6 +934,7 @@ def test_c22_clean_snapshot_resets_the_count(make_rig: Callable[..., Rig]) -> No
     rig.connect()
     for _ in range(3):
         rig.msgs(_malformed("book", (A,)))
+    rig.at(T0 + timedelta(seconds=1))  # after the parse-error status: the book is the reply
     rig.frame(book_frame(A))  # clean snapshot: count back to 0
     for _ in range(3):
         actions = rig.msgs(_malformed("book", (A,)))

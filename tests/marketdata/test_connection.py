@@ -18,11 +18,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import itertools
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
 
@@ -151,13 +152,15 @@ async def running(
     rng: float = 0.5,
     publish: Publish | None = None,
     auto: bool = True,
+    tokens: Sequence[str] = TOKENS,
+    on_exit: Callable[[], None] | None = None,
 ) -> AsyncGenerator[Rig]:
     the_cfg = cfg or MarketDataConfig()
     vt = VTime()
     vt.auto = auto
     transport = ScriptedWsTransport(scripts, vt)
     stats = MarketDataStats(started_at=T0)
-    core = SessionCore(0, RUN_ID, the_cfg, SeqCounter(), vt, tokens=TOKENS, stats=stats)
+    core = SessionCore(0, RUN_ID, the_cfg, SeqCounter(), vt, tokens=tokens, stats=stats)
     events: list[EventBase] = []
 
     async def record(ev: EventBase) -> None:
@@ -179,6 +182,8 @@ async def running(
     try:
         yield rig
     finally:
+        if on_exit is not None:
+            on_exit()  # unblock a gated publish so a failed assertion cannot hang stop()
         with contextlib.suppress(BusClosedError):
             await conn.stop()
         try:
@@ -328,9 +333,10 @@ async def test_c8_backpressure_resyncs_without_blocking_reader() -> None:
 
     cfg = MarketDataConfig(inbound_queue_max=5)
     script: list[Step] = [AwaitSend(is_opening), *(Recv(book_frame(HEAT)) for _ in range(8))]
-    async with running([script], cfg=cfg, publish=publish) as r:
+    async with running([script], cfg=cfg, publish=publish, on_exit=gate.set) as r:
         await r.until(lambda: r.transport.received == 8)  # gate still closed
         assert r.stats.inbound_overflows == 1
+        assert r.stats.overflow_frames_dropped == 3  # criterion 3: frames 6 to 8
         n = len(events)
         gate.set()
         await r.until(
@@ -341,9 +347,10 @@ async def test_c8_backpressure_resyncs_without_blocking_reader() -> None:
         )
         nxt = next(e.payload for e in events[n:] if isinstance(e, FeedStatus))
         assert (nxt.kind, nxt.reason) == (K.RESYNC_REQUESTED, FeedReason.BACKPRESSURE)
-        # Interim ``on_overflow(None)`` (until M6): every token, awaiting ones included (CAVS had
-        # no book yet), because the queue clear may have dropped their replies.
-        assert nxt.token_ids == tuple(sorted(TOKENS))
+        # M6 (BS9, OQ18): every token a dropped frame named, awaiting ones included. Here the
+        # dropped frames were books of HEAT (applied before the gate); CAVS (awaiting) was not
+        # named by any dropped frame.
+        assert nxt.token_ids == (HEAT,)
         sent = [s for _, s in r.transport.sent]
         assert [json.loads(s)["operation"] for s in sent[1:3]] == ["unsubscribe", "subscribe"]
     gate.set()
@@ -420,10 +427,10 @@ async def test_c11_tick_runs_each_second_and_a_far_delta_never_resyncs(
         ticks = 0
         real_tick = r.core.on_tick
 
-        def spy() -> Any:
+        def spy(*, stream_time: datetime | None = None) -> Any:
             nonlocal ticks
             ticks += 1
-            return real_tick()
+            return real_tick(stream_time=stream_time)
 
         monkeypatch.setattr(r.core, "on_tick", spy)
         await r.vt.advance(62)
@@ -570,8 +577,15 @@ async def test_c17_overflow_during_blocked_tick_resyncs_before_any_later_frame()
             for i, e in enumerate(gate.events)
             if status_is(K.RESYNC_REQUESTED, FeedReason.SNAPSHOT_TIMEOUT)(e)
         )
-        nxt = gate.events[i + 1]
-        assert status_is(K.RESYNC_REQUESTED, FeedReason.BACKPRESSURE)(nxt)
+        after = gate.events[i + 1 :]
+        # S1: the queued head frame (received before the drop, after the timeout request) is
+        # a valid reply and is processed first: at most one BandSnapshot precedes the
+        # overflow resync, and the first status after the timeout is that resync. No frame
+        # received after the drop is applied before it.
+        j = next(j for j, e in enumerate(after) if isinstance(e, FeedStatus))
+        assert status_is(K.RESYNC_REQUESTED, FeedReason.BACKPRESSURE)(after[j])
+        assert j <= 1
+        assert all(isinstance(e, BandSnapshot) for e in after[:j])
 
 
 async def test_c17_apply_publishes_after_the_frame_it_raced_with() -> None:
@@ -677,3 +691,391 @@ async def test_c19_reconnects_counted_by_runner() -> None:
     async with running([[Close(1006, "")], [AwaitSend(is_opening)]]) as r:
         await r.until(lambda: r.kinds().count(K.CONNECTED) == 2)
         assert r.stats.reconnects == 1
+
+
+# --- M6 (book-storage plan): receive time and drop-newest overflow ---------------------------
+
+Z_TOKEN = "7" * 40
+OverflowCalls = list[frozenset[str] | None]
+
+
+def trade_frame_for(token: str) -> str:
+    return json.dumps(
+        {
+            "market": MARKET,
+            "asset_id": token,
+            "price": "0.5",
+            "size": "10",
+            "side": "BUY",
+            "fee_rate_bps": "0",
+            "timestamp": "1795983219999",
+            "event_type": "last_trade_price",
+        }
+    )
+
+
+@pytest.fixture
+def overflow_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> OverflowCalls:
+    """Every argument ``on_overflow`` is called with (the real method still runs)."""
+    calls: OverflowCalls = []
+    real = SessionCore.on_overflow
+
+    def spy(self: SessionCore, tokens: frozenset[str] | None = None) -> Actions:
+        calls.append(tokens)
+        return real(self, tokens)
+
+    monkeypatch.setattr(SessionCore, "on_overflow", spy)
+    return calls
+
+
+def backpressure_tokens(events: Sequence[EventBase]) -> list[str]:
+    return sorted(
+        t
+        for e in events
+        if isinstance(e, FeedStatus)
+        and e.payload.kind is K.RESYNC_REQUESTED
+        and e.payload.reason is FeedReason.BACKPRESSURE
+        for t in e.payload.token_ids
+    )
+
+
+def overflow_script(candidates: Sequence[str], first_filler: str = "PONG") -> list[Step]:
+    """HEAT's book (non-awaiting from then on), a pause, the trigger book that blocks the
+    processor (gate on Z's snapshot), a pause (the queue is empty and the processor blocked),
+    then four fillers and the three ``candidates`` (the newest frames). The frame being processed
+    holds its place, so the queue (five) is full after the fillers and exactly the candidates
+    are dropped (criterion 3: frames 6 to 8)."""
+    return [
+        AwaitSend(is_opening),
+        Recv(book_frame(HEAT)),
+        Wait(1),
+        Recv(book_frame(Z_TOKEN)),
+        Wait(1),
+        Recv(first_filler),
+        *(Recv("PONG") for _ in range(3)),
+        *(Recv(c) for c in candidates),
+    ]
+
+
+async def blocked_and_flooded(r: Rig, gate: Gate, received: int = 9) -> None:
+    await r.vt.advance(1)
+    await r.until(lambda: gate.entered)
+    await r.vt.advance(1)
+    await r.until(lambda: r.transport.received == received)
+
+
+def z_snapshot(ev: EventBase) -> bool:
+    return isinstance(ev, BandSnapshot) and ev.payload.token_id == Z_TOKEN
+
+
+async def test_m6_event_ts_is_receive_time_not_processing_time() -> None:
+    gate = Gate(lambda ev: isinstance(ev, BandSnapshot) and ev.payload.token_id == HEAT)
+    script: list[Step] = [
+        AwaitSend(is_opening),
+        Recv(book_frame(HEAT)),
+        *pongs(2, 5),
+        Recv(book_frame(CAVS)),  # received at T0 + 10 s, queued behind the blocked publish
+        *pongs(4, 5),
+    ]
+    async with running([script], publish=gate.publish, on_exit=gate.release) as r:
+        await r.vt.advance(30)
+        assert gate.entered
+        gate.release()
+        await r.vt.settle()
+        snap = next(
+            e for e in gate.events if isinstance(e, BandSnapshot) and e.payload.token_id == CAVS
+        )
+        assert snap.ts == T0 + timedelta(seconds=10)
+        assert r.vt.now() == T0 + timedelta(seconds=30)  # processing happened later
+
+
+async def test_m6_full_queue_drops_newest_and_names_only_dropped_tokens(
+    overflow_calls: OverflowCalls,
+) -> None:
+    gate = Gate(z_snapshot)
+    cfg = MarketDataConfig(inbound_queue_max=5)
+    candidates = [mismatch_delta(HEAT), book_frame(CAVS), trade_frame_for(HEAT)]
+    async with running(
+        [overflow_script(candidates, mismatch_delta(HEAT))],
+        cfg=cfg,
+        publish=gate.publish,
+        tokens=(HEAT, CAVS, Z_TOKEN),
+        on_exit=gate.release,
+    ) as r:
+        await blocked_and_flooded(r, gate)
+        assert gate.entered
+        assert r.stats.inbound_overflows == 1  # one episode, however many frames dropped
+        assert r.stats.overflow_frames_dropped == 3
+        assert r.stats.overflow_trades_lost == 1
+        gate.release()
+        await r.vt.settle()
+        # Never cleared: the queued older frames were still processed.
+        assert any(z_snapshot(e) for e in gate.events)
+        # HEAT (price_change dropped, non-awaiting) and CAVS (its only book reply was dropped
+        # while awaiting: it must not be stranded). Z is untouched.
+        assert backpressure_tokens(gate.events) == sorted((HEAT, CAVS))
+        assert overflow_calls == [frozenset({HEAT, CAVS})]
+        # S2: HEAT's older queued change, processed after the resync, is not applied.
+        assert r.stats.dropped_by_reason.get("awaiting_delta", 0) >= 1
+        sent = [json.loads(s) for _, s in r.transport.sent if s != "PING"][1:]
+        resubscribed = [x for x in sent if x.get("operation") == "subscribe"]
+        assert any(CAVS in x["assets_ids"] for x in resubscribed)
+        # the resync is the first thing published after the gated snapshot
+        i = next(i for i, e in enumerate(gate.events) if z_snapshot(e))
+        assert status_is(K.RESYNC_REQUESTED, FeedReason.BACKPRESSURE)(gate.events[i + 1])
+
+
+async def test_m6_dropped_book_for_awaiting_token_is_requested_again(
+    overflow_calls: OverflowCalls,
+) -> None:
+    gate = Gate(z_snapshot)
+    cfg = MarketDataConfig(inbound_queue_max=5)
+    async with running(
+        [overflow_script([book_frame(CAVS)] * 3)],
+        cfg=cfg,
+        publish=gate.publish,
+        tokens=(HEAT, CAVS, Z_TOKEN),
+        on_exit=gate.release,
+    ) as r:
+        await blocked_and_flooded(r, gate)
+        assert r.core.is_awaiting(CAVS)
+        gate.release()
+        await r.vt.settle()
+        assert backpressure_tokens(gate.events) == [CAVS]
+        assert overflow_calls == [frozenset({CAVS})]
+
+
+async def test_m6_dropped_price_change_for_awaiting_token_is_resynced(
+    overflow_calls: OverflowCalls,
+) -> None:
+    """OQ18: an awaiting token named by a dropped frame is resynced too (its queued reply may
+    be older than the dropped change)."""
+    gate = Gate(z_snapshot)
+    cfg = MarketDataConfig(inbound_queue_max=5)
+    async with running(
+        [overflow_script([mismatch_delta(CAVS)] * 3)],
+        cfg=cfg,
+        publish=gate.publish,
+        tokens=(HEAT, CAVS, Z_TOKEN),
+        on_exit=gate.release,
+    ) as r:
+        await blocked_and_flooded(r, gate)
+        gate.release()
+        await r.vt.settle()
+        assert overflow_calls == [frozenset({CAVS})]
+        assert backpressure_tokens(gate.events) == [CAVS]
+
+
+async def test_m6_unclassifiable_dropped_frame_gives_on_overflow_none(
+    overflow_calls: OverflowCalls,
+) -> None:
+    gate = Gate(z_snapshot)
+    cfg = MarketDataConfig(inbound_queue_max=5)
+    candidates = [mismatch_delta(HEAT), "this is not json {", trade_frame_for(HEAT)]
+    async with running(
+        [overflow_script(candidates)],
+        cfg=cfg,
+        publish=gate.publish,
+        tokens=(HEAT, CAVS, Z_TOKEN),
+        on_exit=gate.release,
+    ) as r:
+        await blocked_and_flooded(r, gate)
+        gate.release()
+        await r.vt.settle()
+        assert overflow_calls == [None]
+        assert r.stats.inbound_overflows == 1
+
+
+async def test_m6_each_overflow_episode_is_counted() -> None:
+    door = asyncio.Event()  # closed: publishing a band event waits
+
+    async def publish(ev: EventBase) -> None:
+        if isinstance(ev, BandSnapshot | BandDelta):
+            await door.wait()
+
+    cfg = MarketDataConfig(inbound_queue_max=2)
+    script: list[Step] = [
+        AwaitSend(is_opening),
+        Recv(book_frame(HEAT)),
+        *(Recv("PONG") for _ in range(5)),
+        Wait(1),
+        Recv(book_frame(CAVS)),
+        *(Recv("PONG") for _ in range(5)),
+    ]
+    async with running([script], cfg=cfg, publish=publish, on_exit=door.set) as r:
+        await r.until(lambda: r.transport.received == 6)
+        assert r.stats.inbound_overflows == 1
+        first = r.stats.overflow_frames_dropped
+        assert first >= 3
+        door.set()
+        await r.vt.settle()
+        door.clear()
+        await r.vt.advance(1)
+        await r.until(lambda: r.transport.received == 12)
+        assert r.stats.inbound_overflows == 2
+        assert r.stats.overflow_frames_dropped > first
+        door.set()
+
+
+def sized_book(token: str, size: int) -> str:
+    obj = json.loads(book_frame(token))
+    obj["bids"] = [{"price": "0.49", "size": str(size)}]
+    return json.dumps(obj)
+
+
+async def test_m6_sustained_overload_still_processes_frames_and_ticks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S1: the reader keeps overflowing the queue while the processor waits on the bus, yet
+    each overflow carry is followed by queued frames and the tick still runs."""
+    ticks = 0
+    real_tick = SessionCore.on_tick
+
+    def counting_tick(self: SessionCore, *, stream_time: datetime | None = None) -> Actions:
+        nonlocal ticks
+        ticks += 1
+        return real_tick(self, stream_time=stream_time)
+
+    monkeypatch.setattr(SessionCore, "on_tick", counting_tick)
+
+    async def slow_publish(ev: EventBase) -> None:
+        for _ in range(3000):  # the bus is slow: several advance() steps per event
+            await asyncio.sleep(0)
+
+    total = 150
+    cfg = MarketDataConfig(inbound_queue_max=2)
+    script: list[Step] = [AwaitSend(is_opening)]
+    for i in range(total):
+        script += [Recv(sized_book(HEAT, 100 + i)), Wait(0.01)]
+    async with running([script], cfg=cfg, publish=slow_publish) as r:
+        for _ in range(total + 20):  # the flood arrives over 1.5 s of fake time
+            await r.vt.advance(0.01)
+        processed = r.stats.frames_by_type.get("book", 0)
+        assert r.stats.inbound_overflows >= 3  # repeated episodes
+        assert ticks >= 1
+        # Progress: at least one queued frame is processed per overflow carry.
+        assert processed >= r.stats.inbound_overflows - 1
+        assert processed >= 10
+        assert processed + r.stats.overflow_frames_dropped <= total
+
+
+def cavs_snapshots(events: Sequence[EventBase]) -> list[BandSnapshot]:
+    return [e for e in events if isinstance(e, BandSnapshot) and e.payload.token_id == CAVS]
+
+
+async def test_m6_queued_older_book_is_discarded_and_a_fresh_reply_applied(
+    overflow_calls: OverflowCalls,
+) -> None:
+    """OQ18 + B1 end to end: CAVS's queued book is older than the overflow resync."""
+    gate = Gate(z_snapshot)
+    cfg = MarketDataConfig(inbound_queue_max=5)
+    script: list[Step] = [
+        AwaitSend(is_opening),
+        Recv(book_frame(HEAT)),
+        Wait(1),
+        Recv(book_frame(Z_TOKEN)),  # blocks the processor
+        Wait(1),
+        Recv(book_frame(CAVS)),  # received at T0 + 2 s, queued
+        *(Recv("PONG") for _ in range(3)),
+        Recv(mismatch_delta(CAVS)),  # dropped
+        Recv("PONG"),
+        Recv("PONG"),
+        Wait(10),
+        Recv(book_frame(CAVS)),  # the fresh reply, received at T0 + 12 s
+    ]
+    async with running(
+        [script],
+        cfg=cfg,
+        publish=gate.publish,
+        tokens=(HEAT, CAVS, Z_TOKEN),
+        on_exit=gate.release,
+    ) as r:
+        await blocked_and_flooded(r, gate)
+        await r.vt.advance(5)  # the overflow will be processed 5 s after the queue filled
+        assert r.stats.overflow_frames_dropped == 3
+        gate.release()
+        await r.vt.settle()
+        assert overflow_calls == [frozenset({CAVS})]
+        assert r.stats.dropped_by_reason.get("pre_request_book", 0) == 1
+        assert r.core.is_awaiting(CAVS)
+        assert cavs_snapshots(gate.events) == []
+        await r.vt.advance(10)
+        (snap,) = cavs_snapshots(gate.events)
+        assert snap.ts == T0 + timedelta(seconds=12)
+        assert not r.core.is_awaiting(CAVS)
+
+
+def is_timeout(ev: EventBase) -> bool:
+    return status_is(K.RESYNC_REQUESTED, FeedReason.SNAPSHOT_TIMEOUT)(ev)
+
+
+async def test_m6_snapshot_timeout_runs_on_stream_time_not_processing_time() -> None:
+    """A reply received 1 s after the request is not timed out by a 70 s processing backlog."""
+    gate = Gate(lambda ev: isinstance(ev, BandSnapshot) and ev.payload.token_id == HEAT)
+    script: list[Step] = [
+        AwaitSend(is_opening),
+        Recv(book_frame(HEAT)),  # blocks the processor at stream time T0
+        Wait(1),
+        Recv(book_frame(CAVS)),  # the reply, received at T0 + 1 s, queued
+        *pongs(14, 5),  # stream time keeps moving to T0 + 71 s
+    ]
+    async with running([script], publish=gate.publish, on_exit=gate.release) as r:
+        await r.vt.advance(71)
+        assert gate.entered
+        gate.release()
+        await r.vt.settle()
+        assert not any(is_timeout(e) for e in gate.events)
+        (snap,) = cavs_snapshots(gate.events)
+        assert snap.ts == T0 + timedelta(seconds=1)
+        assert not r.core.is_awaiting(CAVS)
+
+
+async def test_m6_genuinely_missing_reply_still_times_out_in_stream_time() -> None:
+    script: list[Step] = [AwaitSend(is_opening), Recv(book_frame(HEAT)), *pongs(14, 5)]
+    async with running([script]) as r:
+        await r.vt.advance(71)
+        timeouts = [e for e in r.events if is_timeout(e)]
+        assert timeouts
+        assert CAVS in cast("FeedStatus", timeouts[0]).payload.token_ids
+
+
+def real_heat_book() -> dict[str, object]:
+    for text in recv_data("session_nba_ml.jsonl"):
+        parsed: object = json.loads(text)
+        items = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
+        for item in items:
+            d = cast("dict[str, object]", item)
+            if d.get("event_type") == "book" and d.get("asset_id") == HEAT:
+                return d
+    raise AssertionError("no HEAT book in the fixture")
+
+
+@pytest.mark.parametrize("shape", ["array", "object"])
+async def test_m6_single_token_resync_reply_clears_awaiting(shape: str) -> None:
+    """Criterion 5. ``nex_resync.jsonl`` (F1) is pending: both shapes are built from a real
+    fixture book (a one-element array and a bare object)."""
+    book = real_heat_book()
+    reply = json.dumps([book] if shape == "array" else book)
+    script: list[Step] = [
+        AwaitSend(is_opening),
+        Recv(json.dumps(book)),
+        Wait(1),
+        Recv(reply),
+        *pongs(2, 5),
+    ]
+    async with running([script]) as r:
+        await r.until(lambda: not r.core.is_awaiting(HEAT))
+        await r.conn.apply(r.core.on_overflow(frozenset({HEAT})))
+        assert r.core.is_awaiting(HEAT)
+        await r.vt.advance(1)
+        await r.until(lambda: not r.core.is_awaiting(HEAT))
+        assert backpressure_tokens(r.events) == [HEAT]
+
+
+def test_m6_reader_has_no_queue_clear() -> None:
+    """S11 criterion 8 (queue clear on overflow) is deleted."""
+    src = inspect.getsource(ShardConnection._read)  # pyright: ignore[reportPrivateUsage]
+    assert "clear(" not in src
+    assert "_queue.clear" not in src

@@ -113,6 +113,7 @@ The first real run wrote about 2.5 GB an hour, 99% of it order-book data in wide
 | OQ15 | **Decided 2026-12-15: a late unsequenced book does not replace a sequenced one (amends BS18).** If a token is not awaiting and holds a cursor, an unsequenced `book` (the cached subscribe reply) does not replace its full book or unset its cursor; it is counted (`dropped_by_reason["stale_unsequenced_book"]`). A book that arrives while the token is awaiting is applied as before. Implemented in M5b (M5a review item 5). |
 | OQ16 | **Decided 2026-12-15: a differing stale unsequenced book resyncs (refines OQ15).** If OQ15 would ignore an unsequenced `book` (token not awaiting, cursor set) but it differs from the local full book (`diff_levels > 0`), the session resyncs that token instead (`RESYNC_REQUESTED`, reason `seq_gap`, detail `"stale_book_differs"`), so an unsequenced kickoff or clarification book clear is picked up. An identical one is still only counted (`stale_unsequenced_book`). Implemented in M5b (M5b review). |
 | OQ17 | **Decided 2026-12-15: live book-mismatch counter.** When a sequenced `book` arrives whose `(epoch, seq)` equals the token's cursor, a difference from the local full book (`diff_levels > 0`) is counted as `book_mismatch_at_seq` (the book still replaces the local one). It is a live health signal replacing the deleted drift backstop. Implemented in M5b (M5b review). |
+| OQ18 | **Decided 2026-12-15: overflow resyncs every affected token (amends BS9 and M5 criterion 8).** `on_overflow(tokens)` resyncs every named token, awaiting ones included (an awaiting token's queued reply may be older than a dropped change, so applying it would silently miss that change). Together with the M6 rule that a book received before the token's resync request is not its reply, the stale queued reply is discarded and a fresh one is requested. The `lost_books` argument, `_Dropped.books` and `FrameScan.book_assets` are deleted. Implemented in M6 (M6 review B2). |
 | OQ2 | `book_retention = 30 days`. |
 | OQ3 | `synchronous=NORMAL`. |
 | OQ4 | No converter; a fresh `data_dir`. |
@@ -137,7 +138,7 @@ The first real run wrote about 2.5 GB an hour, 99% of it order-book data in wide
 | BS6 | The `ts` of frame-derived events is the receive time (OQ6). | F3, F4 |
 | BS7 | **Snapshot rule:** record when the token is awaiting, when its band differs, or when the last recorded snapshot is at least 10 min old; otherwise count `snapshot_unchanged` (OQ5). | NEX may send a book after every trade (F11). |
 | BS8 | Entries for awaiting tokens are dropped (as in the NEX rule). | F11 |
-| BS9 | **Targeted backpressure:** drop the newest frame, scan its book asset ids, and resync only the affected tokens that are not awaiting. The `feed.status` shape is unchanged (OQ7). | OA5 |
+| BS9 | **Targeted backpressure:** drop the newest frame, scan its book asset ids, and resync the affected tokens, awaiting ones included (amended by OQ18). The `feed.status` shape is unchanged (OQ7). | OA5 |
 | BS10 | `synchronous=NORMAL`, cache 64 MiB (OQ3). | USB flash |
 | BS11 | `book_retention = 30 days`, run hourly in bounded steps (OQ2). | OA6 |
 | BS12 | No converter; a fresh `data_dir`. Old data is read with plain SQL or tag `store-format-1` (OQ4). The next run on the new code uses a fresh `data_dir` chosen by the operator at R1: **neither** `/Volumes/poly/polymake-3h` nor `/Volumes/poly/polymake-nex` (the F1 capture). | RA2, F16 |
@@ -653,9 +654,10 @@ Acceptance criteria:
 20. `tests/runner/test_session.py`'s `published_per_hour` check counts `book.band_snapshot`, and `test_service.py`/`test_live_smoke.py`/`test_live_runner.py` expect band snapshots.
 
 ### M6. marketdata: connection receive time and drop-newest overflow
-Files: `src/polymake/marketdata/{connection,frames}.py`, `tests/marketdata/{test_connection,test_frame_scan}.py`
+Files: `src/polymake/marketdata/{connection,frames,session,stats}.py`, `tests/marketdata/{test_connection,test_frame_scan,test_session_band,test_session,test_stats}.py`
 
 **Adds:**
+- **(M6 review, 2026-12-15)** B1: a `book` received strictly before the token's resync request is not its reply (kept awaiting, counted `dropped_by_reason["pre_request_book"]`); the request time is the resync status's `ts`. S1: the processor handles the queued head before a pending overflow, so every overflow carry follows at least one processed frame. SNAPSHOT_TIMEOUT is measured in stream time (the last processed frame's `received_at`), so no retry fires while the reply may still be queued. OQ18: overflow resyncs every named token.
 - The reader stamps `received_at` (replacing M5's interim processing time).
 - On a full queue it drops the incoming frame and runs `frame_book_assets(text) -> FrameScan(assets | None, trades)`.
 - The processor calls `on_overflow(pending)` first (replacing M5's interim `on_overflow(None)`).
@@ -666,7 +668,7 @@ Files: `src/polymake/marketdata/{connection,frames}.py`, `tests/marketdata/{test
 Acceptance criteria:
 1. The scan over every curated `recv` line (old and F1) equals the `book`/`price_change` asset ids from `parse_frame`. `PONG` gives an empty set, a trade gives an empty set with `trades == 1`, and non-JSON gives `None`.
 2. Event `ts` equals the receive time.
-3. With queue max 5, 8 frames and a blocked publish: frames 6 to 8 are dropped, and the next `RESYNC_REQUESTED(BACKPRESSURE)` names exactly the dropped frames' non-awaiting tokens.
+3. With queue max 5, 8 frames and a blocked publish: frames 6 to 8 are dropped, and the next `RESYNC_REQUESTED(BACKPRESSURE)` names exactly the dropped frames' tokens (awaiting ones included, OQ18).
 4. An unclassifiable dropped frame leads to `on_overflow(None)`.
 5. A single-token resync reply as a one-element array or as a bare object (`nex_resync.jsonl` plus a synthetic variant of the other shape) clears awaiting.
 6. The other S11 criteria pass, and the reader has no `_queue.clear()`.

@@ -10,6 +10,10 @@ of a token that holds a cursor, OQ15; the runner reports them per hour), ``resyn
 gains ``seq_gap``, and ``mirror`` holds the live mirror check (BS21) by ``neg_risk`` class.
 ``book_mismatch_at_seq`` counts sequenced books at the token's cursor that differ from its full
 book (OQ17), a live health signal. The drift counters were deleted with the drift check (BS20).
+
+Overflow counters (M6, BS9): ``inbound_overflows`` counts episodes (from the first dropped frame
+until the runner hands the pending overflow to the core), ``overflow_frames_dropped`` the
+dropped frames and ``overflow_trades_lost`` the trades they carried.
 """
 
 from __future__ import annotations
@@ -39,6 +43,11 @@ class MarketDataStats:
     resyncs_by_reason: dict[str, int] = field(default_factory=dict[str, int])
     reconnects: int = 0
     inbound_overflows: int = 0
+    """Inbound overflow episodes (M6)."""
+    overflow_frames_dropped: int = 0
+    """Inbound frames dropped on a full queue (M6, BS9)."""
+    overflow_trades_lost: int = 0
+    """``last_trade_price`` messages in those frames (M6)."""
     snapshot_diff_levels: int = 0
     book_mismatch_at_seq: int = 0
     """Sequenced books at the token's cursor ``(epoch, seq)`` that differ from its full book

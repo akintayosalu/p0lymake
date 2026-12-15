@@ -14,6 +14,9 @@ Both are ``None`` when absent or null. Any other type makes the message ``Malfor
 The exchange ``hash`` key (on books and price-change entries) is not parsed: nothing used it
 after the legacy mapping went (book-storage BS23), and NEX sends it empty. Its value, of any
 type, is ignored.
+
+Book-storage plan M6 adds ``frame_book_assets``, the cheap scan of an inbound frame the runner
+drops on backpressure (BS9).
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ import json
 import re
 from collections.abc import Callable
 from decimal import Decimal
-from typing import Annotated, TypeAlias, cast
+from typing import Annotated, NamedTuple, TypeAlias, cast
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
@@ -33,6 +36,7 @@ __all__ = [
     "BookMsg",
     "ExchangeSeq",
     "FrameDecimal",
+    "FrameScan",
     "LastTradeMsg",
     "Level",
     "Malformed",
@@ -45,6 +49,7 @@ __all__ = [
     "TickSizeMsg",
     "TimestampMs",
     "UnknownMsg",
+    "frame_book_assets",
     "parse_frame",
 ]
 
@@ -249,6 +254,72 @@ def parse_frame(text: str) -> tuple[Msg, ...]:
         return (_parse_message(json.loads(text), text),)
     except (ValueError, ArithmeticError, RecursionError) as exc:  # JSONDecodeError: ValueError
         return (_malformed(f"invalid JSON frame: {exc}", text, None, ()),)
+
+
+# --- backpressure scan (book-storage M6, BS9) -------------------------------
+
+
+class FrameScan(NamedTuple):
+    """What a dropped frame carried, as far as the session core needs to know (BS9)."""
+
+    assets: frozenset[str] | None
+    """Asset ids of its ``book`` and ``price_change`` messages; ``None`` when any part of the
+    frame cannot be classified (the core then resyncs every token)."""
+    trades: int
+    """Its ``last_trade_price`` messages (lost for good)."""
+
+
+_UNCLASSIFIABLE = FrameScan(None, 0)
+
+
+def frame_book_assets(text: str) -> FrameScan:
+    """Scan one WS text frame for the tokens whose book data it carried. Pure; never raises.
+
+    Cheaper than ``parse_frame``: one ``json.loads`` and no field validation. ``"PONG"`` and
+    messages of other types give no assets. Text that is not JSON, a message that is not an
+    object or has no string ``event_type``, and a ``book``/``price_change`` message whose asset
+    ids cannot be read make ``assets`` ``None``.
+    """
+    if text == "PONG":
+        return FrameScan(frozenset(), 0)
+    try:
+        value: object = json.loads(text)
+    except (ValueError, RecursionError):  # JSONDecodeError is a ValueError
+        return _UNCLASSIFIABLE
+    items = cast(list[object], value) if isinstance(value, list) else [value]
+    assets: set[str] = set()
+    trades = 0
+    known = True
+    for item in items:
+        event_type = cast(_Obj, item).get("event_type") if isinstance(item, dict) else None
+        if not isinstance(event_type, str):
+            known = False
+        elif event_type == "book":
+            asset_id = cast(_Obj, item).get("asset_id")
+            if isinstance(asset_id, str):
+                assets.add(asset_id)
+            else:
+                known = False
+        elif event_type == "price_change":
+            known = _scan_price_changes(cast(_Obj, item), assets) and known
+        elif event_type == "last_trade_price":
+            trades += 1
+    return FrameScan(frozenset(assets) if known else None, trades)
+
+
+def _scan_price_changes(obj: _Obj, out: set[str]) -> bool:
+    """Add each entry's ``asset_id`` to ``out``; ``False`` if any cannot be read."""
+    entries = obj.get("price_changes")
+    if not isinstance(entries, list):
+        return False
+    ok = True
+    for entry in cast(list[object], entries):
+        asset_id = cast(_Obj, entry).get("asset_id") if isinstance(entry, dict) else None
+        if isinstance(asset_id, str):
+            out.add(asset_id)
+        else:
+            ok = False
+    return ok
 
 
 def _skip_ws(text: str, pos: int) -> int:

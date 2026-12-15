@@ -1002,8 +1002,8 @@ def test_c8_a_named_token_is_resynced_alone() -> None:
 
 
 def test_c8_none_covers_every_token_including_awaiting_ones() -> None:
-    """Interim (until M6): ``on_overflow(None)`` also re-requests the books of awaiting tokens,
-    because the connection's queue clear may have dropped their replies."""
+    """``on_overflow(None)`` (a dropped frame could not be classified) re-requests every token,
+    awaiting ones included."""
     rig = overflow_rig()
     actions = rig.overflow(None, T1)
     (p,) = rig.resyncs()
@@ -1028,15 +1028,21 @@ def test_c8_none_with_every_token_awaiting_still_re_requests() -> None:
     assert len(actions.send) == 2
 
 
-def test_c8_awaiting_tokens_are_skipped_even_when_named() -> None:
+def test_c8_awaiting_tokens_are_resynced_when_named() -> None:
+    """OQ18: an awaiting token's queued reply may be older than a dropped change."""
     rig = overflow_rig()
     actions = rig.overflow(frozenset({A, C}), T1)
     (p,) = rig.resyncs()
-    assert p.token_ids == (A,)
-    assert C not in "".join(actions.send)
-    nothing = rig.overflow(frozenset({C}), T2)
-    assert (nothing.send, nothing.publish) == ((), ())
-    assert len(rig.resyncs()) == 1
+    assert p.token_ids == tuple(sorted((A, C)))
+    assert p.reason is FeedReason.BACKPRESSURE
+    assert actions.send == (
+        *unsubscribe_frames(sorted((A, C)), rig.cfg),
+        *subscribe_frames(sorted((A, C)), rig.cfg),
+    )
+    assert rig.core.is_awaiting(A) and rig.core.is_awaiting(C)
+    awaiting_only = rig.overflow(frozenset({C}), T2)
+    assert C in "".join(awaiting_only.send)
+    assert len(rig.resyncs()) == 2
 
 
 def test_c8_foreign_and_empty_sets_do_nothing() -> None:
@@ -1049,12 +1055,13 @@ def test_c8_foreign_and_empty_sets_do_nothing() -> None:
     assert not rig.core.is_awaiting(A)
 
 
-def test_c8_a_second_overflow_skips_tokens_already_awaiting() -> None:
+def test_c8_a_second_overflow_requests_awaiting_tokens_again() -> None:
     rig = overflow_rig()
     rig.overflow(frozenset({A}), T1)
     again = rig.overflow(frozenset({A}), T2)
-    assert (again.send, again.publish) == ((), ())
-    assert len(rig.resyncs()) == 1
+    assert A in "".join(again.send)
+    assert len(rig.resyncs()) == 2
+    assert rig.stats.resyncs_by_reason.get("backpressure", 0) == 2
 
 
 def test_c8_a_resynced_token_drops_entries_until_its_book_then_continues_local_seq() -> None:
@@ -1071,6 +1078,50 @@ def test_c8_a_resynced_token_drops_entries_until_its_book_then_continues_local_s
     back = rig.frame(book_text(A, A_BIDS, A_ASKS), at=T3)
     (snap,) = back.publish
     assert isinstance(snap, BandSnapshot) and snap.payload.local_seq == 2
+
+
+# --- M6 review B1: a book received before the resync request is not its reply ----------------
+
+
+def test_b1_tick_resync_discards_the_old_queued_reply_then_applies_the_real_one() -> None:
+    rig = make_rig(tokens=(A, B))
+    rig.connect(T0)
+    # The first reply sat in the inbound queue (received at T0 + 1 s, processed late).
+    rig.clock.set(T0 + sec(60))
+    rig.take(rig.core.on_tick())  # SNAPSHOT_TIMEOUT resync at T0 + 60 s
+    (p,) = rig.resyncs()
+    assert p.reason is FeedReason.SNAPSHOT_TIMEOUT
+    n = len(rig.events)
+    old = rig.frame(book_text(A, A_BIDS, A_ASKS), at=T0 + sec(1))
+    assert old.publish == () and rig.events[n:] == []
+    assert rig.core.is_awaiting(A)
+    assert counter(rig.stats, "pre_request_book") == 1
+    real = rig.frame(book_text(A, A_BIDS, A_ASKS), at=T0 + sec(61))
+    (snap,) = [e for e in real.publish if isinstance(e, BandSnapshot)]
+    assert snap.payload.token_id == A
+    assert not rig.core.is_awaiting(A)
+
+
+def test_b1_overflow_resync_discards_an_older_queued_post_trade_book() -> None:
+    rig = overflow_rig()
+    rig.overflow(frozenset({A}), T2)
+    older = rig.frame(book_text(A, A_BIDS, A_ASKS), at=T1)  # received before the request
+    assert older.publish == ()
+    assert rig.core.is_awaiting(A)
+    assert counter(rig.stats, "pre_request_book") == 1
+    fresh = rig.frame(book_text(A, A_BIDS, A_ASKS), at=T3)
+    assert any(isinstance(e, BandSnapshot) for e in fresh.publish)
+    assert not rig.core.is_awaiting(A)
+
+
+def test_b1_a_book_received_exactly_at_the_request_time_is_applied() -> None:
+    """Strict ``<``: CF21 ties sort the status first, so the book is the reply."""
+    rig = overflow_rig()
+    rig.overflow(frozenset({A}), T2)
+    tie = rig.frame(book_text(A, A_BIDS, A_ASKS), at=T2)
+    assert any(isinstance(e, BandSnapshot) for e in tie.publish)
+    assert not rig.core.is_awaiting(A)
+    assert counter(rig.stats, "pre_request_book") == 0
 
 
 # =============================================================================================
