@@ -19,6 +19,8 @@ EXPECTED_FIELDS = {
     "resyncs_by_reason",
     "reconnects",
     "inbound_overflows",
+    "overflow_frames_dropped",
+    "overflow_trades_lost",
     "snapshot_diff_levels",
     "unassigned_tokens",
     "snapshot_retries_exhausted",

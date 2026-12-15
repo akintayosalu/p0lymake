@@ -1,16 +1,30 @@
 """Connection runner: one shard's WebSocket, reconnect loop and async tasks.
 
-Plan: docs/plans/phase1-marketdata.md step S11 (MD8, MD12).
+Plans: docs/plans/phase1-marketdata.md step S11 (MD8, MD12) and
+docs/plans/phase1-book-storage.md step M6 (BS6, BS9).
 
 Per connection attempt the runner connects, carries out ``core.on_connected`` and then runs:
 
-- the **reader**, which appends every frame to a bounded inbound queue and never awaits the
-  bus (MD8). On overflow it clears the queue, counts it and flags it for the processor;
+- the **reader**, which stamps each frame with its receive time and appends it to a bounded
+  inbound queue, never awaiting the bus (MD8). The frame being processed still holds its place,
+  so the queue bounds every frame received and not yet carried out. On a full queue the reader
+  drops the incoming (newest) frame and scans it with ``frame_book_assets`` (BS9): the dropped
+  frames' assets and trades accumulate for the processor until it takes them.
+  ``stats.overflow_frames_dropped`` and ``stats.overflow_trades_lost`` count every dropped
+  frame; ``stats.inbound_overflows`` counts episodes (first drop until the processor takes them);
 - the **pinger**, which sends ``PING`` every ``ping_interval`` and ends the connection
   (``PING_TIMEOUT``) once no frame at all has arrived for ``pong_timeout``;
 - the **ticker**, which asks the processor for a ``core.on_tick()`` once a second;
-- the **processor**, which per pass carries out ``on_overflow`` (when flagged), else a due
-  ``on_tick``, else ``on_frame`` for one frame, awaiting ``publish`` for each event.
+- the **processor**, which per pass carries out a due ``on_tick`` (its ``stream_time`` is the
+  last processed frame's ``received_at`` while frames are queued, else ``None``, so a snapshot
+  timeout never fires while the reply may still be queued), else ``on_frame`` for the
+  oldest frame with its receive time (BS6), awaiting ``publish`` for each event. Right after
+  removing that frame from the queue, before any await, it takes the pending dropped frames and
+  carries out ``on_overflow`` for them (their asset union, or ``None`` if any was
+  unclassifiable). Every frame still queued then was received before every dropped frame, so
+  the resync comes before any frame received after the drop, and each overflow carry follows at
+  least one processed frame (no starvation under sustained overload). The older queued frames
+  for the resynced tokens are discarded by the core (BS8, B1).
 
 **One ordered output (criterion 17).** Every carry (``on_connected``, the processor, the
 ``DISCONNECTED`` carry, ``apply``, ``stop``) queues its events in ``_pending`` and takes the
@@ -36,7 +50,8 @@ import logging
 import random
 from collections import deque
 from collections.abc import Awaitable, Callable
-from datetime import timedelta
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import NamedTuple
 
@@ -45,7 +60,7 @@ from polymake.contracts.clock import Clock
 from polymake.events import FeedReason
 from polymake.events.base import EventBase
 from polymake.marketdata.config import MarketDataConfig
-from polymake.marketdata.frames import parse_frame
+from polymake.marketdata.frames import FrameScan, frame_book_assets, parse_frame
 from polymake.marketdata.session import Actions, SessionCore
 from polymake.marketdata.stats import MarketDataStats
 from polymake.marketdata.transport import WsClosed, WsConnection, WsTransport
@@ -64,6 +79,20 @@ class _End(NamedTuple):
     reason: FeedReason
     detail: str | None
     fatal: bool = False
+
+
+@dataclass
+class _Dropped:
+    """What the frames dropped in one overflow episode carried (BS9)."""
+
+    assets: set[str] | None = field(default_factory=set[str])
+    """``book``/``price_change`` asset ids; ``None`` once a dropped frame was unclassifiable."""
+
+    def add(self, scan: FrameScan) -> None:
+        if self.assets is not None and scan.assets is not None:
+            self.assets.update(scan.assets)
+        else:
+            self.assets = None
 
 
 class _FatalError(Exception):
@@ -122,9 +151,13 @@ class ShardConnection:
         self._pending: deque[EventBase] = deque()
         """Computed events not yet published, in compute order."""
         # Per-connection state shared by the tasks.
-        self._queue: deque[str] = deque()
+        self._queue: deque[tuple[str, datetime]] = deque()
+        """Received frames with their receive time; the head is the one being processed."""
         self._wake = asyncio.Event()
-        self._overflow = False
+        self._dropped: _Dropped | None = None
+        self._processed_at = clock.now()
+        """``received_at`` of the last processed frame (the connect time before the first)."""
+        """The current overflow episode's dropped frames, until the processor takes them."""
         self._tick_due = False
         self._last_frame = clock.now()
 
@@ -225,13 +258,14 @@ class ShardConnection:
 
     async def _session(self, conn: WsConnection, conn_id: str) -> _End:
         self._queue.clear()
-        self._overflow = False
+        self._dropped = None
         self._tick_due = False
         try:
             await self._carry(self._core.on_connected(conn_id), conn)
         except Exception as exc:
             return _end_from(exc)
         self._last_frame = self._clock.now()  # a slow CONNECTED publish is not silence
+        self._processed_at = self._last_frame
         *others, processor = tasks = [
             asyncio.create_task(coro)
             for coro in (self._read(conn), self._ping(conn), self._tick(), self._process(conn))
@@ -262,13 +296,22 @@ class ShardConnection:
     async def _read(self, conn: WsConnection) -> _End:
         while True:
             text = await conn.recv()
-            self._last_frame = self._clock.now()
+            received_at = self._last_frame = self._clock.now()
             if len(self._queue) >= self._cfg.inbound_queue_max:
-                self._queue.clear()
-                self._overflow = True
-                self._stats.inbound_overflows += 1
-            self._queue.append(text)
+                self._drop(text)
+            else:
+                self._queue.append((text, received_at))
             self._wake.set()
+
+    def _drop(self, text: str) -> None:
+        """Drop the newest frame on a full queue and note what it carried (BS9)."""
+        scan = frame_book_assets(text)
+        self._stats.overflow_frames_dropped += 1
+        self._stats.overflow_trades_lost += scan.trades
+        if self._dropped is None:
+            self._stats.inbound_overflows += 1
+            self._dropped = _Dropped()
+        self._dropped.add(scan)
 
     async def _ping(self, conn: WsConnection) -> _End:
         next_ping = self._clock.now() + self._cfg.ping_interval
@@ -290,23 +333,33 @@ class ShardConnection:
 
     async def _process(self, conn: WsConnection) -> _End:
         while True:
-            if self._overflow:
-                self._overflow = False
-                # Interim (M5): every token that is not awaiting, until M6 names them.
-                await self._carry_checked(self._core.on_overflow(None), conn)
-                continue
             if self._tick_due:
                 self._tick_due = False
-                await self._carry_checked(self._core.on_tick(), conn)
+                stream_time = self._processed_at if self._queue else None
+                await self._carry_checked(self._core.on_tick(stream_time=stream_time), conn)
                 continue
             if self._queue:
-                msgs = parse_frame(self._queue.popleft())
-                # Interim (M5): processing time stands in for the receive time until M6.
-                actions = self._core.on_frame(msgs, received_at=self._clock.now())
+                text, received_at = self._queue[0]
+                actions = self._core.on_frame(parse_frame(text), received_at=received_at)
                 await self._carry_checked(actions, conn)
+                self._queue.popleft()  # only now: the frame held its place while carried out
+                self._processed_at = received_at
+                await self._carry_overflow(conn)  # taken before any await (S1)
                 continue
             self._wake.clear()
             await self._wake.wait()
+
+    async def _carry_overflow(self, conn: WsConnection) -> None:
+        """Take the pending dropped frames, if any, and carry out ``on_overflow`` (BS9).
+
+        Called only after a ``popleft``: a drop needs a full queue (``inbound_queue_max >= 1``),
+        so a frame is always queued when one is pending and its removal reaches this call.
+        """
+        dropped, self._dropped = self._dropped, None
+        if dropped is None:
+            return
+        tokens = None if dropped.assets is None else frozenset(dropped.assets)
+        await self._carry_checked(self._core.on_overflow(tokens), conn)
 
     # --- carrying out actions --------------------------------------------------------------
 
