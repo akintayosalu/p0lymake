@@ -1,4 +1,10 @@
-"""S14: market data through the real bus, recorder and SQLite store (plan S14, CF13, CF14).
+"""S14, rewritten for band events: market data through the real bus, recorder and SQLite store.
+
+Plan: docs/plans/phase1-book-storage.md step M5 (criterion 19; CF21), keeping S14 criteria 1 to
+4 and 6 to 9 in band terms. Band events are not in ``replay``: each recorded token's events come
+from ``read_book`` and are merged with ``replay`` by ``ts`` (``gaps.merge_timeline``; a
+``feed.status`` sorts first at equal ``ts``). The virtual clock ticks 1 microsecond per ``now()``
+call so every event has its own ``ts`` and the merge is unambiguous.
 
 The wiring is only here. ``MarketDataService`` runs over ``ScriptedWsTransport`` replaying the
 recorded fixtures; discovery events are synthetic, built from the fixture market's real ids.
@@ -22,7 +28,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
@@ -31,8 +37,6 @@ import pytest
 
 from polymake.bus.inprocess import InProcessBus
 from polymake.events import (
-    BookDelta,
-    BookSnapshot,
     FeedReason,
     FeedStatus,
     FeedStatusKind,
@@ -45,6 +49,7 @@ from polymake.events import (
     parse_event,
 )
 from polymake.events.base import EventBase
+from polymake.events.book import BandDelta, BandEvent, BandSnapshot
 from polymake.events.market import LifecyclePayload
 from polymake.events.primitives import Component, LifecycleState
 from polymake.marketdata.config import MarketDataConfig
@@ -53,7 +58,7 @@ from polymake.marketdata.universe import Universe, rehydrate_universe
 from polymake.store.recorder import Recorder
 from polymake.store.sqlite import SqliteEventStore
 from tests.conftest import T0, FixedClock, t
-from tests.integration.gaps import gap_validity, valid_intervals
+from tests.integration.gaps import gap_validity, merge_timeline, valid_intervals
 from tests.marketdata._universe_helpers import discovered, info
 from tests.marketdata.fakes import AwaitSend, Close, Recv, ScriptedWsTransport, Step, VTime, Wait
 from tests.marketdata.ws_helpers import CAVS, HEAT, lines, recv_data
@@ -64,7 +69,8 @@ GUARD = 30.0  # hang guard only, never a real wait
 MARKET_ID = "nba-heat-cavs"
 CONDITION = "0xb44baeecc0fa83f75ac0a97c56e6df8c680bbcc3ec1a38c27eafe0055c7f5184"
 BOTH = tuple(sorted((HEAT, CAVS)))
-SERVICE_TYPES = {"feed.status", "book.snapshot", "book.delta", "trade.observed"}
+SERVICE_TYPES = {"feed.status", "book.band_snapshot", "book.band_delta", "trade.observed"}
+BAND_TYPES = {"book.band_snapshot", "book.band_delta"}
 
 
 # --- fixtures as scripts -------------------------------------------------------------------
@@ -92,18 +98,6 @@ def attempt(frames: Sequence[str], *tail: Step) -> list[Step]:
     return [AwaitSend(is_opening), *(Recv(f) for f in frames), Recv(sentinel()), *tail]
 
 
-def elements(array: str) -> list[str]:
-    """The verbatim element substrings of a trimmed array frame (separator is a comma)."""
-    out: list[str] = []
-    pos = 1
-    while True:
-        _, end = json.JSONDecoder().raw_decode(array, pos)
-        out.append(array[pos:end])
-        if array[end] == "]":
-            return out
-        pos = end + 1
-
-
 # --- wiring --------------------------------------------------------------------------------
 
 
@@ -123,16 +117,24 @@ def life(from_state: str | None, to_state: str, vt: VTime, **extra: Any) -> Mark
     return MarketLifecycleChanged(ts=vt.now(), source=Component.DISCOVERY, payload=payload)
 
 
+class TickVTime(VTime):
+    """``VTime`` whose ``now()`` advances 1 microsecond per call, so every ``ts`` is unique."""
+
+    def now(self) -> datetime:
+        self._now += timedelta(microseconds=1)
+        return self._now
+
+
 class FlakyStore(SqliteEventStore):
     """Holds every write until ``gate`` is set; permanently fails one ``local_seq == 3`` delta."""
 
     gate = asyncio.Event()
-    doomed: BookDelta | None = None
+    doomed: BandDelta | None = None
 
     async def append_many(self, events: Sequence[EventBase]) -> list[int]:
         await self.gate.wait()
         for e in events:
-            if self.doomed is None and isinstance(e, BookDelta) and e.payload.local_seq == 3:
+            if self.doomed is None and isinstance(e, BandDelta) and e.payload.local_seq == 3:
                 FlakyStore.doomed = e
         if self.doomed is not None and any(e.event_id == self.doomed.event_id for e in events):
             raise OSError("disk says no")
@@ -182,7 +184,7 @@ async def rig(
     store_cls: type[SqliteEventStore] = SqliteEventStore,
 ) -> AsyncGenerator[Rig]:
     store = await store_cls.open(path, clock=FixedClock(T0))
-    vt = VTime(start)
+    vt = TickVTime(start)
     vt.auto = False
     bus = InProcessBus()
     transport = ScriptedWsTransport(scripts, vt)
@@ -215,6 +217,7 @@ async def rig(
 @dataclass
 class Done:
     events: list[EventBase]
+    """``replay`` merged with every ``read_book`` by ``ts`` (CF21 timeline)."""
     path: Path
     stats: dict[str, int]
     transport: ScriptedWsTransport
@@ -225,6 +228,19 @@ async def replay(path: Path, types: Sequence[type[EventBase]] | None = None) -> 
     store = await SqliteEventStore.open(path, clock=FixedClock(T0))
     try:
         return [se.event async for se in store.replay(types=types)]
+    finally:
+        await store.close()
+
+
+async def timeline(path: Path) -> list[EventBase]:
+    """``replay`` and ``read_book`` of both tokens, merged (criterion 19)."""
+    store = await SqliteEventStore.open(path, clock=FixedClock(T0))
+    try:
+        replayed = [se.event async for se in store.replay()]
+        band: list[BandEvent] = []
+        for token in (HEAT, CAVS):
+            band.extend([e async for e in store.read_book(token)])
+        return merge_timeline(replayed, band)
     finally:
         await store.close()
 
@@ -242,7 +258,7 @@ async def play(
             await r.announce()
         await body(r)
     stats = dict(r.svc.stats.events_by_type)
-    return Done(await replay(path), path, stats, r.transport, r.conflicts)
+    return Done(await timeline(path), path, stats, r.transport, r.conflicts)
 
 
 async def one_attempt(r: Rig) -> None:
@@ -283,7 +299,7 @@ def book_seqs(events: Sequence[EventBase], token: str) -> list[int]:
     return [
         e.payload.local_seq
         for e in events
-        if isinstance(e, BookSnapshot | BookDelta) and e.payload.token_id == token
+        if isinstance(e, BandSnapshot | BandDelta) and e.payload.token_id == token
     ]
 
 
@@ -304,12 +320,12 @@ def test_c1_session_store_has_the_run_in_replay_order(session: Done) -> None:
     assert isinstance(connected, FeedStatus) and connected.payload.token_ids == BOTH
     assert isinstance(disconnected, FeedStatus)
     assert disconnected.payload.reason is FeedReason.SHUTDOWN
-    assert {type(e) for e in ev[2:-2]} == {BookSnapshot, BookDelta, TradeObserved}
+    assert {type(e) for e in ev[2:-2]} == {BandSnapshot, BandDelta, TradeObserved}
     for token in (HEAT, CAVS):
         first = next(
-            e for e in ev if isinstance(e, BookSnapshot | BookDelta) and e.payload.token_id == token
+            e for e in ev if isinstance(e, BandSnapshot | BandDelta) and e.payload.token_id == token
         )
-        assert isinstance(first, BookSnapshot) and first.payload.local_seq == 1
+        assert isinstance(first, BandSnapshot) and first.payload.local_seq == 1
 
 
 def test_c2_local_seq_is_exactly_1_to_n_per_token(session: Done) -> None:
@@ -326,7 +342,7 @@ def test_c3_each_token_is_valid_from_first_snapshot_to_shutdown(session: Done) -
         first = next(
             i
             for i, e in enumerate(ev)
-            if isinstance(e, BookSnapshot) and e.payload.token_id == token
+            if isinstance(e, BandSnapshot) and e.payload.token_id == token
         )
         (iv,) = valid_intervals(ev)[token]
         assert (iv.start, iv.end, iv.end_kind) == (first, shutdown, "disconnected")
@@ -349,24 +365,26 @@ def test_c4_reconnect_gives_one_gap_per_token(reconnect: Done) -> None:
         assert (one.end, one.end_kind) == (disc, "disconnected")
         assert two.start > conn2 and two.end_kind == "disconnected"
         resumed = ev[two.start]
-        assert isinstance(resumed, BookSnapshot)
+        assert isinstance(resumed, BandSnapshot)
         assert resumed.payload.local_seq == before[-1] + 1
     assert gap_validity(ev)[1] == []
 
 
-# --- 5: raw --------------------------------------------------------------------------------
+# --- 5: band storage -----------------------------------------------------------------------
 
 
-def test_c5_raw_is_element_substring_for_snapshots_and_frame_for_deltas(session: Done) -> None:
-    frames = set(frames_1())
-    parts = elements(frames_1()[0])
-    books = [e for e in session.events if isinstance(e, BookSnapshot | BookDelta)]
-    for e in books:
-        p = e.payload
-        if isinstance(e, BookSnapshot) and p.local_seq == 1:
-            assert p.raw in parts and json.loads(p.raw)["asset_id"] == p.token_id
-        else:
-            assert p.raw in frames
+def test_c5_band_events_live_in_the_book_tables_and_never_in_events(session: Done) -> None:
+    con = sqlite3.connect(f"file:{session.path}?mode=ro", uri=True)
+    try:
+        types = {str(r[0]) for r in con.execute("SELECT DISTINCT type FROM events")}
+        book_rows = int(con.execute("SELECT count(*) FROM book_event").fetchone()[0])
+    finally:
+        con.close()
+    assert not {t for t in types if t.startswith("book.")}
+    band = [e for e in session.events if isinstance(e, BandSnapshot | BandDelta)]
+    assert book_rows == len(band) > 0
+    for e in band:  # the stored event is the published one: it round-trips through the codecs
+        assert parse_event(dump_event(e)) == e
 
 
 # --- 6: restart (MD11) ---------------------------------------------------------------------
@@ -448,14 +466,14 @@ async def test_c8_a_lost_book_event_shows_as_a_gap(tmp_path: Path) -> None:
     assert (r.recorder.failed, r.recorder.abandoned) == (1, 0)
     doomed = FlakyStore.doomed
     assert doomed is not None
-    ev = await replay(tmp_path / "s.db")
+    ev = await timeline(tmp_path / "s.db")
     token = doomed.payload.token_id
     assert 3 not in book_seqs(ev, token)
     intervals = valid_intervals(ev)
     (iv,) = intervals[token]
     broken = ev[cast("int", iv.end)]
     assert iv.end_kind == "seq_break"
-    assert isinstance(broken, BookDelta) and broken.payload.local_seq == 4
+    assert isinstance(broken, BandSnapshot | BandDelta) and broken.payload.local_seq == 4
     (other,) = intervals[HEAT if token == CAVS else CAVS]
     assert other.end_kind == "disconnected"
     assert len(gap_validity(ev)[1]) == 1
@@ -464,23 +482,31 @@ async def test_c8_a_lost_book_event_shows_as_a_gap(tmp_path: Path) -> None:
 # --- 9: measurement check (MD9b, CF14) -----------------------------------------------------
 
 
-def test_c9_stats_match_store_counts_and_the_store_can_be_measured(
-    session: Done, capsys: pytest.CaptureFixture[str]
-) -> None:
-    replayed = Counter(e.type for e in session.events)
-    assert session.stats == {k: v for k, v in replayed.items() if k in SERVICE_TYPES}
+def test_c9_stats_match_store_counts(session: Done) -> None:
+    counted = Counter(e.type for e in session.events)
+    assert session.stats == {k: v for k, v in counted.items() if k in SERVICE_TYPES}
     con = sqlite3.connect(f"file:{session.path}?mode=ro", uri=True)
     try:
-        rows = con.execute(
-            "SELECT type, count(*), sum(length(body)) FROM events GROUP BY type"
-        ).fetchall()
+        rows = con.execute("SELECT type, count(*) FROM events GROUP BY type").fetchall()
+        book = con.execute("SELECT count(*), sum(is_snapshot) FROM book_event").fetchone()
+        levels = int(con.execute("SELECT count(*) FROM book_level").fetchone()[0])
     finally:
         con.close()
-    assert {str(r[0]): int(r[1]) for r in rows} == dict(replayed)
-    book_bytes = sum(int(r[2]) for r in rows if str(r[0]).startswith("book."))
-    with capsys.disabled():
-        print(
-            f"\nMD9b template: book-event body bytes={book_bytes}, "
-            f"file size={session.path.stat().st_size}, counts={dict(replayed)}"
-        )
-    assert book_bytes > 0
+    assert {str(r[0]): int(r[1]) for r in rows} == {
+        k: v for k, v in counted.items() if k not in BAND_TYPES
+    }
+    assert (int(book[0]), int(book[1])) == (
+        counted["book.band_snapshot"] + counted["book.band_delta"],
+        counted["book.band_snapshot"],
+    )
+    assert levels >= counted["book.band_snapshot"]
+
+
+# --- 19: gaps.py is band-only ---------------------------------------------------------------
+
+
+def test_c19_gaps_module_names_no_legacy_book_event_type() -> None:
+    import re
+
+    source = (Path(__file__).parent / "gaps.py").read_text()
+    assert re.search(r"\bBook(Snapshot|Delta)\b", source) is None

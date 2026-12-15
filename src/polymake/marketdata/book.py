@@ -35,6 +35,7 @@ from polymake.events.book import SideLevel
 from polymake.events.primitives import to_micros
 
 __all__ = [
+    "AnyLevel",
     "BandLevels",
     "BandStep",
     "BestPair",
@@ -94,7 +95,11 @@ class NoBase(BaseModel):
 CheckResult: TypeAlias = Match | Mismatch | Crossed | NoBase
 
 
-def _side_map(levels: Iterable[PriceLevel]) -> dict[Decimal, Decimal]:
+AnyLevel: TypeAlias = PriceLevel | BandPriceLevel
+"""A book level: the legacy one or ``events.book.PriceLevel`` (both have price and size)."""
+
+
+def _side_map(levels: Iterable[AnyLevel]) -> dict[Decimal, Decimal]:
     """Price to size; a later duplicate price wins and size 0 means no level."""
     out: dict[Decimal, Decimal] = {}
     for level in levels:
@@ -119,7 +124,7 @@ class TokenBook:
     def has_base(self) -> bool:
         return self._based
 
-    def apply_snapshot(self, bids: Sequence[PriceLevel], asks: Sequence[PriceLevel]) -> None:
+    def apply_snapshot(self, bids: Sequence[AnyLevel], asks: Sequence[AnyLevel]) -> None:
         """Replace the whole book (W-BOOK). Size-0 levels are dropped; inputs are not aliased."""
         self._bids = _side_map(bids)
         self._asks = _side_map(asks)
@@ -344,7 +349,7 @@ def _diff_side(ours: Mapping[Decimal, Decimal], theirs: Mapping[Decimal, Decimal
 
 
 def diff_levels(
-    book: TokenBook, bids: Sequence[PriceLevel], asks: Sequence[PriceLevel]
+    book: TokenBook, bids: Sequence[AnyLevel], asks: Sequence[AnyLevel]
 ) -> int | NoBase:
     """Number of (side, price) levels whose sizes differ; a level missing on one side counts.
 

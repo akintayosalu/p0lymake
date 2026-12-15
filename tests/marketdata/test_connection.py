@@ -30,14 +30,13 @@ import pytest
 
 from polymake.contracts import BusClosedError
 from polymake.events import (
-    BookDelta,
-    BookSnapshot,
     FeedReason,
     FeedStatus,
     FeedStatusKind,
     FeedStatusPayload,
 )
 from polymake.events.base import EventBase
+from polymake.events.book import BandDelta, BandSnapshot
 from polymake.marketdata.config import MarketDataConfig
 from polymake.marketdata.connection import ShardConnection
 from polymake.marketdata.frames import parse_frame
@@ -203,7 +202,7 @@ def expected_payloads(frames: Sequence[str]) -> list[tuple[type, object]]:
     )
     events = list(core.on_connected("s0.c1").publish)
     for f in frames:
-        events.extend(core.on_frame(parse_frame(f)).publish)
+        events.extend(core.on_frame(parse_frame(f), received_at=T0).publish)
     return [(type(e), e.payload) for e in events]
 
 
@@ -303,16 +302,16 @@ async def test_c7_replay_conn1_then_conn2_continues_local_seq() -> None:
         last: dict[str, int] = {}
         first_snaps: dict[str, int] = {}
         for e in r.events:
-            if isinstance(e, BookSnapshot | BookDelta):
+            if isinstance(e, BandSnapshot | BandDelta):
                 p = e.payload
                 if p.token_id in last:
                     assert p.local_seq == last[p.token_id] + 1  # also across the reconnect
                 last[p.token_id] = p.local_seq
-                if isinstance(e, BookSnapshot):
+                if isinstance(e, BandSnapshot):
                     first_snaps.setdefault(p.token_id, p.local_seq)
         assert first_snaps == {HEAT: 1, CAVS: 1}
         connected = [i for i, e in enumerate(r.events) if is_status(e, K.CONNECTED)]
-        assert any(isinstance(e, BookSnapshot) for e in r.events[connected[1] :])
+        assert any(isinstance(e, BandSnapshot) for e in r.events[connected[1] :])
 
 
 # --- 8 ------------------------------------------------------------------------------------
@@ -323,7 +322,7 @@ async def test_c8_backpressure_resyncs_without_blocking_reader() -> None:
     events: list[EventBase] = []
 
     async def publish(ev: EventBase) -> None:
-        if isinstance(ev, BookSnapshot | BookDelta):
+        if isinstance(ev, BandSnapshot | BandDelta):
             await gate.wait()
         events.append(ev)
 
@@ -342,6 +341,8 @@ async def test_c8_backpressure_resyncs_without_blocking_reader() -> None:
         )
         nxt = next(e.payload for e in events[n:] if isinstance(e, FeedStatus))
         assert (nxt.kind, nxt.reason) == (K.RESYNC_REQUESTED, FeedReason.BACKPRESSURE)
+        # Interim ``on_overflow(None)`` (until M6): every token, awaiting ones included (CAVS had
+        # no book yet), because the queue clear may have dropped their replies.
         assert nxt.token_ids == tuple(sorted(TOKENS))
         sent = [s for _, s in r.transport.sent]
         assert [json.loads(s)["operation"] for s in sent[1:3]] == ["unsubscribe", "subscribe"]
@@ -425,7 +426,9 @@ async def test_c11_tick_runs_each_second_so_drift_backstop_fires(
             return real_tick()
 
         monkeypatch.setattr(r.core, "on_tick", spy)
-        await r.until(lambda: sum(isinstance(e, BookDelta) for e in r.events) == 1)
+        # The mismatching change is out of the 5 cent band, so no band event is published;
+        # the drift check (kept until M5b) still sees it on the full book.
+        await r.until(lambda: r.stats.bbo_mismatch_total == 1)
         await r.vt.advance(62)
         resyncs = [p for p in r.statuses() if p.kind is K.RESYNC_REQUESTED]
         assert [(p.token_ids, p.reason) for p in resyncs] == [((HEAT,), FeedReason.BBO_MISMATCH)]
@@ -540,7 +543,7 @@ def array_reply() -> str:
 def assert_contiguous(events: Sequence[EventBase]) -> None:
     last: dict[str, int] = {}
     for e in events:
-        if isinstance(e, BookSnapshot | BookDelta):
+        if isinstance(e, BandSnapshot | BandDelta):
             p = e.payload
             if p.token_id in last:
                 assert p.local_seq == last[p.token_id] + 1
@@ -575,7 +578,7 @@ async def test_c17_overflow_during_blocked_tick_resyncs_before_any_later_frame()
 
 
 async def test_c17_apply_publishes_after_the_frame_it_raced_with() -> None:
-    gate = Gate(lambda ev: isinstance(ev, BookSnapshot))
+    gate = Gate(lambda ev: isinstance(ev, BandSnapshot))
     async with running([[AwaitSend(is_opening), Recv(array_reply())]], publish=gate.publish) as r:
         await r.until(lambda: gate.entered)
         actions = r.core.remove_tokens({HEAT}, FeedReason.LIFECYCLE)  # computed after the frame
@@ -585,7 +588,7 @@ async def test_c17_apply_publishes_after_the_frame_it_raced_with() -> None:
         await apply
         await r.vt.settle()
         tail = [type(e) for e in gate.events[-3:]]
-        assert tail == [BookSnapshot, BookSnapshot, FeedStatus]
+        assert tail == [BandSnapshot, BandSnapshot, FeedStatus]
         assert status_is(K.UNSUBSCRIBED)(gate.events[-1])
 
 
@@ -645,7 +648,7 @@ async def test_c18_second_stop_waits_for_the_first() -> None:
 
 
 async def test_c17_disconnect_waits_for_current_actions_so_local_seq_stays_contiguous() -> None:
-    gate = Gate(lambda ev: isinstance(ev, BookSnapshot))
+    gate = Gate(lambda ev: isinstance(ev, BandSnapshot))
     scripts: list[list[Step]] = [
         [AwaitSend(is_opening), Recv(array_reply()), Close(1006, "")],
         [AwaitSend(is_opening), Recv(array_reply())],
@@ -655,9 +658,9 @@ async def test_c17_disconnect_waits_for_current_actions_so_local_seq_stays_conti
         await r.until(lambda: gate.entered)
         await r.vt.settle()  # the Close arrives while the frame's events are being published
         gate.release()
-        await r.until(lambda: sum(isinstance(e, BookSnapshot) for e in gate.events) == 4)
+        await r.until(lambda: sum(isinstance(e, BandSnapshot) for e in gate.events) == 4)
         kinds = [e.payload.kind if isinstance(e, FeedStatus) else type(e) for e in gate.events]
-        assert kinds[:5] == [K.CONNECTED, BookSnapshot, BookSnapshot, K.DISCONNECTED, K.CONNECTED]
+        assert kinds[:5] == [K.CONNECTED, BandSnapshot, BandSnapshot, K.DISCONNECTED, K.CONNECTED]
         assert_contiguous(gate.events)
 
 

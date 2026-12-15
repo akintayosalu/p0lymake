@@ -1,21 +1,59 @@
-"""Session core: one connection's tokens, books and gap bookkeeping (no I/O).
+"""Session core: one connection's tokens, books, sequence cursors and gaps (no I/O).
 
-Plan: docs/plans/phase1-marketdata.md step S10 (MD7, MD8, MD12, CF2, CF13, FS1 to FS5).
+Plans: docs/plans/phase1-marketdata.md step S10 (MD7, MD8, MD12, CF2, FS1 to FS5) and
+docs/plans/phase1-book-storage.md step M5 (BS6 to BS9, BS15, BS18, BS19, BS21; 2.5, CF21).
 
 Every method returns ``Actions``: frames to send and events to publish, in order. The runner
 (S11) carries them out. Pure apart from the injected clock and ``SeqCounter``.
 
-- A snapshot replaces the token's book and ends its awaiting state and any drift episode.
-- A delta for a token that is not awaiting is applied and checked; mismatches are counted and
-  fed to the token's ``DriftBackstop`` but never resync on their own (MD7).
-- ``on_tick`` resyncs tokens whose backstop is due (at most once per ``min_resync_interval``)
-  and tokens that waited ``snapshot_timeout`` for a snapshot (up to ``max_snapshot_retries``;
-  the exhaustion ERROR is logged once per token per connection).
+- ``on_frame(msgs, *, received_at)`` maps each message with ``map_inputs``. Every event built
+  from a frame has ``ts = received_at`` (BS6); ``FeedStatus`` events use the clock.
+- **Books.** A book replaces the token's full book (size-0 levels dropped), ends its awaiting
+  state and any drift episode, and sets its cursor to the book's ``(epoch, seq)``, or unsets it
+  for an unsequenced book (F11). A book-recorded token publishes a ``BandSnapshot`` of
+  ``restrict(book)`` when it was awaiting, when that band differs from its current band (after
+  deltas), or when its last recorded snapshot is at least ``snapshot_record_interval`` old;
+  otherwise ``snapshot_unchanged`` is counted (BS7).
+- **Sequence gate (BS18, BS19).** Per token, each entry is checked against the cursor in frame
+  order. An entry is sequenced iff it has a ``seq >= 0`` and a non-empty ``epoch``; anything
+  else is unsequenced, so band payloads (both or neither) always validate. With no cursor an
+  entry is applied (a sequenced one sets the cursor; an unsequenced one counts
+  ``unsequenced_entry``). With a cursor ``(E, S)``: ``(E, S + 1)`` is applied, ``(E, <= S)`` is
+  a ``duplicate_entry``, and an unsequenced entry, another epoch or a higher ``seq`` resyncs the
+  token with ``SEQ_GAP`` (detail ``"unsequenced"``, ``"epoch"`` or ``"gap"``) and drops its
+  remaining entries. The ``BandDelta`` for the entries applied before a gap is published first,
+  then one ``RESYNC_REQUESTED`` per detail, after the message's other events.
+- **Changes.** Entries of an awaiting token are dropped (``awaiting_delta``, BS8). Applied
+  entries go through ``band_step`` (P1 to P3); a book-recorded token publishes one ``BandDelta``
+  if any change is in band (P4), with the next ``local_seq`` and the last applied entry's
+  ``(epoch, seq)``, ``best_bid`` and ``best_ask``. Collapsed changes outside the band count
+  ``out_of_band``. A token whose ``records_book`` is false keeps its full book and cursor the
+  same way and publishes no band events (``book_not_recorded`` per book or change input, BS15).
+- **Mirror check (BS21).** Each ``price_change`` message's mapped entries are checked before the
+  sequence gate. The two tokens' entries are paired by ``seq`` when all are sequenced (a NEX pair
+  shares one ``seq``), else by position. A pair is ``ok`` when the second entry is the first with
+  ``1 - p``, the same size, the opposite side and the best prices mirrored (``b' = 1 - a``,
+  ``a' = 1 - b``; sentinels mirror arithmetically); otherwise, or when an entry has no partner,
+  it is a ``violation``. A ``seq`` already counted for the market (same epoch) is not counted
+  again. Counted in ``stats.mirror`` by the class of ``neg_risk_of``.
+- **Drift backstop (MD7, kept until M5b).** After a token's applied entries, the full book is
+  checked against the last applied entry's best prices; mismatches are counted and fed to the
+  token's ``DriftBackstop`` but never resync on their own. ``on_tick`` resyncs tokens whose
+  backstop is due (at most once per ``min_resync_interval``) and tokens that waited
+  ``snapshot_timeout`` for a snapshot (up to ``max_snapshot_retries``; the exhaustion ERROR is
+  logged once per token per connection).
+- **Overflow (BS9).** ``on_overflow(tokens)`` resyncs the named tokens that are not awaiting.
+  Interim until M6: ``None`` (or no argument, until M5b) re-requests every token, awaiting ones
+  included, because the reader's queue clear may have dropped their book replies.
+- A resync status raised by a frame (``SEQ_GAP``, ``PARSE_ERROR``) has ``ts`` strictly after
+  that frame's ``received_at`` (``max(clock.now(), received_at + 1 us)``), so a CF21 replay
+  merged by ``ts`` orders it after the frame's band events.
 - Parse errors resync their tokens at once. Each token counts consecutive parse errors until a
   clean snapshot; a ``price_change`` error on an awaiting token is ignored. Past
   ``max_snapshot_retries`` the core returns ``Actions(fatal=...)`` from then on (MD12).
 - While disconnected every token counts as awaiting and frames are ignored; ``on_connected``
-  starts every token afresh (new book, backstop, retry and parse-error counts).
+  starts every token afresh (new book, cursor, backstop, retry and parse-error counts). A resync
+  unsets the token's cursor. ``local_seq`` is never reset (CF2).
 - ``stats.resyncs_by_reason`` counts once per ``RESYNC_REQUESTED`` event, not per token;
   ``stats.frames_by_type`` counts every parsed message by its exchange ``event_type`` (S11 c19).
 - A ``FeedStatus`` whose token set would be empty is never published (criterion 20).
@@ -24,15 +62,17 @@ Every method returns ``Actions``: frames to send and events to publish, in order
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from decimal import Decimal
+from enum import Enum
+from itertools import zip_longest
+from typing import Final
 from uuid import UUID
 
 from polymake.contracts.clock import Clock
 from polymake.events import (
-    BookDelta,
-    BookSnapshot,
     Component,
     FeedReason,
     FeedStatus,
@@ -40,7 +80,24 @@ from polymake.events import (
     FeedStatusPayload,
 )
 from polymake.events.base import EventBase
-from polymake.marketdata.book import Crossed, DriftBackstop, Mismatch, TokenBook, check, diff_levels
+from polymake.events.book import (
+    BandDelta,
+    BandDeltaPayload,
+    BandSnapshot,
+    BandSnapshotPayload,
+    SideLevel,
+)
+from polymake.events.primitives import to_micros
+from polymake.marketdata.book import (
+    Crossed,
+    DriftBackstop,
+    Mismatch,
+    TokenBook,
+    band_step,
+    check,
+    diff_levels,
+    restrict,
+)
 from polymake.marketdata.config import MarketDataConfig
 from polymake.marketdata.frames import (
     BestBidAskMsg,
@@ -55,13 +112,43 @@ from polymake.marketdata.frames import (
     TickSizeMsg,
     UnknownMsg,
 )
-from polymake.marketdata.mapping import MapResult, SeqCounter, map_message
+from polymake.marketdata.mapping import (
+    BookInput,
+    ChangeEntry,
+    ChangeInput,
+    Input,
+    InputResult,
+    SeqCounter,
+    map_inputs,
+)
 from polymake.marketdata.protocol import opening_frames, subscribe_frames, unsubscribe_frames
-from polymake.marketdata.stats import MarketDataStats
+from polymake.marketdata.stats import MarketDataStats, MirrorOutcome
 
-__all__ = ["Actions", "SessionCore"]
+__all__ = [
+    "DROP_AWAITING_DELTA",
+    "DROP_BOOK_NOT_RECORDED",
+    "DROP_DUPLICATE_ENTRY",
+    "DROP_OUT_OF_BAND",
+    "DROP_SNAPSHOT_UNCHANGED",
+    "DROP_UNSEQUENCED_ENTRY",
+    "Actions",
+    "SessionCore",
+]
 
 _log = logging.getLogger(__name__)
+
+DROP_OUT_OF_BAND: Final = "out_of_band"
+"""A collapsed change of a book-recorded token outside band(F') (P2), per (side, price)."""
+DROP_AWAITING_DELTA: Final = "awaiting_delta"
+"""An entry of a token awaiting its book (BS8), or after its sequence gap in the frame."""
+DROP_SNAPSHOT_UNCHANGED: Final = "snapshot_unchanged"
+"""A book of a book-recorded token not recorded by the snapshot rule (BS7)."""
+DROP_BOOK_NOT_RECORDED: Final = "book_not_recorded"
+"""A book or a change input applied for a token whose ``records_book`` is false (BS15)."""
+DROP_DUPLICATE_ENTRY: Final = "duplicate_entry"
+"""An entry at or below the cursor in the cursor's epoch (BS18)."""
+DROP_UNSEQUENCED_ENTRY: Final = "unsequenced_entry"
+"""An unsequenced entry applied while the token has no cursor (BS19); counted, not dropped."""
 
 _BOOK_EVENT_TYPES = frozenset({"book", "price_change"})
 """``Malformed`` messages of these types resync their asset ids (S10 parse errors)."""
@@ -77,6 +164,12 @@ _MSG_TYPES: dict[type, str] = {
     Pong: "pong",
 }
 """The exchange ``event_type`` of each parsed message class (``frames_by_type`` keys)."""
+
+_ONE = Decimal(1)
+_TICK: Final = timedelta(microseconds=1)
+
+Cursor = tuple[str, int]
+"""An exchange ``(epoch, seq)``; a token without one has the reset cursor ``("", 0)``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,10 +191,30 @@ class _Token:
     parse_errors: int = 0
     """Consecutive parse errors since the last clean snapshot (MD12)."""
     last_resync: datetime | None = None
+    cursor: Cursor | None = None
+    """The exchange cursor (BS18); ``None`` is the reset cursor ``("", 0)``."""
+    recorded_at: datetime | None = None
+    """Receive time of the token's last recorded ``BandSnapshot`` on this connection (BS7)."""
+
+
+class _Gate(Enum):
+    APPLY = "apply"
+    DUPLICATE = "duplicate"
+    GAP = "gap"
+    EPOCH = "epoch"
+    UNSEQUENCED = "unsequenced"
 
 
 def _bump(counts: dict[str, int], key: str, n: int = 1) -> None:
     counts[key] = counts.get(key, 0) + n
+
+
+def _record_all(_token_id: str) -> bool:
+    return True
+
+
+def _neg_risk_unknown(_token_id: str) -> bool | None:
+    return None
 
 
 def _msg_type(msg: Msg) -> str:
@@ -111,12 +224,76 @@ def _msg_type(msg: Msg) -> str:
     return _MSG_TYPES[type(msg)]
 
 
-def _parse_errors(msg: Msg, result: MapResult) -> tuple[str, set[str]]:
+def _parse_errors(msg: Msg, result: InputResult) -> tuple[str, set[str]]:
     """The message's event type and the asset ids it had parse errors for."""
     if isinstance(msg, Malformed):
         kind = msg.event_type or ""
         return kind, set(msg.asset_ids) if kind in _BOOK_EVENT_TYPES else set()
     return ("book" if isinstance(msg, BookMsg) else "price_change"), set(result.resync_tokens)
+
+
+def _sequence(epoch: str | None, seq: int | None) -> Cursor | None:
+    """``(epoch, seq)`` if sequenced, else ``None`` (BS19): both present, valid for a payload."""
+    if epoch is None or not epoch or seq is None or seq < 0:
+        return None
+    return epoch, seq
+
+
+def _gate(state: _Token, entry: ChangeEntry) -> _Gate:
+    """BS18/BS19 for one entry; advances or sets the cursor of an applied sequenced entry."""
+    seq = _sequence(entry.epoch, entry.seq)
+    cursor = state.cursor
+    if cursor is None:
+        if seq is not None:
+            state.cursor = seq
+        return _Gate.APPLY
+    if seq is None:
+        return _Gate.UNSEQUENCED
+    if seq[0] != cursor[0]:
+        return _Gate.EPOCH
+    if seq[1] == cursor[1] + 1:
+        state.cursor = seq
+        return _Gate.APPLY
+    if seq[1] <= cursor[1]:
+        return _Gate.DUPLICATE
+    return _Gate.GAP
+
+
+def _flip(value: Decimal | None) -> Decimal | None:
+    return None if value is None else _ONE - value
+
+
+def _mirrors(a: ChangeEntry, b: ChangeEntry) -> bool:
+    """CF22 per entry: ``b`` is ``a`` seen from the other outcome (BS21)."""
+    return (
+        a.side is not b.side
+        and a.price + b.price == _ONE
+        and a.size == b.size
+        and b.best_bid == _flip(a.best_ask)
+        and b.best_ask == _flip(a.best_bid)
+    )
+
+
+_Pair = tuple[ChangeEntry | None, ChangeEntry | None]
+
+
+def _mirror_pairs(first: Sequence[ChangeEntry], second: Sequence[ChangeEntry]) -> list[_Pair]:
+    """Pairs by ``seq`` if every entry is sequenced with unique seqs per token, else by
+    position; ``None`` marks a missing partner."""
+    keys_a = [_sequence(e.epoch, e.seq) for e in first]
+    keys_b = [_sequence(e.epoch, e.seq) for e in second]
+    by_a = {k: e for k, e in zip(keys_a, first, strict=True) if k is not None}
+    by_b = {k: e for k, e in zip(keys_b, second, strict=True) if k is not None}
+    if len(by_a) == len(first) and len(by_b) == len(second):
+        order = list(dict.fromkeys([*by_a, *by_b]))
+        return [(by_a.get(k), by_b.get(k)) for k in sorted(order, key=lambda k: k[1])]
+    return list(zip_longest(first, second))
+
+
+def _mirror_class(neg_risk: bool | None) -> str:
+    if neg_risk is None:
+        return "unknown"
+    return "neg_risk" if neg_risk else "binary"
 
 
 class SessionCore:
@@ -132,17 +309,26 @@ class SessionCore:
         *,
         tokens: Iterable[str],
         stats: MarketDataStats,
+        records_book: Callable[[str], bool] = _record_all,
+        neg_risk_of: Callable[[str], bool | None] = _neg_risk_unknown,
     ) -> None:
+        """``records_book`` says whether a token's band book is published (BS15; default:
+        every token). ``neg_risk_of`` gives a token's market ``neg_risk`` for the mirror
+        counters (default: unknown)."""
         self.shard_id = shard_id
         self._run_id = run_id
         self._cfg = cfg
         self._seq = seq
         self._clock = clock
         self._stats = stats
+        self._records_book = records_book
+        self._neg_risk_of = neg_risk_of
         self._conn_id: str | None = None
         self._opened = False
         """Whether the opening frame was sent on the current connection (criterion 25)."""
         self._fatal: str | None = None
+        self._mirror_seen: dict[str, Cursor] = {}
+        """The last mirror-counted ``(epoch, seq)`` per market (BS21 de-duplication)."""
         self._tokens: dict[str, _Token] = {t: self._fresh() for t in tokens}
 
     def is_awaiting(self, token_id: str) -> bool:
@@ -177,10 +363,21 @@ class SessionCore:
     def on_stop(self) -> Actions:
         return self.on_disconnected(FeedReason.SHUTDOWN, None)
 
-    def on_overflow(self) -> Actions:
-        """MD8: resync every token, ignoring ``min_resync_interval``."""
-        tokens = self._own_sorted(self._tokens)
-        return self._resync(tokens, FeedReason.BACKPRESSURE, self._clock.now())
+    def on_overflow(self, tokens: frozenset[str] | None = None) -> Actions:
+        """Resync after inbound backpressure, ignoring ``min_resync_interval``.
+
+        - ``tokens`` given (BS9): the named tokens of this core that are not awaiting.
+        - ``None`` (interim, until M6 names the dropped frames' tokens): every token of this
+          core, awaiting ones included, because the reader's queue clear may have dropped their
+          book replies. The default keeps the no-argument call working until M5b.
+        """
+        if tokens is None:
+            targets = self._own_sorted(self._tokens)
+        else:
+            targets = [
+                t for t in self._own_sorted(tokens) if self._tokens[t].awaiting_since is None
+            ]
+        return self._resync(targets, FeedReason.BACKPRESSURE, self._clock.now())
 
     # --- token set --------------------------------------------------------------------------
 
@@ -211,7 +408,8 @@ class SessionCore:
 
     # --- frames -----------------------------------------------------------------------------
 
-    def on_frame(self, msgs: Sequence[Msg]) -> Actions:
+    def on_frame(self, msgs: Sequence[Msg], *, received_at: datetime) -> Actions:
+        """Map and apply one frame's messages; events built from them carry ``received_at``."""
         for msg in msgs:
             _bump(self._stats.frames_by_type, _msg_type(msg))
         if self._conn_id is None:
@@ -221,48 +419,203 @@ class SessionCore:
         send: list[str] = []
         publish: list[EventBase] = []
         for msg in msgs:
-            result = map_message(msg, subscribed=self._tokens, seq=self._seq, clock=self._clock)
+            result = map_inputs(msg, subscribed=self._tokens, received_at=received_at)
             for reason, n in result.dropped.items():
                 _bump(self._stats.dropped_by_reason, reason, n)
             kind, bad = _parse_errors(msg, result)
-            for event in result.events:
-                self._apply(event, bad)
+            if isinstance(msg, PriceChangeMsg):
+                self._check_mirror(result.inputs)
+            gaps: dict[_Gate, list[str]] = {}
+            for item in result.inputs:
+                publish.extend(self._apply(item, bad, received_at, gaps))
             publish.extend(result.events)
+            for gate, gap_tokens in gaps.items():
+                actions = self._resync(
+                    self._own_sorted(gap_tokens),
+                    FeedReason.SEQ_GAP,
+                    self._after(received_at),
+                    gate.value,
+                )
+                send.extend(actions.send)
+                publish.extend(actions.publish)
             tokens, self._fatal = self._count_parse_errors(kind, bad)
             if self._fatal is not None:
                 return Actions(send=tuple(send), publish=tuple(publish), fatal=self._fatal)
-            actions = self._resync(tokens, FeedReason.PARSE_ERROR, self._clock.now())
+            actions = self._resync(tokens, FeedReason.PARSE_ERROR, self._after(received_at))
             send.extend(actions.send)
             publish.extend(actions.publish)
         return Actions(send=tuple(send), publish=tuple(publish))
 
-    def _apply(self, event: EventBase, bad: Collection[str]) -> None:
-        if isinstance(event, BookSnapshot):
-            p = event.payload
-            state = self._tokens[p.token_id]
-            diff = diff_levels(state.book, p.bids, p.asks)
-            if isinstance(diff, int):
-                self._stats.snapshot_diff_levels += diff
-            state.book.apply_snapshot(p.bids, p.asks)
-            state.backstop.on_snapshot(event.ts)
-            state.awaiting_since = None
-            state.retries = 0
-            if p.token_id not in bad:
-                state.parse_errors = 0
-        elif isinstance(event, BookDelta):
-            p = event.payload
-            state = self._tokens[p.token_id]
-            if state.awaiting_since is not None:
-                return
-            state.book.apply_changes(p.changes)
-            result = check(state.book, p.best_bid, p.best_ask)
-            state.backstop.observe(result, event.ts)
-            if isinstance(result, Mismatch):
-                self._stats.bbo_mismatch_total += 1
-                _bump(self._stats.bbo_mismatch_by_token, p.token_id)
-            elif isinstance(result, Crossed):
-                self._stats.crossed_total += 1
-                _bump(self._stats.crossed_by_token, p.token_id)
+    def _apply(
+        self,
+        item: Input,
+        bad: Collection[str],
+        received_at: datetime,
+        gaps: dict[_Gate, list[str]],
+    ) -> tuple[EventBase, ...]:
+        if isinstance(item, BookInput):
+            return self._apply_book(item, bad, received_at)
+        return self._apply_changes(item, received_at, gaps)
+
+    def _apply_book(
+        self, book: BookInput, bad: Collection[str], received_at: datetime
+    ) -> tuple[EventBase, ...]:
+        """Replace the full book, set the cursor, and record it by BS7 (P5)."""
+        token = book.token_id
+        state = self._tokens[token]
+        width = self._cfg.band_width
+        records = self._records_book(token)
+        awaiting = state.awaiting_since is not None
+        before = restrict(state.book, width) if records and state.book.has_base else None
+        diff = diff_levels(state.book, book.bids, book.asks)
+        if isinstance(diff, int):
+            self._stats.snapshot_diff_levels += diff
+        state.book.apply_snapshot(book.bids, book.asks)  # size-0 levels are dropped
+        state.backstop.on_snapshot(received_at)
+        state.awaiting_since = None
+        state.retries = 0
+        if token not in bad:
+            state.parse_errors = 0
+        seq = _sequence(book.epoch, book.seq)
+        state.cursor = seq
+        if not records:
+            _bump(self._stats.dropped_by_reason, DROP_BOOK_NOT_RECORDED)
+            return ()
+        band = restrict(state.book, width)
+        last = state.recorded_at
+        fresh = last is not None and received_at - last < self._cfg.snapshot_record_interval
+        if not awaiting and band == before and fresh:
+            _bump(self._stats.dropped_by_reason, DROP_SNAPSHOT_UNCHANGED)
+            return ()
+        state.recorded_at = received_at
+        payload = BandSnapshotPayload(
+            token_id=token,
+            condition_id=book.condition_id,
+            run_id=self._run_id,
+            local_seq=self._seq.next(token),
+            exchange_timestamp_ms=book.exchange_timestamp_ms,
+            exchange_epoch=None if seq is None else seq[0],
+            exchange_seq=None if seq is None else seq[1],
+            band_width=width,
+            bids=band.bids,
+            asks=band.asks,
+        )
+        return (BandSnapshot.create(received_at, payload),)
+
+    def _apply_changes(
+        self, changes: ChangeInput, received_at: datetime, gaps: dict[_Gate, list[str]]
+    ) -> tuple[EventBase, ...]:
+        """The sequence gate, then ``band_step`` and at most one ``BandDelta`` (P1 to P4)."""
+        token = changes.token_id
+        state = self._tokens[token]
+        entries = changes.entries
+        if state.awaiting_since is not None:
+            _bump(self._stats.dropped_by_reason, DROP_AWAITING_DELTA, len(entries))
+            return ()
+        applied: list[ChangeEntry] = []
+        for i, entry in enumerate(entries):
+            gate = _gate(state, entry)
+            if gate is _Gate.APPLY:
+                if _sequence(entry.epoch, entry.seq) is None:
+                    _bump(self._stats.dropped_by_reason, DROP_UNSEQUENCED_ENTRY)
+                applied.append(entry)
+            elif gate is _Gate.DUPLICATE:
+                _bump(self._stats.dropped_by_reason, DROP_DUPLICATE_ENTRY)
+            else:
+                gaps.setdefault(gate, []).append(token)
+                rest = len(entries) - i - 1
+                if rest:
+                    _bump(self._stats.dropped_by_reason, DROP_AWAITING_DELTA, rest)
+                break
+        if not applied:
+            return ()
+        return self._band_delta(state, changes, applied, received_at)
+
+    def _band_delta(
+        self,
+        state: _Token,
+        changes: ChangeInput,
+        applied: Sequence[ChangeEntry],
+        received_at: datetime,
+    ) -> tuple[EventBase, ...]:
+        token = changes.token_id
+        levels = [SideLevel(side=e.side, price=e.price, size=e.size) for e in applied]
+        last = applied[-1]
+        records = self._records_book(token)
+        if records:
+            step = band_step(state.book, levels, self._cfg.band_width)
+            unique = len({(lv.side, to_micros(lv.price)) for lv in levels})
+            if unique > len(step.changes):
+                _bump(self._stats.dropped_by_reason, DROP_OUT_OF_BAND, unique - len(step.changes))
+        else:
+            step = None
+            state.book.apply_side_levels(levels)
+            _bump(self._stats.dropped_by_reason, DROP_BOOK_NOT_RECORDED)
+        self._observe_drift(state, token, last, received_at)
+        if step is None or not step.changes:
+            return ()
+        seq = _sequence(last.epoch, last.seq)
+        payload = BandDeltaPayload(
+            token_id=token,
+            condition_id=changes.condition_id,
+            run_id=self._run_id,
+            local_seq=self._seq.next(token),
+            exchange_timestamp_ms=changes.exchange_timestamp_ms,
+            exchange_epoch=None if seq is None else seq[0],
+            exchange_seq=None if seq is None else seq[1],
+            best_bid=last.best_bid,  # W-SENTINEL values are passed through unchanged
+            best_ask=last.best_ask,
+            changes=step.changes,
+            entered=step.entered,
+        )
+        return (BandDelta.create(received_at, payload),)
+
+    def _observe_drift(
+        self, state: _Token, token: str, last: ChangeEntry, received_at: datetime
+    ) -> None:
+        """MD7 on the full book (kept until M5b): never resyncs on its own."""
+        result = check(state.book, last.best_bid, last.best_ask)
+        state.backstop.observe(result, received_at)
+        if isinstance(result, Mismatch):
+            self._stats.bbo_mismatch_total += 1
+            _bump(self._stats.bbo_mismatch_by_token, token)
+        elif isinstance(result, Crossed):
+            self._stats.crossed_total += 1
+            _bump(self._stats.crossed_by_token, token)
+
+    def _check_mirror(self, inputs: Sequence[Input]) -> None:
+        """BS21 over one ``price_change`` message's mapped inputs, before the sequence gate.
+
+        The two tokens' entries are paired by ``seq`` when every entry is sequenced (a NEX
+        mirrored pair shares one ``seq``), else by position. Each pair counts ``ok`` or
+        ``violation``; an entry without a partner (including every entry of a message that maps
+        to one token only) counts ``violation``. A pair or entry whose ``seq`` is at or below the
+        last one counted for the market in the same epoch is skipped, so repeated frames add
+        nothing.
+        """
+        changes = [i for i in inputs if isinstance(i, ChangeInput)]
+        if not changes or len(changes) > 2:
+            return
+        market = changes[0].condition_id
+        seen = self._mirror_seen.get(market)
+        groups = [c.entries for c in changes]
+        pairs = _mirror_pairs(groups[0], groups[1] if len(groups) == 2 else ())
+        cls = _mirror_class(self._neg_risk_of(changes[0].token_id))
+        top = seen
+        for a, b in pairs:
+            found = (_sequence(e.epoch, e.seq) for e in (a, b) if e is not None)
+            seqs = [q for q in found if q is not None]
+            if seen is not None and any(q[0] == seen[0] and q[1] <= seen[1] for q in seqs):
+                continue
+            for q in seqs:
+                if top is None or q[0] != top[0] or q[1] > top[1]:
+                    top = q
+            ok = a is not None and b is not None and _mirrors(a, b)
+            counts = self._stats.mirror.setdefault(cls, {"ok": 0, "violation": 0})
+            outcome: MirrorOutcome = "ok" if ok else "violation"
+            counts[outcome] += 1
+        if top is not None:
+            self._mirror_seen[market] = top
 
     def _count_parse_errors(self, kind: str, bad: Collection[str]) -> tuple[list[str], str | None]:
         """Tokens to resync for a parse error, or the fatal detail when errors persist (MD12).
@@ -327,21 +680,34 @@ class SessionCore:
 
     # --- helpers ----------------------------------------------------------------------------
 
-    def _resync(self, tokens: Sequence[str], reason: FeedReason, now: datetime) -> Actions:
-        """Declare ``tokens`` untrusted and re-request their snapshots."""
+    def _resync(
+        self,
+        tokens: Sequence[str],
+        reason: FeedReason,
+        now: datetime,
+        detail: str | None = None,
+    ) -> Actions:
+        """Declare ``tokens`` untrusted, unset their cursors and re-request their books."""
         if not tokens or self._conn_id is None:
             return Actions()
         for token in tokens:
             state = self._tokens[token]
             state.awaiting_since = now
             state.last_resync = now
+            state.cursor = None
             state.backstop.clear()
         _bump(self._stats.resyncs_by_reason, reason.value)
         return Actions(
-            # W-RESUB (run 2) decides whether the unsubscribe is needed; until then send both.
+            # Unsubscribe + subscribe per asset is the documented resync (RQ-B5).
             send=(*unsubscribe_frames(tokens, self._cfg), *subscribe_frames(tokens, self._cfg)),
-            publish=self._status(FeedStatusKind.RESYNC_REQUESTED, tokens, now, reason),
+            publish=self._status(FeedStatusKind.RESYNC_REQUESTED, tokens, now, reason, detail),
         )
+
+    def _after(self, received_at: datetime) -> datetime:
+        """The ``ts`` of a status raised by a frame: strictly after the frame's ``received_at``,
+        so a replay merged by ``ts`` (status first on a tie, CF21) orders it after the frame's
+        band events, even when the clock has not moved."""
+        return max(self._clock.now(), received_at + _TICK)
 
     def _own_sorted(self, tokens: Collection[str]) -> list[str]:
         """Sorted, de-duplicated, and limited to this core's tokens (criterion 21)."""
