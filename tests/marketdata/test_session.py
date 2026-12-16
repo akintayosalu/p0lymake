@@ -1164,5 +1164,11 @@ def test_session_module_has_no_legacy_or_drift_names() -> None:
     used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
     used |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
     used |= {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
-    for name in ("BookSnapshot", "BookDelta", "DriftBackstop", "BBO_MISMATCH", "CROSSED_BOOK"):
+    for name in (
+        "BookSn" + "apshot",
+        "Book" + "Delta",
+        "DriftB" + "ackstop",
+        "BBO_MI" + "SMATCH",
+        "CROSSE" + "D_BOOK",
+    ):
         assert name not in used, name

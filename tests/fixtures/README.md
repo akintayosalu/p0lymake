@@ -25,23 +25,16 @@ fails the replay tests.
 Shapes follow `docs/polymarket/lifecycle-and-ws-sequencing.md`. Each `raw` is a minimal realistic payload
 built from the doc examples in `docs/polymarket/clob-market-websocket.md` and
 `docs/polymarket/gamma-sports-markets.md`, with values matching the parsed fields of the same event:
-- snapshots: `event_type:"book"` with `market`, `asset_id`, `hash`, `bids` (ascending), `asks` (descending)
-  as `{price,size}` strings, and `timestamp` as an epoch-ms string.
-- deltas: `event_type:"price_change"` with `price_changes[]` of `{asset_id,price,size,side,hash,best_bid,best_ask}`
-  (a best price is omitted when the parsed one is `null`) and a `timestamp`.
 - trades: `event_type:"last_trade_price"` with `market`, `asset_id`, `price`, `size`, `fee_rate_bps`, `side`
   (omitted for a side-less trade) and `timestamp` (equal to `source_ts` in ms). No `transaction_hash`,
   because the parsed `tx_hash` is `null`.
 - `market.discovered`: Gamma-like market JSON with stringified `clobTokenIds` and `outcomes`, and
   `gameStartTime` as `2026-11-27 20:00:00+00`. Lifecycle `raw` strings remain invented stand-ins.
-Exchange time: `exchange_timestamp_ms` is the event `ts` in ms minus 3 to 7 ms, and the raw `timestamp`
-equals it. Trade `source_ts` is `ts` minus 250 ms.
+Trade `source_ts` is `ts` minus 250 ms.
 Sequence: discovered, lifecycle discovered, watching, kickoff moved (watching to watching),
-entry_window, then 4 book snapshots (tokA `local_seq=1`, an empty-book and a one-sided tokB snapshot, and a
-tokA resync snapshot that continues `local_seq`), 14 deltas and 8 trades interleaved (the tokB trade sits
-inside the tokB spread), two pairs of events with equal `ts`, one deliberately out-of-order `ts` (a trade
+entry_window, then 8 trades, two pairs of events with equal `ts`, one deliberately out-of-order `ts` (a trade
 stamped earlier than its predecessors), in_play just after the moved kickoff (20:30:05), and a
-resolved-normal lifecycle event with winner `tokA`. Every line round-trips:
+resolved-normal lifecycle event with winner `tokA`. The 18 legacy book lines were removed in book-storage E2 (15 events remain). Every line round-trips:
 `dump_event(parse_event(line)) == line`.
 
 ## events/golden/market.lifecycle_changed.kickoff_unknown.json (discovery plan S1, OD8)

@@ -9,8 +9,8 @@ import pytest
 
 from polymake.bus import InProcessBus
 from polymake.contracts.bus import BackpressurePolicy, Subscription
-from polymake.events import BookDelta, EventBase, TradeObserved
-from tests.conftest import make_delta, make_trade
+from polymake.events import BandDelta, EventBase, TradeObserved
+from tests.conftest import make_band_delta, make_trade
 
 T = TypeVar("T", bound=EventBase)
 
@@ -25,8 +25,8 @@ async def take(sub: Subscription[T], n: int) -> list[T]:
 async def test_exact_type_routing() -> None:
     bus = InProcessBus()
     trades = bus.subscribe(TradeObserved, name="trades")
-    deltas = bus.subscribe(BookDelta, name="deltas")
-    a, b, c = make_trade(1), make_delta(2), make_trade(3)
+    deltas = bus.subscribe(BandDelta, name="deltas")
+    a, b, c = make_trade(1), make_band_delta(), make_trade(3)
     for e in (a, b, c):
         await bus.publish(e)
     assert await take(trades, 2) == [a, c]
@@ -35,10 +35,10 @@ async def test_exact_type_routing() -> None:
 
 async def test_multi_type_subscription_in_publish_order() -> None:
     bus = InProcessBus()
-    sub = bus.subscribe(TradeObserved, BookDelta, name="both")
+    sub = bus.subscribe(TradeObserved, BandDelta, name="both")
     # R5: multi-type subscribe is typed as the union of the requested types.
-    assert_type(sub, Subscription[TradeObserved | BookDelta])
-    a, b, c = make_trade(1), make_delta(2), make_trade(3)
+    assert_type(sub, Subscription[TradeObserved | BandDelta])
+    a, b, c = make_trade(1), make_band_delta(), make_trade(3)
     for e in (a, b, c):
         await bus.publish(e)
     assert await take(sub, 3) == [a, b, c]
@@ -47,7 +47,7 @@ async def test_multi_type_subscription_in_publish_order() -> None:
 async def test_subscribe_all_gets_everything() -> None:
     bus = InProcessBus()
     sub = bus.subscribe_all(name="all")
-    events = [make_trade(1), make_delta(2), make_trade(3)]
+    events = [make_trade(1), make_band_delta(), make_trade(3)]
     for e in events:
         await bus.publish(e)
     assert await take(sub, 3) == events
@@ -120,7 +120,7 @@ def test_duplicate_name_rejected() -> None:
     bus = InProcessBus()
     bus.subscribe(TradeObserved, name="dup")
     with pytest.raises(ValueError):
-        bus.subscribe(BookDelta, name="dup")
+        bus.subscribe(BandDelta, name="dup")
     with pytest.raises(ValueError):
         bus.subscribe_all(name="dup")
 

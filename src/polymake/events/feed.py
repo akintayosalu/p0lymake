@@ -204,8 +204,7 @@ class FeedStatus(EventBase):
     rebuilt book against them offline.
 
     There is no separate "resynced" event: ``RESYNC_REQUESTED`` is ended by the
-    token's next snapshot, which is the authoritative end of the gap. Until E2 the
-    legacy ``book.snapshot``/``book.delta`` events follow the same rule (CF13).
+    token's next snapshot, which is the authoritative end of the gap.
     """
 
     type: Literal["feed.status"] = "feed.status"

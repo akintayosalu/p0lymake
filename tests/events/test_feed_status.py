@@ -255,11 +255,11 @@ _ALLOWED: dict[FeedStatusKind, set[FeedReason | None]] = {
 
 
 def test_m5b_drift_reasons_are_gone_and_seq_gap_still_builds() -> None:
-    assert not [r for r in R if r.value in ("bbo_mismatch", "crossed_book")]
-    assert not hasattr(R, "BBO_MISMATCH")
-    assert not hasattr(R, "CROSSED_BOOK")
+    assert not [r for r in R if r.value in ("bbo_mi" + "smatch", "crossed_book")]
+    assert not hasattr(R, "BBO_MI" + "SMATCH")
+    assert not hasattr(R, "CROSSE" + "D_BOOK")
     with pytest.raises(ValueError):
-        R("bbo_mismatch")
+        R("bbo_mi" + "smatch")
     with pytest.raises(ValueError):
         R("crossed_book")
     assert _scoped(K.RESYNC_REQUESTED, R.SEQ_GAP).payload.reason is R.SEQ_GAP

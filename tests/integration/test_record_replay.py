@@ -12,8 +12,6 @@ import pytest
 
 from polymake.bus.inprocess import InProcessBus
 from polymake.events import (
-    BookDelta,
-    BookSnapshot,
     MarketDiscovered,
     MarketLifecycleChanged,
     TradeObserved,
@@ -72,11 +70,10 @@ async def record(
 def test_fixture_shape() -> None:
     lines = fixture_lines()
     events = fixture_events()
-    assert 30 <= len(events) <= 40
+    assert len(events) == 15  # E2: the 18 legacy book lines are gone
     counts = Counter(type(e) for e in events)
     assert counts[MarketDiscovered] == 1
-    assert counts[BookSnapshot] >= 4
-    assert counts[BookDelta] >= 14
+    assert not any(e.type.startswith("book.") for e in events)
     assert counts[TradeObserved] == 8
     assert counts[MarketLifecycleChanged] >= 5
     assert len({e.event_id for e in events}) == len(events)
@@ -99,19 +96,6 @@ def test_fixture_shape() -> None:
     last = lifecycle[-1].payload
     assert last.resolution_kind is ResolutionKind.NORMAL
     assert last.winning_token_id is not None
-
-    snaps = [e for e in events if isinstance(e, BookSnapshot)]
-    assert any(not s.payload.bids and not s.payload.asks for s in snaps)  # empty book
-    assert any(bool(s.payload.bids) != bool(s.payload.asks) for s in snaps)  # one-sided
-    tok_a = [
-        e.payload.local_seq
-        for e in events
-        if isinstance(e, BookSnapshot | BookDelta)
-        if e.payload.token_id == "tokA"
-    ]
-    assert tok_a[0] == 1
-    assert tok_a == list(range(1, len(tok_a) + 1))  # resync snapshot continues local_seq
-    assert sum(1 for s in snaps if s.payload.token_id == "tokA") >= 2
 
     stamps = [e.ts for e in events]
     assert any(b < a for a, b in itertools.pairwise(stamps))  # out-of-order ts

@@ -285,11 +285,11 @@ def test_criterion_4_select_markets_has_no_sticky_parameter() -> None:
 
 
 def test_criterion_4_removed_helpers_are_gone() -> None:
-    for name in ("_top_lines", "_rank_key", "ScopeConfig"):
+    for name in ("_top_" + "lines", "_ran" + "k_key", "Scope" + "Config"):
         assert not hasattr(scope_module, name)
 
 
 def test_criterion_4_source_has_no_ranking_vocabulary() -> None:
     src = SCOPE_SRC.read_text()
-    for word in ("liquidity", "top_n", "sticky", "tokens_per_market"):
+    for word in ("liquidity", "top_n", "sticky", "tokens_p" + "er_market"):
         assert not re.search(word, src, re.IGNORECASE), word

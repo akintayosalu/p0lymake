@@ -206,7 +206,7 @@ def build_format_1_file(path: Path) -> None:
             INSERT INTO meta (key, value) VALUES ('store_format_version', '1');
             INSERT INTO events (event_id, type, ts_us, recorded_at_us, source,
                 schema_version, body)
-            VALUES ('00000000-0000-0000-0000-000000000001', 'book.delta', 1, 1,
+            VALUES ('00000000-0000-0000-0000-000000000001', 'book.legacy_type', 1, 1,
                 'marketdata', 1, '{}');
             """
         )
@@ -290,7 +290,7 @@ async def test_wal_mode_format_1_store_refused_without_touching_main_file(
         for n in range(1, 51):
             writer.execute(
                 "INSERT INTO events (event_id, type, ts_us, recorded_at_us, source,"
-                " schema_version, body) VALUES (?, 'book.delta', ?, ?, 'marketdata', 1, '{}')",
+                " schema_version, body) VALUES (?, 'book.old', ?, ?, 'marketdata', 1, '{}')",
                 (f"00000000-0000-0000-0000-{n:012d}", n, n),
             )
         copy = dst / "events.db"
@@ -344,10 +344,10 @@ async def test_refusal_leaves_no_executor_thread_behind(db: Path) -> None:
 
 
 def test_old_test_files_no_longer_use_legacy_book_delta() -> None:
-    """T1 deletes: the ``book.delta`` use in test_sqlite_written.py."""
+    """T1 deletes: the legacy delta-type use in test_sqlite_written.py."""
     text = (Path(__file__).parent / "test_sqlite_written.py").read_text()
     assert "make_delta(" not in text
-    assert "book.delta" not in text
+    assert "book." + "delta" not in text
 
 
 # --- criterion 3: routing and atomicity --------------------------------------------

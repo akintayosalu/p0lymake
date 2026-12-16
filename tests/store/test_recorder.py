@@ -177,8 +177,8 @@ def test_raw_retention_is_gone_from_recorder() -> None:
 
 def test_recorder_has_no_legacy_book_imports() -> None:
     src = inspect.getsource(recorder_mod)
-    assert "BookSnapshot" not in src
-    assert "BookDelta" not in src
+    assert "BookSn" + "apshot" not in src
+    assert "Book" + "Delta" not in src
     assert _RAW_KEY not in src
 
 

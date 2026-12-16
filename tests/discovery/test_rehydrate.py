@@ -33,10 +33,10 @@ from tests.conftest import (
     T0,
     FixedClock,
     StepClock,
-    make_delta,
+    make_band_delta,
+    make_band_snapshot,
     make_discovered,
     make_lifecycle,
-    make_snapshot,
     make_trade,
     t,
 )
@@ -409,11 +409,11 @@ def test_input_order_is_respected_a_lifecycle_event_before_its_discovered_is_an_
 def test_book_and_trade_events_are_ignored() -> None:
     clean = _first_seen_events()
     noisy = (
-        make_snapshot(50, ts=t(0)),
+        make_band_snapshot(ts=t(0)),
         clean[0],
         make_trade(51, ts=t(1)),
         clean[1],
-        make_delta(52, ts=t(2)),
+        make_band_delta(ts=t(2)),
         clean[2],
     )
     state, report = rehydrate(noisy)
@@ -422,7 +422,7 @@ def test_book_and_trade_events_are_ignored() -> None:
 
 
 def test_only_other_event_types_give_empty_state() -> None:
-    state, report = rehydrate([make_trade(1), make_snapshot(2), make_delta(3)])
+    state, report = rehydrate([make_trade(1), make_band_snapshot(), make_band_delta()])
     assert _tracks(state) == {}
     assert report.orphans == 0
 
