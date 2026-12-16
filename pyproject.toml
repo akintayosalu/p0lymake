@@ -12,6 +12,7 @@ dependencies = [
 
 [project.scripts]
 polymake = "polymake.runner:main"
+polymake-wallets = "polymake.wallets_cli:main"
 
 [dependency-groups]
 dev = [
