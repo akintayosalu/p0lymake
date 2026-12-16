@@ -279,6 +279,8 @@ class MemoryEventStore:
                     position += 1  # this token has nothing older left
             total += deleted
             await asyncio.sleep(0)  # between steps: let appends and reads run
+        for token_id in [k for k, book in self._books.items() if not book.keys]:
+            del self._books[token_id]  # fully purged: later passes skip it
         logger.debug("deleted %d band events before %s", total, cutoff.isoformat())
         return total
 

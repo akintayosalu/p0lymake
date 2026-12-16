@@ -25,7 +25,6 @@ __all__ = [
     "parse_json_list",
     "parse_kickoff",
     "parse_markets_body",
-    "parse_markets_page",
     "parse_page",
     "parse_sports",
 ]
@@ -140,7 +139,8 @@ class MarketsPage:
 
     items: tuple[Mapping[str, Any], ...]
     next_cursor: str | None
-    """Set only when the asked ids exceed ``limit``: the page is truncated."""
+    """Gamma sends a cursor whenever a page is full (it holds ``limit`` markets), even when
+    no more rows match, so a cursor alone does not mean the page is truncated."""
 
 
 def parse_markets_body(text: str) -> MarketsPage:
@@ -169,11 +169,6 @@ def parse_markets_body(text: str) -> MarketsPage:
         items=tuple(cast("dict[str, Any]", item) for item in items if isinstance(item, dict)),
         next_cursor=cursor or None,
     )
-
-
-def parse_markets_page(text: str) -> tuple[Mapping[str, Any], ...]:
-    """The markets of a by-id body (see ``parse_markets_body``), ignoring ``next_cursor``."""
-    return parse_markets_body(text).items
 
 
 def parse_sports(text: str) -> Mapping[str, int]:

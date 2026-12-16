@@ -20,7 +20,7 @@ import sqlite3
 from collections.abc import AsyncIterator, Awaitable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TypeVar
+from typing import TypeVar, cast
 from uuid import UUID
 
 import pytest
@@ -28,6 +28,7 @@ import pytest_asyncio
 
 from polymake.events import BandDelta, BandSnapshot
 from polymake.events.book import BandEvent
+from polymake.store.memory import MemoryEventStore
 from polymake.store.sqlite import SqliteEventStore
 from tests.conftest import (
     RUN1,
@@ -38,6 +39,7 @@ from tests.conftest import (
     t,
 )
 from tests.store.conftest import FullStore
+from tests.store.helpers_book import capture_connections
 
 R2 = UUID(int=200)
 _T = TypeVar("_T")
@@ -452,3 +454,55 @@ async def test_sqlite_freed_pages_go_to_the_freelist_and_are_reused(
     await sqlite_store.append_many(deltas(n, first=10_000))
     assert pragma(path, "freelist_count") < freed
     assert pragma(path, "page_count") <= grown + max(5, grown // 20)
+
+
+# --- TR6: retention skips tokens that are fully purged -----------------------------------------
+
+
+def _token_deltas(token_id: str, ts_n: int) -> BandDelta:
+    return make_band_delta(
+        ts=t(ts_n),
+        local_seq=1,
+        token_id=token_id,
+        exchange_seq=1000 + ts_n,
+        changes=(("BUY", "0.48", "1"),),
+    )
+
+
+async def test_tr6_total_deleted_is_the_same_across_many_tokens(store: FullStore) -> None:
+    await store.append_many([_token_deltas(f"tok{i:03d}", 1) for i in range(50)])
+    await store.append_many([_token_deltas("tok000", 50)])
+    assert await guard(store.delete_book_before(t(10), max_rows_per_step=7)) == 50
+    assert await guard(store.delete_book_before(t(10), max_rows_per_step=7)) == 0
+    assert [e.ts for e in await read(store, "tok000")] == [t(50)]
+
+
+async def test_tr6_second_pass_over_500_purged_tokens_runs_few_statements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cons = capture_connections(monkeypatch)
+    s = await SqliteEventStore.open(tmp_path / "events.db", clock=StepClock(t(1000)))
+    try:
+        await s.append_many([_token_deltas(f"tok{i:03d}", 1) for i in range(500)])
+        assert await guard(s.delete_book_before(t(10))) == 500
+        await s.append_many([_token_deltas("tok250", 50)])
+        con = cons[-1]
+        statements: list[str] = []
+        con.set_trace_callback(statements.append)
+        assert await guard(s.delete_book_before(t(10))) == 0
+        con.set_trace_callback(None)
+        assert [e.ts for e in await read(s, "tok250")] == [t(50)]
+    finally:
+        await s.close()
+    real = [st for st in statements if st.strip()]
+    assert len(real) <= 6, real
+
+
+async def test_tr6_memory_store_drops_empty_token_books() -> None:
+    s = MemoryEventStore(StepClock(t(1000)))
+    await s.append_many([_token_deltas(f"tok{i:03d}", 1) for i in range(20)])
+    await s.append_many([_token_deltas("tok005", 50)])
+    assert await guard(s.delete_book_before(t(10))) == 20
+    books = cast("dict[str, object]", vars(s)["_books"])
+    assert set(books) == {"tok005"}
+    assert [e.ts for e in await read(s, "tok005")] == [t(50)]

@@ -29,7 +29,7 @@ import pytest
 from polymake.contracts.bus import BusClosedError
 from polymake.discovery.config import DiscoveryConfig, LeagueConfig
 from polymake.discovery.gamma_client import GammaError
-from polymake.discovery.gamma_parse import parse_markets_page, parse_page
+from polymake.discovery.gamma_parse import parse_markets_body, parse_page
 from polymake.discovery.lifecycle import KICKOFF_CHANGED
 from polymake.discovery.mapping import UNPARSEABLE_KICKOFF, extract_observations, map_market
 from polymake.discovery.model import DiscoveryState, LeagueRef, MarketObservation, Track
@@ -353,7 +353,7 @@ def test_fid_scripted_source_default_by_id_body_is_a_realistic_envelope() -> Non
     sports_text, listings = fixture_listings(CFG)
     source = ScriptedGammaSource(sports_text=sports_text, listings=listings)
     assert source.markets_text != "[]"
-    assert parse_markets_page(source.markets_text) == ()
+    assert parse_markets_body(source.markets_text).items == ()
 
 
 async def test_s12_c7_a_missing_tracked_market_closed_with_final_prices_is_resolved() -> None:
@@ -1239,3 +1239,56 @@ async def test_s12_causation_chains_within_and_across_ticks(kind: str) -> None:
         assert mid in prev, "a tick-2 event for a market never published in tick 1"
         assert e.causation_id == prev[mid].event_id
         prev[mid] = e
+
+
+# --- TR15: a by-id page is truncated only if it has a cursor AND an asked id is missing ---------
+
+
+def _tr15_tracks() -> tuple[Track, Track, dict[str, Any]]:
+    """An in-play track whose market the page returns, and an in-play track the page omits."""
+    present = _twin("tr15-present")
+    return (
+        _twin_track("tr15-present", present, state=S.IN_PLAY),
+        _stale_track("nba-stale-1"),
+        present,
+    )
+
+
+async def test_tr15_c1_a_full_one_id_page_with_a_cursor_is_not_truncated(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    track, _, present = _tr15_tracks()
+    service, source, bus, clock = _make(
+        state=state_of(track), markets_text=_body(present, next_cursor="more")
+    )
+    clock.set(cast("Any", track.game_start_at) + 5 * STALE)
+    with caplog.at_level(logging.WARNING, logger="polymake.discovery"):
+        report = await service.poll()
+    assert [len(c.market_ids) for c in source.of_kind("get_markets")] == [1]
+    assert len(report.errors) == 0
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert _resolved_events(bus, "tr15-present") == []  # observed, so not unobservable
+
+
+async def test_tr15_c2_a_cursor_with_an_asked_id_missing_is_one_truncated_error() -> None:
+    track, stale, present = _tr15_tracks()
+    service, source, bus, clock = _make(
+        state=state_of(track, stale), markets_text=_body(present, next_cursor="more")
+    )
+    clock.set(KICK + 5 * STALE)
+    report = await service.poll()
+    assert [len(c.market_ids) for c in source.of_kind("get_markets")] == [2]
+    assert len(report.errors) == 1
+    assert "truncated" in str(report.errors[0])
+    assert _resolved_events(bus, "nba-stale-1") == []  # not marked unobservable
+    assert _resolved_events(bus, "tr15-present") == []
+
+
+async def test_tr15_c3_no_cursor_with_an_asked_id_missing_is_unobservable() -> None:
+    track, stale, present = _tr15_tracks()
+    service, _, bus, clock = _make(state=state_of(track, stale), markets_text=_body(present))
+    clock.set(KICK + 5 * STALE)
+    report = await service.poll()
+    assert len(report.errors) == 0
+    _assert_stale_resolved(bus, "nba-stale-1")
+    assert _resolved_events(bus, "tr15-present") == []
