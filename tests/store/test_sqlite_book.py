@@ -225,6 +225,8 @@ async def test_format_1_file_refused_and_left_unchanged(db: Path) -> None:
     assert str(db) in msg
     assert "'1'" in msg
     assert "sqlite3 -readonly" in msg
+    assert f'"file:{db}?immutable=1"' in msg  # plain -readonly fails on a closed WAL file
+    assert "docs/runbook-phase1.md" in msg
     assert "store-format-1" in msg
     assert db.read_bytes() == before
     assert sorted(p.name for p in db.parent.iterdir()) == listing  # no -wal / -shm / journal
