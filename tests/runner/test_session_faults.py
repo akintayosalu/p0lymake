@@ -19,7 +19,6 @@ from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, ClassVar
 from uuid import UUID
 
@@ -35,6 +34,7 @@ from polymake.events import (
     FeedStatusKind,
     FeedStatusPayload,
 )
+from polymake.marketdata.stats import MarketDataStats
 from polymake.store.recorder import RecorderConfig
 from polymake.store.sqlite import SqliteEventStore
 from tests.discovery.service_helpers import (
@@ -348,7 +348,7 @@ async def test_c7_md12_detail_is_never_an_older_transient_error(
 
         def __init__(self, bus: Any, clock: Any, *_: Any, run_id: UUID, **__: Any) -> None:
             self.bus, self.clock, self.run_id = bus, clock, run_id
-            self.stats = SimpleNamespace(events_by_type={})
+            self.stats = MarketDataStats(started_at=clock.now())
 
         async def _emit(self, kind: K, **kw: Any) -> None:
             payload = FeedStatusPayload(run_id=self.run_id, kind=kind, **kw)

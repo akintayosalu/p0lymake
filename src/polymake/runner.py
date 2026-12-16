@@ -7,7 +7,8 @@ So far it holds:
 - RN2: ``configure_logging`` (one rotating file plus stderr, UTC, run id on every line).
 - RN3: pure measurement functions (``fold_feed``, ``report_row``, ``format_line``); R2 of
   docs/plans/phase1-book-storage.md adds the book storage and market-data counters.
-- RN4: ``SessionDeps`` and ``run_session`` (startup, monitor, faults and shutdown).
+- RN4: ``SessionDeps`` and ``run_session`` (startup, monitor, faults and shutdown); R3 of
+  docs/plans/phase1-book-storage.md adds book retention and the market-data ``Sample`` wiring.
 - RN5: ``main``, the ``polymake`` console entry point (CLI and signals).
 
 The runner reads no process settings from outside its config file, and the config has no
@@ -363,7 +364,10 @@ class Sample(BaseModel):
     )
     """Cumulative mirror-check outcomes by market class: ``{class: {"ok": n, "violation": n}}``."""
     book_rows_deleted: _Count = 0
-    """Book rows removed by retention since the run started (R2, R3)."""
+    """Book rows removed by retention since the run started (R2, R3). A lower bound: steps
+    already committed by a run that later failed or was interrupted are not counted."""
+    book_mismatch_at_seq: _Count = 0
+    """Market data's cumulative books at the cursor that differed from the full book (R3)."""
 
 
 _HOUR = timedelta(hours=1)
@@ -494,7 +498,10 @@ def report_row(
     - ``inbound_overflows``: cumulative inbound queue overflows.
     - ``mirror``: cumulative mirror-check outcomes, `{class: {ok: n, violation: n}}`.
     - ``book_rows_deleted``: book events (with their levels) removed by retention
-      since the run started.
+      since the run started; a lower bound, since steps already committed by a failed
+      or interrupted run are not counted.
+    - ``book_mismatch_at_seq``: cumulative sequenced books at a token's cursor that differed
+      from its full book.
     - ``tokens_subscribed``: tokens across all open connections.
     - ``connections_open``: open market-data connections.
     - ``marketdata_state``: `running` or `stopped_fatal`.
@@ -546,6 +553,7 @@ def report_row(
         "inbound_overflows": now.inbound_overflows,
         "mirror": {c: dict(sorted(o.items())) for c, o in sorted(now.mirror.items())},
         "book_rows_deleted": now.book_rows_deleted,
+        "book_mismatch_at_seq": now.book_mismatch_at_seq,
         "tokens_subscribed": now.tokens_subscribed,
         "connections_open": now.connections_open,
         "marketdata_state": now.marketdata_state,
@@ -753,6 +761,11 @@ class _Session:
         self.feed_task: asyncio.Task[None] | None = None
         self.discovery_task: asyncio.Task[None] | None = None
         self.monitor_task: asyncio.Task[None] | None = None
+        self.retention_task: asyncio.Task[None] | None = None
+        self.book_rows_deleted = 0
+        """Running total of ``delete_book_before`` results (feeds ``Sample.book_rows_deleted``)."""
+        self.stopping = False
+        """Set at shutdown; a retention run interrupted by it is not an error."""
         self.history: list[Sample] = []
         self.md_fatal: FeedStatus | None = None
         """MD12: the fatal ``STOPPED``, or the ``DISCONNECTED(ERROR)`` just before it."""
@@ -811,6 +824,15 @@ class _Session:
         _log.info("startup: monitor")
         self._report(final=False, stop_reason=None)
         self.monitor_task = asyncio.create_task(self._monitor(), name="monitor")
+        if cfg.book_retention is not None:
+            _log.info(
+                "startup: retention (book_retention=%s, every %s)",
+                cfg.book_retention,
+                cfg.retention_interval,
+            )
+            self.retention_task = asyncio.create_task(
+                self._retention(cfg.book_retention), name="retention"
+            )
 
     async def _watch_feed(self, feed: Subscription[FeedStatus]) -> None:
         """Fold market data's feed status into ``view``; detect the MD12 fatal stop (RN4).
@@ -878,10 +900,46 @@ class _Session:
                 while next_report <= now:
                     next_report += cfg.report_interval
 
+    async def _retention(self, retention: timedelta) -> None:
+        """Delete book data older than ``retention`` now and then every ``retention_interval``.
+
+        A background task (R3): runs are sequential, so they never overlap, and each one
+        shares the recorder's store worker step by step. Any failed run (clock, delete or
+        logging) logs one ERROR and the next run tries again; the exit code is unaffected.
+        A closed-store ``RuntimeError`` while shutting down ends the task quietly. A failed
+        interval wait also logs one ERROR, and the next run starts at once (it awaits the
+        store, so the event loop keeps turning).
+        """
+        cfg, deps = self.cfg, self.deps
+        while True:
+            try:
+                await self._retention_run(retention)
+            except Exception as e:
+                if self.stopping and isinstance(e, RuntimeError):
+                    _log.info("retention: interrupted by shutdown: %s", e)
+                    return
+                _log.error(
+                    "retention failed; retrying in %s: %r", cfg.retention_interval, e, exc_info=e
+                )
+            try:
+                await deps.sleep(cfg.retention_interval.total_seconds())
+            except Exception as e:
+                _log.error("retention: interval wait failed; running now: %r", e, exc_info=e)
+
+    async def _retention_run(self, retention: timedelta) -> None:
+        """One retention run: cutoff ``clock.now() - retention``, delete, count, log."""
+        cutoff = self.deps.clock.now() - retention
+        deleted = await self.store.delete_book_before(cutoff)
+        self.book_rows_deleted += deleted
+        _log.info("retention: deleted %d book events before %s", deleted, cutoff.isoformat())
+
     def _sample(self, view: FeedView | None = None) -> Sample:
         db = self.cfg.data_dir / _DB_FILE
         view = self.view if view is None else view
         md, rec, fatal = self.md, self.recorder, self.md_fatal
+        stats = md.stats if md is not None else None
+        # Copies throughout: the service mutates these dicts in place, and an aliased
+        # sample would change with it (so rates between samples would read 0).
         return Sample(
             at=self.deps.clock.now(),
             db_bytes=_file_size(db),
@@ -897,6 +955,14 @@ class _Session:
             recorder_abandoned=rec.abandoned,
             bus_stalls=self.bus.stalls,
             feed_dropped=self.feed.dropped if self.feed is not None else 0,
+            resyncs_by_reason=dict(stats.resyncs_by_reason) if stats is not None else {},
+            dropped_by_reason=dict(stats.dropped_by_reason) if stats is not None else {},
+            overflow_frames_dropped=stats.overflow_frames_dropped if stats is not None else 0,
+            overflow_trades_lost=stats.overflow_trades_lost if stats is not None else 0,
+            inbound_overflows=stats.inbound_overflows if stats is not None else 0,
+            mirror={c: dict(o) for c, o in stats.mirror.items()} if stats is not None else {},
+            book_rows_deleted=self.book_rows_deleted,
+            book_mismatch_at_seq=stats.book_mismatch_at_seq if stats is not None else 0,
         )
 
     def _report(
@@ -926,11 +992,26 @@ class _Session:
             self.fault = True
             _log.error("shutdown: %s failed: %s", name, e, exc_info=e)
 
+    async def _stop_retention(self) -> None:
+        """Cancel the retention task and wait for it (bounded); idempotent (R3)."""
+        self.stopping = True
+        task = self.retention_task
+        if task is None or task.done():
+            return
+        await _cancel_all([task], self.timeout)
+        if not task.done():
+            self.fault = True
+            _log.warning("shutdown: retention overran shutdown_timeout")
+
     async def _shutdown(self, reason: StopReason) -> None:
-        """CF6 order. The final row and ``store.close()`` run even if this is cancelled."""
+        """CF6 order. The final row and ``store.close()`` run even if this is cancelled.
+
+        Retention is cancelled and awaited first (and again before the store closes)."""
         _log.info("stopping the session: stop_reason=%s", reason)
         live_view = self.view  # the final row reports the feed as it was, not as closed
         try:
+            _log.info("shutdown: retention")
+            await self._stop_retention()
             _log.info("shutdown: monitor")
             await _cancel_all([self.monitor_task], self.timeout)
             _log.info("shutdown: discovery")
@@ -956,6 +1037,11 @@ class _Session:
             except Exception:
                 self.fault = True
                 _log.exception("shutdown: final report failed")
+            try:
+                await self._stop_retention()  # a no-op unless the steps above were cancelled
+            except Exception:
+                self.fault = True
+                _log.exception("shutdown: retention stop failed")
             _log.info("shutdown: store (duplicate_conflicts=%d)", self.store.duplicate_conflicts)
             try:
                 await self.store.close()
