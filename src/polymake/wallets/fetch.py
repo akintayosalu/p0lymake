@@ -1,6 +1,6 @@
-"""Seed wallets from the sports leaderboard and fetch their positions incrementally.
+"""Seed wallets from the sports leaderboard and fetch their positions and trades incrementally.
 
-Plan: docs/plans/phase2-wallets.md step S6 (with 5.3b C1 and C3). API facts:
+Plan: docs/plans/phase2-wallets.md steps S6 (with 5.3b C1 and C3) and S11a. API facts:
 docs/polymarket/data-api-wallets.md (DAA-RQ2 status runs, RQ5, RQ6 ``start``, RQ7 paging).
 
 Every league is stored (OP9); only new or changed rows are emitted. Functions take
@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -24,17 +24,30 @@ from polymake.events.wallet import (
     WalletPosition,
     WalletPositionsFetched,
     WalletPositionsPayload,
+    WalletTrade,
+    WalletTradesFetched,
+    WalletTradesPayload,
 )
 from polymake.wallets.data_api import DataApiError, DataApiResponse, DataApiSource, iter_pages
-from polymake.wallets.parse import DataApiParseError, league_of, parse_leaderboard, parse_position
+from polymake.wallets.history import TradeKey, trade_key
+from polymake.wallets.parse import (
+    DataApiParseError,
+    league_of,
+    parse_leaderboard,
+    parse_position,
+    parse_trade,
+)
 
 __all__ = [
     "PAGE_CAP",
     "FetchReport",
+    "fetch_trades",
     "fetch_wallet",
     "latest_positions",
     "run_fetch",
+    "run_fetch_trades",
     "seed",
+    "trade_watermarks",
     "watermarks",
 ]
 
@@ -223,18 +236,154 @@ async def run_fetch(
         ]
     done = [r for t in tasks if (r := t.result()) is not None]
     events = [r.event for r in done]
-    leagues = Counter(
-        league_of(p.event_slug) or "untagged" for e in events for p in e.payload.positions
+    slugs = (p.event_slug for e in events for p in e.payload.positions)
+    report = _report(
+        seeded=len(seeded), attempted=len(tasks), done=done, requests=counting.requests, slugs=slugs
     )
-    report = FetchReport(
-        seeded=len(seeded),
+    return events, report
+
+
+def _report(
+    *,
+    seeded: int,
+    attempted: int,
+    done: Sequence[_Fetched | _TradesFetched],
+    requests: int,
+    slugs: Iterable[str],
+) -> FetchReport:
+    """Totals for one fetch run; ``slugs`` are the new rows' ``event_slug``s."""
+    leagues = Counter(league_of(slug) or "untagged" for slug in slugs)
+    return FetchReport(
+        seeded=seeded,
         fetched=len(done),
-        failed=len(tasks) - len(done),
-        capped=sum(e.payload.capped for e in events),
-        requests=counting.requests,
+        failed=attempted - len(done),
+        capped=sum(r.event.payload.capped for r in done),
+        requests=requests,
         new=sum(leagues.values()),
         unchanged=sum(r.unchanged for r in done),
         bad_rows=sum(r.bad_rows for r in done),
         rows_by_league=dict(leagues),
+    )
+
+
+# --- trades (S11a) -------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _TradesFetched:
+    event: WalletTradesFetched
+    unchanged: int
+    bad_rows: int
+
+
+async def _fetch_trades(
+    source: DataApiSource,
+    wallet: str,
+    *,
+    since: datetime | None,
+    stored: Set[TradeKey],
+    now: datetime,
+) -> _TradesFetched | None:
+    params = {"user": wallet, "taker_only": "false", "limit": str(_MAX_LIMIT)}
+    if since is not None:
+        params["start"] = str(int(since.timestamp()))
+    seen: dict[TradeKey, WalletTrade] = {}
+    capped, bad_rows, pages = False, 0, 0
+    # A capped run never reads the trades between ``since`` and its oldest row, and as
+    # trades never change, later runs (from the newer watermark) never return them.
+    # Accepted as in S6: only market-maker-scale wallets hit the cap, and the event (and
+    # so ``History.capped`` and ``WalletScore.capped``) is flagged ``capped``.
+    try:
+        async for page in iter_pages(source, "/v2/trades", params, max_pages=PAGE_CAP):
+            pages += 1
+            capped |= pages == PAGE_CAP and page.next_cursor is not None
+            for row in page.rows:
+                try:
+                    trade = parse_trade(row)
+                except DataApiParseError as exc:
+                    bad_rows += 1
+                    logger.debug("wallet %s: skipped bad trade row: %s", wallet, exc)
+                    continue
+                seen.setdefault(trade_key(trade), trade)
+    except (DataApiError, DataApiParseError) as exc:
+        logger.warning("wallet %s: trades fetch failed: %s", wallet, exc)
+        return None
+    new = tuple(t for key, t in seen.items() if key not in stored)
+    payload = WalletTradesPayload(wallet=wallet, since=since, capped=capped, trades=new)
+    event = WalletTradesFetched(ts=now, source=Component.WALLETS, payload=payload)
+    return _TradesFetched(event, unchanged=len(seen) - len(new), bad_rows=bad_rows)
+
+
+async def fetch_trades(
+    source: DataApiSource,
+    wallet: str,
+    *,
+    since: datetime | None,
+    now: datetime | None = None,
+) -> WalletTradesFetched | None:
+    """One ``/v2/trades`` paging run for ``wallet`` from ``since``, or ``None`` on failure.
+
+    Every league is stored (OP9); rows are deduped on the S1 trade key. ``now`` is the
+    event ``ts`` (system clock if omitted). ``payload.since`` is the ``start`` actually
+    sent, after the 1-day slack and the floor (unlike positions events, where it is the
+    raw watermark).
+    """
+    ts = utc_now() if now is None else now
+    got = await _fetch_trades(source, wallet, since=since, stored=frozenset(), now=ts)
+    return None if got is None else got.event
+
+
+def _trades(events: Iterable[EventBase]) -> list[WalletTradesFetched]:
+    return [e for e in events if isinstance(e, WalletTradesFetched)]
+
+
+def trade_watermarks(events: Iterable[EventBase]) -> dict[str, datetime]:
+    """Max trade ``at`` per wallet over stored trades events."""
+    marks: dict[str, datetime] = {}
+    for e in _trades(events):
+        for t in e.payload.trades:
+            mark = marks.get(e.payload.wallet)
+            if mark is None or t.at > mark:
+                marks[e.payload.wallet] = t.at
+    return marks
+
+
+async def run_fetch_trades(
+    source: DataApiSource,
+    wallets: Iterable[str],
+    store_events: Iterable[EventBase],
+    *,
+    floor: datetime,
+    clock: Clock,
+) -> tuple[list[WalletTradesFetched], FetchReport]:
+    """Fetch trades for each wallet from ``max(watermark - 1 d, floor)``.
+
+    Rows already stored are counted as unchanged and left out. ``seeded`` is 0: no
+    leaderboard read happens here.
+    """
+    now = clock.now()
+    counting = _Counting(source)
+    stored = _trades(store_events)
+    marks = trade_watermarks(stored)
+    keys: defaultdict[str, set[TradeKey]] = defaultdict(set)
+    for e in stored:
+        keys[e.payload.wallet].update(trade_key(t) for t in e.payload.trades)
+
+    def since(wallet: str) -> datetime:
+        mark = marks.get(wallet)
+        return floor if mark is None else max(mark - _START_SLACK, floor)
+
+    async with asyncio.TaskGroup() as tg:
+        tasks = [
+            tg.create_task(
+                _fetch_trades(counting, w, since=since(w), stored=keys.get(w, set()), now=now)
+            )
+            for w in dict.fromkeys(wallets)
+        ]
+    done = [r for t in tasks if (r := t.result()) is not None]
+    events = [r.event for r in done]
+    slugs = (t.event_slug for e in events for t in e.payload.trades)
+    report = _report(
+        seeded=0, attempted=len(tasks), done=done, requests=counting.requests, slugs=slugs
     )
     return events, report
