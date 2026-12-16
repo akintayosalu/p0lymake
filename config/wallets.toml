@@ -1,0 +1,19 @@
+# Phase 2 wallets job config (docs/plans/phase2-wallets.md, S9 and S10). No credentials belong
+# here: the public Data API needs none. Unset keys use the WalletsConfig defaults in
+# src/polymake/wallets/config.py. Run: polymake-wallets fetch|score --config config/wallets.toml
+config_version = 1
+
+# The wallets store, its own file (OP1); never the recorder's events.sqlite (the loader refuses
+# it). Set store_path in an untracked local copy of this file. It need not share the recorder's
+# drive; if it does, it uses space under the recorder's min_free_disk_gb guard.
+store_path = "~/polymake-data/wallets.sqlite"
+
+# Leaderboard seeding (OP2): the top seed_top_n sports-PnL wallets per period.
+seed_periods = ["all", "month"]
+seed_top_n = 500
+
+# One SmartWalletSet per scorer, in this order (hard rule 6: picked by versioned ref).
+[[scorers]]
+kind = "wallet_scorer"
+definition_id = "sports_pnl"
+version = "1"
