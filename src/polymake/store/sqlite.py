@@ -336,7 +336,11 @@ _BookCursor = tuple[int, int, int]
 # step deletes from the front: ``_BOOK_NTH_OLD`` finds the last key of the step (the
 # ``limit``-th old row), and both tables are deleted up to that key, or below the cutoff
 # when the token has no more than ``limit`` old rows. All of it is primary-key ranges.
-_NEXT_BOOK_TOKEN = "SELECT token_no FROM book_token WHERE token_no >= ? ORDER BY token_no LIMIT 1"
+# ``_NEXT_BOOK_TOKEN`` seeks ``book_event``'s primary key, so fully purged tokens are
+# skipped; it returns the token's oldest row, so a token with no old rows costs nothing more.
+_NEXT_BOOK_TOKEN = (
+    "SELECT token_no, ts_us FROM book_event WHERE token_no >= ? ORDER BY token_no, ts_us LIMIT 1"
+)
 _BOOK_NTH_OLD = (
     "SELECT ts_us, run_no, local_seq FROM book_event WHERE token_no = ? AND ts_us < ?"
     " ORDER BY ts_us, run_no, local_seq LIMIT 1 OFFSET ?"
@@ -566,9 +570,10 @@ class _Db:
     ) -> tuple[int, int | None]:
         """One retention step: delete up to ``limit`` old ``book_event`` rows in one transaction.
 
-        Walks the tokens with ``token_no >= token_from`` in order. Returns the number of
-        ``book_event`` rows deleted and the ``token_from`` for the next step, or ``None``
-        once every token is done. Level rows go in the same transaction as their events.
+        Walks the tokens with ``token_no >= token_from`` that still have band events, in
+        order. Returns the number of ``book_event`` rows deleted and the ``token_from`` for
+        the next step, or ``None`` once every token is done. Level rows go in the same
+        transaction as their events.
         """
         con = self.con
         deleted = 0
@@ -581,6 +586,9 @@ class _Db:
                     next_from = None
                     break
                 token_no = int(row[0])
+                if int(row[1]) >= cutoff_us:  # its oldest row is new: nothing to delete
+                    next_from = token_no + 1
+                    continue
                 budget = limit - deleted
                 n = self._delete_token_rows(con, token_no, cutoff_us, budget)
                 deleted += n

@@ -454,8 +454,9 @@ class DiscoveryService:
         market's league. Markets that cannot be observed get clock-only steps: ids Gamma
         omits (unknown, no error), markets the mapper rejects, markets of an unconfigured
         league (not fetched; counted in ``refetch_league_unconfigured``), and every market
-        of a batch whose fetch or body fails (one error per batch). A truncated page
-        (``next_cursor`` set) adds one error; its returned markets are still observed.
+        of a batch whose fetch or body fails (one error per batch). A page is truncated only
+        when ``next_cursor`` is set and an asked id is missing (Gamma sends a cursor on any
+        full page): it adds one error, and its returned markets are still observed.
         Ids that come back unasked are ignored. Markets seen in the listing (mapped or
         rejected) and markets of a league whose listing failed are not re-fetched.
 
@@ -497,7 +498,10 @@ class DiscoveryService:
                 obs = self._map_refetched(market, asked=asked, refs=refs, tally=tally)
                 if obs is not None:
                     observations.setdefault(obs.info.market_id, obs)
-            if page.next_cursor is not None:
+            # Gamma sends a cursor whenever a page is full, so a cursor alone is no sign of
+            # truncation: only an asked id missing from the returned ids is.
+            returned = {gamma_id_str(market.get("id")) for market in page.items}
+            if page.next_cursor is not None and not asked <= returned:
                 message = (
                     f"re-fetch of {len(batch)} tracked markets returned a truncated page "
                     f"({len(page.items)} markets and a next_cursor)"
