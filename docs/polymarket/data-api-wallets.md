@@ -179,3 +179,13 @@ Recorded with curl (8 public GETs, generic client name) and listed with requests
     (`total_pnl` = `current_value` − `total_cost_usdc`, fees included).
   - So net PnL is `total_pnl − entry_fees_usdc` on CLOSED rows and `total_pnl` on unredeemed rows.
 
+## Correction 2026-12-16 (S4 review): fees are inside `avg_price` on CLOSED rows
+The RQ11 note above ("CLOSED rows are gross of fees") is **wrong**. Verified on a single-fill CLOSED row of wallet
+`0x6ac5…4b6e` (`nhl-nyi-utah-2026-12-15`): the only buy in `v2_trades_user_p1.json` is 37,000 shares at 0.50, and the
+row has `entry_fees_usdc` 462.5, `avg_price` 0.5125 = 0.50 + 462.5/37,000, and `realized_pnl` = `total_pnl` = 18,037.5 =
+37,000 × (1 − 0.5125). So on CLOSED rows **the entry fee is folded into `avg_price`, and `realized_pnl`/`total_pnl` are
+already net of fees**; `entry_fees_usdc` is informational. Several other CLOSED rows give round prices for
+`avg_price − entry_fees_usdc / total_size` (0.50, 0.44, 0.32). On unredeemed lost rows `avg_price` excludes the fee
+and `total_pnl` = −(`entry_cost_usdc` + `entry_fees_usdc`). Net: **`total_pnl` is net of fees on every row**; subtracting
+`entry_fees_usdc` again would count the fee twice. The API also truncates `avg_price` and `percent_realized_pnl` to 4 dp.
+

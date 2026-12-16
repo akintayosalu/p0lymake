@@ -93,7 +93,7 @@ class WalletPosition(BaseModel):            # one /v2/positions row, compact (no
     current_price: Price                      # 0 on a lost position; this is the lost flag (FX, DAA-RQ1)
     avg_price: Price; total_size: Size
     realized_pnl: ExactDecimal; total_pnl: ExactDecimal
-    entry_fees_usdc: ExactDecimal               # >= 0; separate from realized_pnl on CLOSED rows (DAA-RQ1)
+    entry_fees_usdc: ExactDecimal               # >= 0; already inside avg_price/total_pnl on CLOSED rows (C2)
     first_entry_at: UtcDatetime | None; last_event_at: UtcDatetime
     end_date: date | None                      # Data API "end_date"; the 1970-01-01 sentinel becomes None (DAA-RQ5)
     slug: str; event_slug: str; negative_risk: bool
@@ -246,7 +246,7 @@ Acceptance:
 ### S4. wallets: parsing, league and game tags (pure)
 Files: `src/polymake/wallets/parse.py`, `tests/wallets/test_parse.py`.
 Behaviour:
-- `parse_page(text) -> Page(rows, next_cursor)` uses `json.loads(text, parse_float=Decimal)`, so numbers stay exact. `next_cursor` is `None` when it is null, absent or `""`, or when `has_more` is false.
+- `parse_page(text) -> Page(rows, next_cursor)` uses `json.loads(text, parse_float=Decimal)`, so numbers stay exact. `next_cursor` is the raw cursor when it is a non-empty string and `has_more is not False`, else `None`; a missing or non-object `pagination` raises `DataApiParseError` (C1). **`parse_page` is the only owner of the cursor rule.**
 - `parse_position(row, *, run: PositionRun) -> WalletPosition`:
   - `run` is the status that was requested. The row's own `status` field is ignored, because lost rows read `"REDEEMABLE"` (DAA-RQ1).
   - `current_price` is kept, since it is the lost flag.
@@ -267,7 +267,7 @@ Acceptance:
    - `realized_pnl == Decimal("34998.8368")`
    - `last_event_at == datetime.fromtimestamp(1783372636, UTC)`, `end_date == date(2026, 7, 6)`
    - `event_slug == "fifwc-prt-esp-2026-07-06-more-markets"`
-2. **On CLOSED rows only**, `realized_pnl / (avg_price * total_size) * 100` rounds to `percent_realized_pnl` at 4 dp. Check it on the sample row (`40.4254`) and on every row of `v2_positions_closed_p1.json`. This pins the fee-exclusive cost basis (DAA-RQ3).
+2. On CLOSED rows only. On the sample row, `realized_pnl / (avg_price × total_size) × 100` quantised to 4 dp equals `percent_realized_pnl`. The API truncates `avg_price` (and the percentage) to 4 dp, so on every row of `v2_positions_closed_p1.json` check in price space: `realized_pnl / (percent_realized_pnl / 100 × total_size)` is within 0.0001 of `avg_price` (C2: on CLOSED rows `avg_price` already includes the fee).
 3. Unredeemed lost rows (FX):
    - The first row of `v2_positions_redeemable_lost.json`, parsed with `run="REDEEMABLE_LOST"`, gives `run == "REDEEMABLE_LOST"`, even though the raw row's `status` is `"REDEEMABLE"`. It also gives `current_price == 0` and `is_lost(p)`.
    - Its `total_pnl` is below 0 and equals the raw row's `-(entry_cost_usdc + entry_fees_usdc)` to the cent.
@@ -301,7 +301,7 @@ Behaviour:
 - Other 4xx raise `DataApiError` at once. The message holds the status and ≤ 500 characters of body.
 - It never sends `offset` (DA§2: that is HTTP 400).
 
-`async iter_pages(source, path, params, *, max_pages) -> AsyncIterator[Page]` (also in S5) follows `next_cursor` by sending `cursor=`. A 400 whose body says `restart pagination` restarts once without a cursor; the caller dedupes.
+`async iter_pages(source, path, params, *, max_pages) -> AsyncIterator[Page]` (in S5; as merged it yields `DataApiResponse` and has its own `next_cursor_of`, because S4 was built in parallel. **S6 switches it to call `parse_page` once per response and yield `Page`, and deletes `next_cursor_of`** (C1)) follows `next_cursor` by sending `cursor=`. A 400 whose body says `restart pagination` restarts once without a cursor; the caller dedupes.
 
 Acceptance (MockTransport, fake `sleep`):
 1. A request carries exactly the given params and nothing else. It never carries `offset`, `Authorization` or `Cookie`.
@@ -338,6 +338,7 @@ It makes one `/v2/positions` paging run per status, in the order `REDEEMABLE`, `
 - **Skip unchanged rows:** a row equal to `known[token_id]` (the latest stored row for this wallet) is not stored again. This keeps the full re-reads of the unredeemed runs from growing the store.
 - **No league filter (OP9):** every row is stored.
 - **Page cap (OP10):** at most `PAGE_CAP = 10` pages per run, to bound download cost. Hitting it sets `capped=True`. Rows come newest first, so a capped wallet keeps its most recent history.
+- **Bad rows (C3):** a row that raises `DataApiParseError` (for example `last_event_at` 0, "no native state") is skipped and counted in `FetchReport.bad_rows`; the wallet's other rows are still stored. Errors caught per wallet: `(DataApiError, DataApiParseError)` from paging; per row: `DataApiParseError`.
 - Returns `None` if the wallet failed after retries (logged and counted). The next run retries it from the same watermark.
 
 **`latest_positions(events) -> dict[(wallet, token_id), WalletPosition]`** gives the latest stored row per key.
@@ -371,7 +372,7 @@ Acceptance (ScriptedDataApi over S3 fixtures, with synthetic terminal pages wher
 Files: `src/polymake/wallets/history.py`, `tests/wallets/test_history.py`.
 Behaviour:
 - `fold(events) -> History` reads the three fetched or resolved event types in event order:
-  - Positions: every stored version of a row is kept per (wallet, `token_id`), each with its fetch event's `ts`.
+  - Positions: every stored version of a row is kept per (wallet, `token_id`), in fold order. `fold` takes events in store order (`ts`, then `seq`), so the last version is the latest fetch; the fetch `ts` itself is not kept, since RQ10b never reads it (C4).
   - Trades: the union per wallet, deduped on the S1 trade key.
   - Closes: the first close per `token_id` wins (S11b never re-resolves).
   - A wallet with any `capped=True` fetch is listed in `History.capped`.
@@ -411,10 +412,9 @@ Behaviour:
 - **Parameters are pinned per version in code** (OP6). Changing a threshold means a new version.
 - `common.py` holds pure helpers. Their thresholds are arguments, and each scorer version passes its own constants.
   - `net_pnl(p)` (fees treated the same way on every row, DAA-RQ1):
-    - `CLOSED` rows: `total_pnl − entry_fees_usdc`, because their PnL is gross of fees.
-    - Unredeemed rows that are lost (`is_lost`): `total_pnl` as-is, because it already includes fees.
-    - Unredeemed rows that are not lost (winners): `total_pnl` as-is, fees included (RQ11: inferred from lost rows; re-checked on the first real fetch).
-  - `cost(p) = avg_price × total_size`: fee-exclusive (DAA-RQ3). So ROI is net PnL over the stake.
+    - **Every row: `total_pnl` as-is** (corrected 2026-12-16, C2). On CLOSED rows the fee is already inside `avg_price`, so `total_pnl` is net; on unredeemed rows `total_pnl` = −(entry cost + fees). Subtracting `entry_fees_usdc` would count the fee twice.
+    - Unredeemed winners were not seen; treated the same way and re-checked on the first real fetch.
+  - `cost(p)`: fee-inclusive stake, so ROI is net PnL over what was paid. CLOSED rows: `avg_price × total_size` (the fee is inside `avg_price`, C2). Unredeemed rows: `avg_price × total_size + entry_fees_usdc`.
   - `MarketMakerRule(two_sided_share, small_median_size, markets_per_game)`. `is_market_maker(rows, rule) -> bool` returns True when either condition holds (OP10):
     - (a) the share of markets (`condition_id`) whose rows hold ≥ 2 distinct `outcome_index` values is `> two_sided_share`
     - (b) the median `total_size` over rows is `< small_median_size`, **and** the median count of distinct `condition_id`s per `game_of(event_slug)` is `≥ markets_per_game`. Untagged rows are left out of the per-game count.
@@ -437,7 +437,7 @@ Acceptance:
 4. Rows tagged `fifwc`, `uslc` or `None`, and rows with `known_at` older than 180 d, do not count toward `n` or the market-maker rule.
 5. Two tokens of one `condition_id` (both sides) count as one market, with PnL and cost summed.
 6. Fees and losses:
-   - A CLOSED row with `total_pnl=100` and `entry_fees_usdc=2` contributes 98.
+   - A CLOSED row with `total_pnl=100` and `entry_fees_usdc=2` contributes 100 (the fee is already inside `avg_price`, C2).
    - An unredeemed row with `current_price=0`, `total_pnl=−1,025` and `entry_fees_usdc=25` contributes −1,025, whether its `run` is `REDEEMABLE` or `REDEEMABLE_LOST`.
    - Criterion 1's wallet plus 10 unredeemed lost rows (each `total_pnl` −300, cost 300) has `roi` below 0.05 and is not selected. This is the RQ1 case: these losers never appear as CLOSED.
 7. Two-sided rule (a): criterion 1's wallet with 16 of its 30 markets two-sided is excluded. With 15 of 30 (exactly 50%), it is selected.
@@ -656,10 +656,10 @@ Recording-store data for S11b and S11d (`market.discovered`, `market.lifecycle_c
 - **RQ1.** Lost positions that are never redeemed stay unredeemed indefinitely (seen up to 54 days). Their row `status` reads `"REDEEMABLE"`.
   - The recordings show that `status=REDEEMABLE` returns the same lost rows as `status=REDEEMABLE_LOST` (FX). So rows are deduped by `token_id` across runs, and **lost is taken from `current_price == 0`**, not from the run.
   - `total_pnl` holds the full loss including fees. On lost rows `realized_pnl` is only the fees, so `sports_pnl@1` pins `total_pnl`.
-  - CLOSED `realized_pnl` and `total_pnl` are gross of fees, with `entry_fees_usdc` separate. The scorer nets fees through `net_pnl` (S8).
+  - CLOSED `realized_pnl` and `total_pnl` are **net** of fees: the fee is inside `avg_price` (corrected, C2). `entry_fees_usdc` is shown for information.
   - Still unknown: whether lost rows ever expire. If they do, losses vanish from later fetches but stay in stored history.
 - **RQ2.** A CSV `status` is HTTP 400, so there is one call per status.
-- **RQ3.** `avg_price × total_size` is the fee-exclusive cost on CLOSED rows (S4 criterion 2).
+- **RQ3 (corrected, C2).** On CLOSED rows `avg_price` includes the entry fee, so `avg_price × total_size` is the fee-inclusive cost. On unredeemed rows `avg_price` excludes it.
 - **RQ4.** No category or league field exists on positions or trades; the `event_slug` prefix is the only cheap tag.
   - The prefix is reliable back to 2025-10 for `nba`, `nfl`, `lal`, `ucl`, `epl` and `bun`, including companion events.
   - `sea-` and `fl1-` are not yet seen on positions, and year-less slugs exist. This now affects **scoring only** (OP9), not S6 sign-off. `rows_by_league` makes mis-tags visible.
@@ -671,7 +671,7 @@ Recording-store data for S11b and S11d (`market.discovered`, `market.lifecycle_c
 ### 5.2 Still for `polymarket-researcher` (do not guess)
 - **RQ8: answered 2026-12-16 (curl; DA addendum "RQ8 and RQ11").** Yes: `/v2/trades?user=W&taker_only=false` includes the wallet's maker fills (same window: 78 rows with `taker_only=true`, 200 with `false`, all `proxy_wallet` = W). Fixtures `v2_trades_user_p1/_p2.json` recorded. No longer blocks S11a.
 - **RQ9.** After NEX, is the Data API trade `timestamp` the match time or the settlement time, and how far apart can they be? This only matters for trades within seconds of kickoff.
-- **RQ11: answered for CLOSED and lost rows 2026-12-16 (curl; DA addendum).** CLOSED rows, winners and losers, are gross of fees (`net = total_pnl − entry_fees_usdc`); unredeemed lost rows include fees (`total_pnl` = −(`entry_cost_usdc` + `entry_fees_usdc`)); `entry_fees_usdc` is on every row seen. Unredeemed winners were not seen: treat as fees included (inferred, like lost rows) and re-check on the first real fetch. No longer blocks S8.
+- **RQ11 (corrected 2026-12-16, C2).** `entry_fees_usdc` is on every row. **CLOSED rows: the fee is inside `avg_price`, so `total_pnl` is already net** (single-fill check: bought 37,000 at 0.50 with fee 462.50 → `avg_price` 0.5125 = 0.50 + 462.50/37,000, `realized_pnl` 18,037.50 = 37,000 × (1 − 0.5125)). Unredeemed lost rows: `avg_price` excludes the fee and `total_pnl` = −(`entry_cost_usdc` + `entry_fees_usdc`). So `total_pnl` is net of fees on every row.
 - **RQ12 (new; does not block).** Is `status=REDEEMABLE` always a superset of `REDEEMABLE_LOST`, covering every unredeemed resolved row, won or lost?
   - The recordings suggest so. The DAA's "REDEEMABLE returned only winners" on another wallet is consistent with that, because the default sort is `CURRENT_VALUE` descending, which lists winners first.
   - If yes, a later step can drop the `REDEEMABLE_LOST` run and save requests. Until then, all three runs are fetched and deduped.
@@ -684,8 +684,16 @@ Recording-store data for S11b and S11d (`market.discovered`, `market.lifecycle_c
     - The outcome is fixed once the market resolves.
     - The only remaining gap is rows redeemed after `as_of`, which appear as CLOSED with a later timestamp. They drop out; nothing leaks.
 
+### 5.3b Corrections from the S4, S5 and S7 reviews (2026-12-16)
+- **C1:** one cursor rule, owned by `parse_page`; S6 switches `iter_pages` to it.
+- **C2:** CLOSED `avg_price` includes the entry fee, so `total_pnl` is net on every row; `net_pnl = total_pnl`, cost is fee-inclusive (S4 criterion 2, S8, RQ3, RQ11 updated). The earlier "gross of fees" reading would have counted fees twice.
+- **C3:** S6 skips and counts rows that fail to parse (`bad_rows`).
+- **C4:** S7 does not keep the fetch `ts`.
+- **C5:** risk R1b, late resolution.
+
 ### 5.4 Engineering risks
 - **R1, selection bias.** Today's all-time leaderboard is chosen with hindsight. Re-scoring at a past `as_of` limits leakage per row, but the candidate pool is still biased. Phase 3 backtests must treat sets built before about 2026-12-16 as optimistic, or use S12.
+- **R1b, late resolution (C5).** `known_at` for unredeemed rows assumes the market resolves within `end_date + 2 days` (a game). A postponed game, or a league-prefixed non-game market with no `end_date`, can resolve later, so such a row could count a few days early in a past-dated cut. Accepted; revisit if the notebook shows such rows.
 - **R2, storage and requests.** All leagues are stored (OP9), and both unredeemed runs are read in full on every fetch, returning overlapping rows (FX).
   - Skipping unchanged rows (S6) keeps the store growing only with real changes. `FetchReport` prints new, unchanged and per-league row counts.
   - RQ12 may let one run go.
