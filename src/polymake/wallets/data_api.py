@@ -4,14 +4,13 @@ Plan: docs/plans/phase2-wallets.md section 2.3 and step S5. API facts:
 docs/polymarket/data-api-wallets.md (DA§2 paging, DA§5 pacing).
 
 The public Data API needs no credentials: this client sends none and reads no
-environment (``trust_env=False``). Sources return response text only; row parsing
-lives in ``wallets/parse.py``.
+environment (``trust_env=False``). Sources return response text only; ``iter_pages``
+parses each page with ``wallets/parse.py``, which owns the cursor rule (C1).
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -19,11 +18,12 @@ from datetime import datetime, timedelta
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _dist_version
 from types import TracebackType
-from typing import Protocol, Self, cast
+from typing import Protocol, Self
 
 import httpx
 
 from polymake.contracts import Clock
+from polymake.wallets.parse import Page, parse_page
 
 __all__ = [
     "BASE_URL",
@@ -32,7 +32,6 @@ __all__ = [
     "DataApiSource",
     "HttpDataApiClient",
     "iter_pages",
-    "next_cursor_of",
 ]
 
 BASE_URL = "https://data-api.polymarket.com"
@@ -184,29 +183,13 @@ class HttpDataApiClient:
             self._next_at = now + _MIN_INTERVAL
 
 
-def next_cursor_of(text: str) -> str | None:
-    """The cursor for the next page, or ``None`` on the last page.
-
-    ``None`` when ``has_more`` is false or ``next_cursor`` is null, absent or ``""``.
-    """
-    try:
-        body: object = json.loads(text)
-    except ValueError as exc:
-        raise DataApiError(f"Data API page is not JSON: {text[:_BODY_LIMIT]}") from exc
-    pagination = cast(dict[str, object], body).get("pagination") if isinstance(body, dict) else None
-    if not isinstance(pagination, dict):
-        raise DataApiError(f"Data API page has no pagination: {text[:_BODY_LIMIT]}")
-    page = cast(dict[str, object], pagination)
-    cursor = page.get("next_cursor")
-    if page.get("has_more") is False or not isinstance(cursor, str) or not cursor:
-        return None
-    return cursor
-
-
 async def iter_pages(
     source: DataApiSource, path: str, params: Mapping[str, str], *, max_pages: int
-) -> AsyncIterator[DataApiResponse]:
-    """Yield up to ``max_pages`` pages, following ``pagination.next_cursor``.
+) -> AsyncIterator[Page]:
+    """Yield up to ``max_pages`` parsed pages, following ``Page.next_cursor``.
+
+    Each response is parsed once with ``parse_page``, the only owner of the cursor rule
+    (C1); a malformed body raises ``DataApiParseError``.
 
     A 400 asking to restart pagination (DA§2) restarts once from the first page,
     so rows may repeat; the caller dedupes. ``max_pages`` counts every page yielded.
@@ -224,8 +207,9 @@ async def iter_pages(
                 raise
             restarted, cursor = True, None
             continue
-        yield response
+        page = parse_page(response.text)
+        yield page
         yielded += 1
-        cursor = next_cursor_of(response.text)
+        cursor = page.next_cursor
         if cursor is None:
             return
