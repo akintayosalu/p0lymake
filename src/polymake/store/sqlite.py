@@ -183,14 +183,20 @@ _INSERT_BOOK_LEVEL = (
     " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
 )
 
-_FORMAT_HINT = "read it with sqlite3 -readonly (plain SQL) or check out git tag store-format-1"
+
+def _format_hint(path: Path) -> str:
+    # Plain ``sqlite3 -readonly <path>`` fails on a cleanly closed WAL file (no -wal/-shm).
+    return (
+        f'read it with sqlite3 -readonly "file:{path}?immutable=1" (plain SQL) or check out'
+        " git tag store-format-1; see docs/runbook-phase1.md section 9"
+    )
 
 
 def _format_error(path: Path, found: str | None) -> StoreFormatError:
     what = "no store format" if found is None else f"store format {found!r}"
     return StoreFormatError(
         f"{path} has {what}; this version opens store format {STORE_FORMAT_VERSION!r}"
-        f" only and did not modify the file: {_FORMAT_HINT}"
+        f" only and did not modify the file: {_format_hint(path)}"
     )
 
 
