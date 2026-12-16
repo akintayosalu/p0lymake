@@ -1,12 +1,15 @@
-"""PROVISIONAL: smart-money plugin contracts, to be finalised in Phases 2 and 3.
+"""PROVISIONAL: smart-money plugin contracts; ``SignalRule`` is finalised in Phase 3.
 
-Plan: docs/plans/phase1-foundation.md section 2.5. Scorers and rules are selected by a
-versioned ``PluginRef`` in config, never hard-coded into the pipeline (hard rule 6).
+``WalletScorer`` and ``ScoringInput`` are final (docs/plans/phase2-wallets.md section 2.2).
+``SignalRule`` and ``SignalProposal`` are still provisional (docs/plans/phase1-foundation.md
+section 2.5). Scorers and rules are selected by a versioned ``PluginRef`` in config, never
+hard-coded into the pipeline (hard rule 6).
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from typing import Literal, Protocol
@@ -15,8 +18,9 @@ from pydantic import BaseModel, ConfigDict
 
 from polymake.events.marketdata import TradeObserved
 from polymake.events.primitives import ExactDecimal, Side
+from polymake.events.wallet import TokenClose, WalletPosition, WalletScore, WalletTrade
 
-__all__ = ["PluginRef", "SignalProposal", "SignalRule", "WalletScorer"]
+__all__ = ["PluginRef", "ScoringInput", "SignalProposal", "SignalRule", "WalletScorer"]
 
 
 class PluginRef(BaseModel):
@@ -29,8 +33,20 @@ class PluginRef(BaseModel):
     version: str
 
 
+@dataclass(frozen=True)
+class ScoringInput:
+    """History already cut at ``as_of`` by the caller, handed to a ``WalletScorer``."""
+
+    positions: Mapping[str, Sequence[WalletPosition]]
+    """By wallet."""
+    trades: Mapping[str, Sequence[WalletTrade]]
+    """By wallet; empty before S11."""
+    closes: Mapping[str, TokenClose]
+    """By token_id; empty before S11."""
+
+
 class WalletScorer(Protocol):
-    """Pure, synchronous wallet scoring with no lookahead past ``as_of``."""
+    """Pure, deterministic wallet scoring (plan phase2-wallets section 2.2)."""
 
     @property
     def definition_id(self) -> str: ...
@@ -38,13 +54,12 @@ class WalletScorer(Protocol):
     @property
     def version(self) -> str: ...
 
-    def score(
-        self,
-        trades_by_wallet: Mapping[str, Sequence[TradeObserved]],
-        *,
-        as_of: datetime,
-    ) -> Mapping[str, Decimal]:
-        """Score wallets using only trades at or before ``as_of`` (an aware UTC datetime)."""
+    def score(self, data: ScoringInput, *, as_of: datetime) -> Sequence[WalletScore]:
+        """Return only the selected wallets, with ``capped=False`` (the run sets it).
+
+        The input is already cut at ``as_of`` by the caller; ``as_of`` (an aware UTC
+        datetime) is given for lookback windows.
+        """
         ...
 
 

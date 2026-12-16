@@ -1,4 +1,4 @@
-"""S9: provisional Venue, WalletScorer, SignalRule, PluginRef (plan section 2.5, S9).
+"""Plugin contracts: final WalletScorer and ScoringInput (phase2 S2); provisional rest (S9).
 
 Pyright-strict assignability is checked by ``uv run pyright``; runtime tests cover
 validation, immutability and the no-lookahead contract.
@@ -16,8 +16,15 @@ from pydantic import ValidationError
 
 from polymake.contracts import plugins as plugins_module
 from polymake.contracts import venue as venue_module
-from polymake.contracts.plugins import PluginRef, SignalProposal, SignalRule, WalletScorer
+from polymake.contracts.plugins import (
+    PluginRef,
+    ScoringInput,
+    SignalProposal,
+    SignalRule,
+    WalletScorer,
+)
 from polymake.contracts.venue import OrderAck, OrderRequest, Venue, VenueMode
+from polymake.events import WalletPosition, WalletScore
 from polymake.events.marketdata import TradeObserved
 from tests.conftest import T0, make_trade, t
 
@@ -61,25 +68,51 @@ class FakeVenue:
         return ()
 
 
-class CountingScorer:
+WALLET_A = "0x" + "a" * 40
+WALLET_B = "0x" + "b" * 40
+
+
+def _position() -> WalletPosition:
+    return WalletPosition(
+        token_id="tok",
+        condition_id="0x" + "c" * 64,
+        outcome_index=0,
+        run="CLOSED",
+        current_price=Decimal("1"),
+        avg_price=Decimal("0.5"),
+        total_size=Decimal("10"),
+        realized_pnl=Decimal("5"),
+        total_pnl=Decimal("5"),
+        entry_fees_usdc=Decimal("0"),
+        first_entry_at=t(-10),
+        last_event_at=t(-1),
+        end_date=None,
+        slug="s",
+        event_slug="e",
+        negative_risk=False,
+    )
+
+
+class HasPositionScorer:
     @property
     def definition_id(self) -> str:
-        return "count"
+        return "has_position"
 
     @property
     def version(self) -> str:
         return "1"
 
-    def score(
-        self,
-        trades_by_wallet: Mapping[str, Sequence[TradeObserved]],
-        *,
-        as_of: datetime,
-    ) -> Mapping[str, Decimal]:
-        return {
-            wallet: Decimal(sum(1 for tr in trades if tr.ts <= as_of))
-            for wallet, trades in trades_by_wallet.items()
-        }
+    def score(self, data: ScoringInput, *, as_of: datetime) -> Sequence[WalletScore]:
+        return [
+            WalletScore(
+                wallet=wallet,
+                score=Decimal(len(positions)),
+                n_markets=len(positions),
+                capped=False,
+            )
+            for wallet, positions in data.positions.items()
+            if len(positions) >= 1
+        ]
 
 
 class NoopRule:
@@ -161,18 +194,17 @@ async def test_fake_venue_is_assignable_and_records_calls() -> None:
 
 
 # Criterion 4
-def test_wallet_scorer_no_lookahead_contract() -> None:
-    scorer: WalletScorer = CountingScorer()
-    before = make_trade(1, ts=t(-1))
-    after = make_trade(2, ts=t(1))
-    scores = scorer.score({"w": [before, after]}, as_of=T0)
-    assert scores == {"w": Decimal(1)}
+def test_wallet_scorer_selects_only_wallets_with_positions() -> None:
+    scorer: WalletScorer = HasPositionScorer()
+    data = ScoringInput(positions={WALLET_A: [_position()], WALLET_B: []}, trades={}, closes={})
+    result = scorer.score(data, as_of=T0)
+    assert [w.wallet for w in result] == [WALLET_A]
+    assert isinstance(result[0], WalletScore)
 
 
-def test_wallet_scorer_counts_trade_exactly_at_as_of() -> None:
-    scorer: WalletScorer = CountingScorer()
-    at = make_trade(1, ts=T0)
-    assert scorer.score({"w": [at]}, as_of=T0) == {"w": Decimal(1)}
+def test_wallet_scorer_empty_input_selects_nothing() -> None:
+    scorer: WalletScorer = HasPositionScorer()
+    assert list(scorer.score(ScoringInput(positions={}, trades={}, closes={}), as_of=T0)) == []
 
 
 # Criterion 5
