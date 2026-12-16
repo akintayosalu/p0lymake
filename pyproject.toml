@@ -39,6 +39,9 @@ markers = ["live: hits real external APIs; excluded by default"]
 line-length = 100
 target-version = "py311"
 
+[tool.ruff.format]
+exclude = ["*.md"]  # ruff 0.17 formats code blocks in Markdown; plans are prose, not code
+
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "DTZ", "RUF"]  # DTZ flags naive datetimes
 

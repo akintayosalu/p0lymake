@@ -31,6 +31,12 @@ from polymake.events.registry import (
     event_type_of,
     parse_event,
 )
+from polymake.events.wallet import (
+    ClosesResolved,
+    SmartWalletSet,
+    WalletPositionsFetched,
+    WalletTradesFetched,
+)
 from tests.conftest import (
     make_band_delta,
     make_band_snapshot,
@@ -58,6 +64,10 @@ EXPECTED_CLASS: dict[str, type[EventBase]] = {
     "feed.status.resync_requested.json": FeedStatus,
     "feed.status.disconnected.json": FeedStatus,
     "book.tick_size_changed.json": TickSizeChanged,
+    "wallet.positions_fetched.json": WalletPositionsFetched,
+    "wallet.trades_fetched.json": WalletTradesFetched,
+    "wallet.closes_resolved.json": ClosesResolved,
+    "wallet.smart_set.json": SmartWalletSet,
 }
 GOLDEN_NAMES = sorted(EXPECTED_CLASS)
 
@@ -103,8 +113,12 @@ def test_event_types_exact() -> None:
         "trade.observed",
         "feed.status",
         "book.tick_size_changed",
+        "wallet.positions_fetched",
+        "wallet.trades_fetched",
+        "wallet.closes_resolved",
+        "wallet.smart_set",
     }
-    assert len(EVENT_TYPES) == 7
+    assert len(EVENT_TYPES) == 11
 
 
 def test_event_types_maps_to_classes_and_is_read_only() -> None:
@@ -332,6 +346,11 @@ PUBLIC_NAMES = [
     "MicroSize",
     "to_micros",
     "from_micros",
+    # phase 2 S1
+    "WalletPositionsFetched",
+    "WalletTradesFetched",
+    "ClosesResolved",
+    "SmartWalletSet",
 ]
 
 

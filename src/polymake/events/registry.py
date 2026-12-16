@@ -1,7 +1,8 @@
 """Event type registry and the canonical JSON codec.
 
 Plan: docs/plans/phase1-foundation.md section 2.4 (decisions O7, O10);
-docs/plans/phase1-marketdata.md section 2.3; docs/plans/phase1-book-storage.md section 2.3.
+docs/plans/phase1-marketdata.md section 2.3; docs/plans/phase1-book-storage.md section 2.3;
+docs/plans/phase2-wallets.md section 2.1.
 """
 
 from __future__ import annotations
@@ -18,6 +19,12 @@ from polymake.events.book import BandDelta, BandSnapshot
 from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
 from polymake.events.marketdata import TickSizeChanged, TradeObserved
+from polymake.events.wallet import (
+    ClosesResolved,
+    SmartWalletSet,
+    WalletPositionsFetched,
+    WalletTradesFetched,
+)
 
 __all__ = [
     "EVENT_TYPES",
@@ -36,7 +43,11 @@ AnyEvent = Annotated[
     | BandDelta
     | TradeObserved
     | FeedStatus
-    | TickSizeChanged,
+    | TickSizeChanged
+    | WalletPositionsFetched
+    | WalletTradesFetched
+    | ClosesResolved
+    | SmartWalletSet,
     Field(discriminator="type"),
 ]
 """Discriminated union (on ``type``) of every defined event class."""
@@ -62,6 +73,10 @@ _EVENT_CLASSES: Final[tuple[type[EventBase], ...]] = (
     TradeObserved,
     FeedStatus,
     TickSizeChanged,
+    WalletPositionsFetched,
+    WalletTradesFetched,
+    ClosesResolved,
+    SmartWalletSet,
 )
 
 EVENT_TYPES: Final[Mapping[str, type[EventBase]]] = MappingProxyType(
