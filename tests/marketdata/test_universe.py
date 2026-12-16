@@ -9,7 +9,7 @@ from typing import Any
 from polymake.events import EventBase, LifecycleState, ResolutionKind
 from polymake.events.registry import parse_event
 from polymake.marketdata.universe import Universe, apply, eligible, rehydrate_universe
-from tests.conftest import T0, make_delta, make_snapshot, make_trade
+from tests.conftest import T0, make_band_delta, make_band_snapshot, make_trade
 from tests.marketdata._universe_helpers import discovered, info, lifecycle
 
 SAMPLE_STREAM = Path(__file__).parents[1] / "fixtures" / "events" / "phase1_sample_stream.jsonl"
@@ -185,7 +185,7 @@ def test_criterion_9_reason_strings_never_affect_the_fold() -> None:
 
 def test_criterion_10_sample_stream_folds_to_resolved_m1() -> None:
     events = [parse_event(line) for line in SAMPLE_STREAM.read_text().splitlines()]
-    assert any(not hasattr(e.payload, "market") and e.type.startswith("book.") for e in events)
+    assert any(e.type == "trade.observed" for e in events)  # non-market events are ignored
     u, _report = rehydrate_universe(events)
     assert set(u.markets) == {"m1"}
     assert u.markets["m1"].state is LifecycleState.RESOLVED
@@ -193,7 +193,7 @@ def test_criterion_10_sample_stream_folds_to_resolved_m1() -> None:
 
 
 def test_criterion_10_book_trade_events_are_ignored() -> None:
-    noise = [make_snapshot(1), make_delta(2), make_trade(3)]
+    noise = [make_band_snapshot(), make_band_delta(), make_trade(3)]
     u, _ = rehydrate_universe([*noise, *_start(), *noise])
     assert set(u.markets) == {"m1"}
     u2, _ = rehydrate_universe(_start())
@@ -230,7 +230,7 @@ def test_criterion_12_discovered_not_accepting_stays_ineligible_until_true() -> 
 
 def test_review_rehydrate_report_counts_mixed_replay() -> None:
     events: list[EventBase] = [
-        make_snapshot(1),  # non-market
+        make_band_snapshot(),  # non-market
         make_trade(2),  # non-market
         lifecycle("ghost", from_state="discovered", to_state="watching"),  # orphan
         discovered(info("m1", tokens=("a", "b"))),  # applied

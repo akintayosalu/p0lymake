@@ -17,7 +17,7 @@ from polymake.events.base import EventBase
 from polymake.events.book import BandDelta, BandSnapshot
 from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
-from polymake.events.marketdata import BookDelta, BookSnapshot, TickSizeChanged, TradeObserved
+from polymake.events.marketdata import TickSizeChanged, TradeObserved
 
 __all__ = [
     "EVENT_TYPES",
@@ -32,8 +32,6 @@ __all__ = [
 AnyEvent = Annotated[
     MarketDiscovered
     | MarketLifecycleChanged
-    | BookSnapshot
-    | BookDelta
     | BandSnapshot
     | BandDelta
     | TradeObserved
@@ -59,8 +57,6 @@ def event_type_of(cls: type[EventBase]) -> str:
 _EVENT_CLASSES: Final[tuple[type[EventBase], ...]] = (
     MarketDiscovered,
     MarketLifecycleChanged,
-    BookSnapshot,
-    BookDelta,
     BandSnapshot,
     BandDelta,
     TradeObserved,

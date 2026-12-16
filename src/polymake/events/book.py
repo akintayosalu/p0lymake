@@ -57,7 +57,7 @@ def band_event_id(token_id: str, run_id: UUID, local_seq: int) -> UUID:
 
 
 class PriceLevel(BaseModel):
-    """One price level of a book side. Replaces ``events.marketdata.PriceLevel`` (E2)."""
+    """One price level of a book side."""
 
     model_config = _FROZEN
 
@@ -66,7 +66,7 @@ class PriceLevel(BaseModel):
 
 
 class SideLevel(BaseModel):
-    """A level with its side; ``size == 0`` removes it. Replaces ``LevelChange`` (E2)."""
+    """A level with its side; ``size == 0`` removes it."""
 
     model_config = _FROZEN
 

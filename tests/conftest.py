@@ -13,12 +13,7 @@ from typing import Any
 from uuid import UUID
 
 from polymake.events import (
-    BookDelta,
-    BookDeltaPayload,
-    BookSnapshot,
-    BookSnapshotPayload,
     Component,
-    LevelChange,
     LifecyclePayload,
     LifecycleState,
     MarketDiscovered,
@@ -26,7 +21,6 @@ from polymake.events import (
     MarketInfo,
     MarketLifecycleChanged,
     OutcomeToken,
-    PriceLevel,
     Side,
     Sport,
     TradeObserved,
@@ -37,9 +31,9 @@ from polymake.events.book import (
     BandDeltaPayload,
     BandSnapshot,
     BandSnapshotPayload,
+    PriceLevel,
     SideLevel,
 )
-from polymake.events.book import PriceLevel as BandPriceLevel
 
 # Session-wide network block (hard rule 3): hooks live in tests/_netblock.py.
 from ._netblock import (
@@ -112,56 +106,6 @@ def make_trade(
             taker_address=None,
             tx_hash=None,
             origin="clob_ws",
-            raw=raw,
-        ),
-    )
-
-
-def make_snapshot(
-    n: int = 1,
-    *,
-    ts: datetime = T0,
-    local_seq: int = 1,
-    token_id: str = "tokA",
-    bids: tuple[tuple[str, str], ...] = (("0.08", "100"), ("0.09", "250")),
-    asks: tuple[tuple[str, str], ...] = (("0.99", "80"), ("0.98", "40")),
-    raw: str | None = None,
-) -> BookSnapshot:
-    return BookSnapshot(
-        event_id=UUID(int=n),
-        ts=ts,
-        source=Component.MARKETDATA,
-        payload=BookSnapshotPayload(
-            token_id=token_id,
-            condition_id="0xcond1",
-            local_seq=local_seq,
-            bids=tuple(PriceLevel(price=Decimal(p), size=Decimal(s)) for p, s in bids),
-            asks=tuple(PriceLevel(price=Decimal(p), size=Decimal(s)) for p, s in asks),
-            raw=raw,
-        ),
-    )
-
-
-def make_delta(
-    n: int = 1,
-    *,
-    ts: datetime = T0,
-    local_seq: int = 2,
-    token_id: str = "tokA",
-    changes: tuple[tuple[str, str, str], ...] = (("SELL", "0.52", "0"),),
-    raw: str | None = None,
-) -> BookDelta:
-    return BookDelta(
-        event_id=UUID(int=n),
-        ts=ts,
-        source=Component.MARKETDATA,
-        payload=BookDeltaPayload(
-            token_id=token_id,
-            condition_id="0xcond1",
-            local_seq=local_seq,
-            changes=tuple(
-                LevelChange(side=Side(s), price=Decimal(p), size=Decimal(z)) for s, p, z in changes
-            ),
             raw=raw,
         ),
     )
@@ -256,8 +200,8 @@ def make_band_snapshot(
             exchange_epoch=exchange_epoch,
             exchange_seq=exchange_seq,
             band_width=Decimal(band_width),
-            bids=tuple(BandPriceLevel(price=Decimal(p), size=Decimal(s)) for p, s in bids),
-            asks=tuple(BandPriceLevel(price=Decimal(p), size=Decimal(s)) for p, s in asks),
+            bids=tuple(PriceLevel(price=Decimal(p), size=Decimal(s)) for p, s in bids),
+            asks=tuple(PriceLevel(price=Decimal(p), size=Decimal(s)) for p, s in asks),
         ),
     )
 

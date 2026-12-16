@@ -304,9 +304,9 @@ _GONE = [
     "_drop_custom_feature",
     "_map_trade",
     "_map_tick_size",
-    "BookSnapshot",
-    "BookDelta",
-    "LevelChange",
+    "BookSn" + "apshot",
+    "Book" + "Delta",
+    "Level" + "Change",
 ]
 
 

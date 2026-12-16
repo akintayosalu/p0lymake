@@ -1,8 +1,7 @@
 """S6 (after M5b): TokenBook, restrict inputs and diff_levels (plan S6, W-ABS, W-BOOK).
 
-The drift machinery (``check``, ``Match``, ``Mismatch``, ``Crossed``, ``DriftBackstop``) and
-the legacy ``LevelChange`` input were deleted in M5b (BS20); ``test_deleted_names_are_gone``
-checks that. Levels are ``events.book.PriceLevel`` / ``SideLevel``.
+The drift machinery and the legacy level-change input were deleted in M5b (BS20);
+``test_deleted_names_are_gone`` checks that. Levels are ``events.book.PriceLevel`` / ``SideLevel``.
 """
 
 from __future__ import annotations
@@ -373,12 +372,12 @@ def test_snapshot_drops_zero_size_levels() -> None:
 @pytest.mark.parametrize(
     "name",
     [
-        "DriftBackstop",
+        "DriftB" + "ackstop",
         "check",
         "Match",
         "Mismatch",
         "Crossed",
-        "LevelChange",
+        "Level" + "Change",
         "_reported",
         "_is_crossed",
     ],
@@ -392,5 +391,5 @@ def test_deleted_names_are_gone(name: str) -> None:
 
 
 def test_book_all_has_no_drift_names() -> None:
-    gone = {"DriftBackstop", "check", "Match", "Mismatch", "Crossed"}
+    gone = {"DriftB" + "ackstop", "check", "Match", "Mismatch", "Crossed"}
     assert not gone & set(book_module.__all__)

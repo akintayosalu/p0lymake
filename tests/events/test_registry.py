@@ -22,7 +22,7 @@ from polymake.events.base import EventBase
 from polymake.events.book import BandDelta, BandSnapshot
 from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
-from polymake.events.marketdata import BookDelta, BookSnapshot, TickSizeChanged, TradeObserved
+from polymake.events.marketdata import TickSizeChanged, TradeObserved
 from polymake.events.registry import (
     EVENT_TYPES,
     RESERVED_EVENT_TYPES,
@@ -34,10 +34,8 @@ from polymake.events.registry import (
 from tests.conftest import (
     make_band_delta,
     make_band_snapshot,
-    make_delta,
     make_discovered,
     make_lifecycle,
-    make_snapshot,
     make_trade,
     t,
 )
@@ -52,8 +50,6 @@ EXPECTED_CLASS: dict[str, type[EventBase]] = {
     "market.lifecycle_changed.suspended.json": MarketLifecycleChanged,
     "market.lifecycle_changed.resolved_normal.json": MarketLifecycleChanged,
     "market.lifecycle_changed.resolved_fifty_fifty.json": MarketLifecycleChanged,
-    "book.snapshot.json": BookSnapshot,
-    "book.delta.json": BookDelta,
     "book.band_snapshot.json": BandSnapshot,
     "book.band_delta.json": BandDelta,
     "trade.observed.json": TradeObserved,
@@ -86,9 +82,6 @@ def _factory_events() -> list[EventBase]:
             winning_outcome="Home",
         ),
         make_lifecycle(5, from_state="in_play", to_state="resolved", resolution_kind="fifty_fifty"),
-        make_snapshot(6, bids=(), asks=()),
-        make_snapshot(7, raw='{"event_type":"book"}'),
-        make_delta(8, changes=(("BUY", "0.51", "12.00"), ("SELL", "0.52", "0"))),
         make_trade(9, price="0.500", size="10.50", causation_id=UUID(int=8), raw="{}"),
         make_trade(10, side=None),
         make_discovered(11, neg_risk=True),
@@ -105,20 +98,17 @@ def test_event_types_exact() -> None:
     assert set(EVENT_TYPES) == {
         "market.discovered",
         "market.lifecycle_changed",
-        "book.snapshot",
-        "book.delta",
         "book.band_snapshot",
         "book.band_delta",
         "trade.observed",
         "feed.status",
         "book.tick_size_changed",
     }
-    assert len(EVENT_TYPES) == 9  # E1: 7 + 2 band types; E2 removes book.snapshot/book.delta (7)
+    assert len(EVENT_TYPES) == 7
 
 
 def test_event_types_maps_to_classes_and_is_read_only() -> None:
     assert EVENT_TYPES["trade.observed"] is TradeObserved
-    assert EVENT_TYPES["book.delta"] is BookDelta
     assert EVENT_TYPES["book.band_snapshot"] is BandSnapshot
     assert EVENT_TYPES["book.band_delta"] is BandDelta
     with pytest.raises(TypeError):
@@ -147,7 +137,7 @@ def test_golden_event_ids_are_unique() -> None:
 def test_sample_stream_still_round_trips() -> None:
     path = GOLDEN.parent / "phase1_sample_stream.jsonl"
     lines = path.read_text().splitlines()
-    assert len(lines) == 33
+    assert len(lines) == 15  # E2: the 18 legacy book lines were removed
     for line in lines:
         assert dump_event(parse_event(line)) == line
 
@@ -288,7 +278,6 @@ def test_json_number_price_rejected() -> None:
 
 def test_event_type_of() -> None:
     assert event_type_of(TradeObserved) == "trade.observed"
-    assert event_type_of(BookSnapshot) == "book.snapshot"
     assert event_type_of(BandSnapshot) == "book.band_snapshot"
     assert event_type_of(BandDelta) == "book.band_delta"
     assert event_type_of(MarketLifecycleChanged) == "market.lifecycle_changed"
@@ -314,13 +303,6 @@ PUBLIC_NAMES = [
     "MarketDiscoveredPayload",
     "MarketLifecycleChanged",
     "LifecyclePayload",
-    "PriceLevel",
-    "BookMeta",
-    "BookSnapshot",
-    "BookSnapshotPayload",
-    "LevelChange",
-    "BookDelta",
-    "BookDeltaPayload",
     "TradeObserved",
     "TradePayload",
     # market data S1
@@ -345,6 +327,7 @@ PUBLIC_NAMES = [
     "BandDelta",
     "BandDeltaPayload",
     "SideLevel",
+    "PriceLevel",
     "MicroPrice",
     "MicroSize",
     "to_micros",

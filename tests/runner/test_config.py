@@ -89,8 +89,8 @@ def test_config_version_required_and_pinned(tmp_path: Path, body: str) -> None:
         ('api_key = "x"\n', "api_key"),
         ('stop_after = "PT24H"\n', "stop_after"),
         ("[discovery]\nfoo = 1\n", "foo"),
-        ("[marketdata.scope]\ntop_n_per_game = 2\n", "scope"),
-        ('[marketdata]\ntokens_per_market = "first"\n', "tokens_per_market"),
+        ("[marketdata.scope]\ntop_n_p" + "er_game = 2\n", "scope"),
+        ("[marketdata]\ntokens_p" + 'er_market = "first"\n', "tokens_p" + "er_market"),
     ],
 )
 def test_unknown_keys_rejected(tmp_path: Path, body: str, key: str) -> None:

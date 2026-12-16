@@ -7,7 +7,7 @@ import asyncio
 from polymake.bus import InProcessBus
 from polymake.contracts.bus import BackpressurePolicy
 from polymake.events import TradeObserved
-from tests.conftest import make_delta, make_trade
+from tests.conftest import make_band_delta, make_trade
 
 
 async def spin(n: int = 10) -> None:
@@ -71,7 +71,7 @@ async def test_full_trade_queue_does_not_stall_other_types() -> None:
     trades = bus.subscribe(TradeObserved, name="trades", maxsize=1)
     await bus.publish(make_trade(1))  # trades queue now full
     deltas = bus.subscribe_all(name="all")
-    d = make_delta(2)
+    d = make_band_delta()
     await asyncio.wait_for(bus.publish(d), timeout=1)
     assert await asyncio.wait_for(deltas.get(), timeout=1) is d
     assert trades.dropped == 0

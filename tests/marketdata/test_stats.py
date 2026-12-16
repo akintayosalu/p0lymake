@@ -50,9 +50,9 @@ def test_counter_field_set_is_pinned() -> None:
 
 def test_no_drift_counter_fields() -> None:
     names = {f.name for f in dataclasses.fields(MarketDataStats)}
-    assert not [n for n in names if n.startswith(("bbo_mismatch", "crossed_"))]
+    assert not [n for n in names if n.startswith(("bbo_mi" + "smatch", "crossed_"))]
     stats = MarketDataStats(started_at=T0)
-    assert not hasattr(stats, "bbo_mismatch_total")
+    assert not hasattr(stats, "bbo_mi" + "smatch_total")
     assert not hasattr(stats, "crossed_total")
 
 

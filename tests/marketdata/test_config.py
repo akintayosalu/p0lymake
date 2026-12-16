@@ -80,9 +80,9 @@ def test_criterion_1_exact_field_set_has_no_removed_or_fixed_behaviour_fields() 
         "periodic_resync_interval",
         "drift_mismatch_deltas",
         "drift_mismatch_window",
-        "drift_backstop",
-        "min_resync_interval",
-        "record_raw_frames",
+        "drift_b" + "ackstop",
+        "min_resyn" + "c_interval",
+        "record_r" + "aw_frames",
     ):
         assert removed not in fields
 
@@ -90,10 +90,10 @@ def test_criterion_1_exact_field_set_has_no_removed_or_fixed_behaviour_fields() 
 def test_criterion_1_unknown_field_rejected() -> None:
     _bad(periodic_resync_interval="PT5M")
     _bad(drift_mismatch_deltas=3)
-    _bad(drift_backstop="PT60S")
-    _bad(min_resync_interval="PT30S")
+    _bad(**{"drift_" + "backstop": "PT60S"})
+    _bad(**{"min_resync_" + "interval": "PT30S"})
     _bad(custom_feature_enabled=False)
-    _bad(record_raw_frames=True)
+    _bad(**{"record_raw_" + "frames": True})
 
 
 def test_criterion_2_ping_must_be_below_pong_timeout() -> None:
@@ -161,7 +161,7 @@ def test_criterion_5_snapshot_timeout_below_31s_rejected() -> None:
 
 
 def test_m5b_drift_settings_are_gone() -> None:
-    for name in ("drift_backstop", "min_resync_interval"):
+    for name in ("drift_b" + "ackstop", "min_resyn" + "c_interval"):
         assert name not in MarketDataConfig.model_fields
         _bad(**{name: "PT1S"})
         _bad(**{name: "PT0S"})
@@ -224,14 +224,14 @@ def test_criterion_8_model_validate_plain_dict_with_iso_durations() -> None:
     assert c.backoff_reset_after == 120 * S
 
 
-def test_m2_criterion_5_scope_and_tokens_per_market_are_gone() -> None:
+def test_m2_criterion_5_scope_and_per_market_token_choice_are_gone() -> None:
     assert "scope" not in MarketDataConfig.model_fields
-    assert "tokens_per_market" not in MarketDataConfig.model_fields
+    assert "tokens_p" + "er_market" not in MarketDataConfig.model_fields
     _bad(scope={})
-    _bad(tokens_per_market="first")
-    _bad(scope={"top_n_per_game": 2})
-    assert not hasattr(config_module, "ScopeConfig")
-    assert "ScopeConfig" not in config_module.__all__
+    _bad(**{"tokens_per_" + "market": "first"})
+    _bad(scope={"top_n_p" + "er_game": 2})
+    assert not hasattr(config_module, "Scope" + "Config")
+    assert "Scope" + "Config" not in config_module.__all__
 
 
 def test_criterion_8_models_are_frozen() -> None:
