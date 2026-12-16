@@ -8,9 +8,11 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
+from decimal import Decimal
 
 from polymake.contracts.plugins import ScoringInput
 from polymake.events.base import EventBase
+from polymake.events.primitives import Side
 from polymake.events.wallet import (
     ClosesResolved,
     TokenClose,
@@ -20,7 +22,7 @@ from polymake.events.wallet import (
     WalletTradesFetched,
 )
 
-__all__ = ["History", "cut", "fold", "known_at"]
+__all__ = ["History", "TradeKey", "cut", "fold", "known_at", "trade_key"]
 
 _RESOLVE_LAG = timedelta(days=2)
 """``end_date`` is the kickoff's UTC date; resolution lands before ``end_date + 2 d`` (DAA-RQ5)."""
@@ -35,7 +37,7 @@ class History:
     closes: Mapping[str, TokenClose]
     """token_id -> first close seen."""
     capped: frozenset[str]
-    """Wallets with any ``capped=True`` fetch."""
+    """Wallets with any ``capped=True`` positions or trades fetch."""
 
 
 def known_at(p: WalletPosition) -> datetime:
@@ -47,7 +49,11 @@ def known_at(p: WalletPosition) -> datetime:
     return max(p.last_event_at, datetime.combine(p.end_date, time(), UTC) + _RESOLVE_LAG)
 
 
-def _trade_key(t: WalletTrade) -> tuple[object, ...]:
+TradeKey = tuple[str, str, Side, Decimal, Decimal, datetime]
+
+
+def trade_key(t: WalletTrade) -> TradeKey:
+    """The S1 uniqueness key ``(tx_hash, token_id, side, price, size, at)``."""
     return (t.tx_hash, t.token_id, t.side, t.price, t.size, t.at)
 
 
@@ -58,7 +64,7 @@ def fold(events: Iterable[EventBase]) -> History:
     makes the latest stored version of a row the one from the latest fetch.
     """
     positions: dict[str, dict[str, list[WalletPosition]]] = {}
-    trades: dict[str, dict[tuple[object, ...], WalletTrade]] = {}
+    trades: dict[str, dict[TradeKey, WalletTrade]] = {}
     closes: dict[str, TokenClose] = {}
     capped: set[str] = set()
     for e in events:
@@ -71,7 +77,9 @@ def fold(events: Iterable[EventBase]) -> History:
         elif isinstance(e, WalletTradesFetched):
             seen = trades.setdefault(e.payload.wallet, {})
             for t in e.payload.trades:
-                seen.setdefault(_trade_key(t), t)
+                seen.setdefault(trade_key(t), t)
+            if e.payload.capped:
+                capped.add(e.payload.wallet)
         elif isinstance(e, ClosesResolved):
             for c in e.payload.closes:
                 closes.setdefault(c.token_id, c)

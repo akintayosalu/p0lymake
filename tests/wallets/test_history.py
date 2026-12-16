@@ -89,11 +89,13 @@ def _trade(at: datetime, tx: str = "0x1") -> WalletTrade:
     )
 
 
-def _tev(ts: datetime, *trades: WalletTrade, wallet: str = W) -> WalletTradesFetched:
+def _tev(
+    ts: datetime, *trades: WalletTrade, wallet: str = W, capped: bool = False
+) -> WalletTradesFetched:
     return WalletTradesFetched(
         ts=ts,
         source=Component.WALLETS,
-        payload=WalletTradesPayload(wallet=wallet, since=None, capped=False, trades=trades),
+        payload=WalletTradesPayload(wallet=wallet, since=None, capped=capped, trades=trades),
     )
 
 
@@ -195,6 +197,11 @@ def test_capped_wallet_kept_and_listed() -> None:
     h = fold([_pev(T0, _pos(), capped=True), _pev(T0, _pos(), wallet=W2)])
     assert h.capped == {W}
     assert "t1" in _tokens(cut(h, T0), W)
+
+
+def test_capped_trades_event_marks_wallet_capped() -> None:
+    h = fold([_tev(T0, _trade(T0), capped=True), _tev(T0, _trade(T0), wallet=W2)])
+    assert h.capped == {W}
 
 
 def test_trades_and_closes_cut_and_first_close_wins() -> None:
