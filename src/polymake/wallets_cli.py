@@ -2,6 +2,8 @@
 
 ``fetch`` seeds wallets from the Data API and stores their new or changed positions; with a
 recording store (S11d) it also stores their trades and the kickoff prices of traded tokens.
+Only rows in ``store_leagues`` are stored; ``fetch --full`` ignores the stored watermarks, to
+backfill after widening it.
 ``score`` folds the stored history and stores one ``SmartWalletSet`` per configured scorer.
 The operator runs it daily and on demand (OP5); there is no scheduler and no bus. Events go
 straight to the wallets store, its own file (OP1), and Phase 3 reads them by replay (CF-W1).
@@ -65,6 +67,7 @@ _CONFIG_VERSION = 1
 _RECORDER_DB = "events.sqlite"
 """The recorder's store file name (``runner._DB_FILE``); never a wallets store (OP1)."""
 _TOP = 20
+_TOP_DROPPED = 5
 _TRADES_FLOOR_SLACK = timedelta(days=1)
 """Trades are fetched from the earliest known kickoff minus this (S11a ``floor``)."""
 _MAX_CLOSE_AGE = timedelta(days=29)
@@ -130,6 +133,9 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     fetch = sub.add_parser("fetch", help="seed wallets and store new or changed positions")
     fetch.add_argument("--config", type=Path, metavar="PATH", required=True)
+    fetch.add_argument(
+        "--full", action="store_true", help="ignore stored watermarks (after widening leagues)"
+    )
     score = sub.add_parser("score", help="score the stored history")
     score.add_argument("--config", type=Path, metavar="PATH", required=True)
     score.add_argument("--as-of", type=_as_of, metavar="ISO8601Z", help="default: now")
@@ -141,12 +147,22 @@ def format_report(report: FetchReport, *, label: str = "fetch") -> str:
     """Counts of one fetch run; ``seeded`` is shown for the positions run (``fetch``) only."""
     leagues = " ".join(f"{k}={v}" for k, v in sorted(report.rows_by_league.items())) or "-"
     seeded = f"seeded={report.seeded} " if label == "fetch" else ""
-    return (
+    text = (
         f"{label}: {seeded}fetched={report.fetched} failed={report.failed} "
         f"capped={report.capped} requests={report.requests} new={report.new} "
         f"unchanged={report.unchanged} bad_rows={report.bad_rows}\n"
         f"new {'' if label == 'fetch' else label + ' '}rows by league: {leagues}"
     )
+    dropped = Counter(report.dropped_by_league)
+    if dropped:
+        untagged = dropped.get("untagged", 0)
+        leagues_n = len(dropped) - (1 if untagged else 0)
+        top = " ".join(f"{k}={v}" for k, v in dropped.most_common(_TOP_DROPPED))
+        text += (
+            f"\noutside store_leagues: {dropped.total()} rows read and not stored this run "
+            f"({leagues_n} leagues, {untagged} untagged rows); top: {top}"
+        )
+    return text
 
 
 def format_closes(closes: Sequence[TokenClose]) -> str:
@@ -246,6 +262,8 @@ async def _trades_and_closes(
     wallets: Sequence[str],
     stored: Sequence[EventBase],
     *,
+    store_leagues: Sequence[str],
+    full: bool,
     clock: Clock,
 ) -> bool:
     """Fetch trades from the earliest kickoff, store them, then resolve and store the closes
@@ -259,7 +277,15 @@ async def _trades_and_closes(
             _log.warning("recording store has no kickoffs: trades and closes skipped")
             return False
         floor = min(k.kickoff_at for k in kickoffs.values()) - _TRADES_FLOOR_SLACK
-        trades, report = await run_fetch_trades(client, wallets, stored, floor=floor, clock=clock)
+        trades, report = await run_fetch_trades(
+            client,
+            wallets,
+            stored,
+            floor=floor,
+            clock=clock,
+            store_leagues=store_leagues,
+            full=full,
+        )
         await store.append_many(trades)
         print(format_report(report, label="trades"))
         history = fold([*stored, *trades])
@@ -281,6 +307,7 @@ async def _fetch(
     cfg: WalletsConfig,
     store: SqliteEventStore,
     *,
+    full: bool,
     transport: Any,
     sleep: Sleep,
     clock: Clock,
@@ -292,7 +319,13 @@ async def _fetch(
     rec_path = cfg.recording_store_path
     async with HttpDataApiClient(transport=transport, sleep=sleep, clock=clock) as client:
         events, report = await run_fetch(
-            client, stored, periods=cfg.seed_periods, top_n=cfg.seed_top_n, clock=clock
+            client,
+            stored,
+            periods=cfg.seed_periods,
+            top_n=cfg.seed_top_n,
+            clock=clock,
+            store_leagues=cfg.store_leagues,
+            full=full,
         )
         await store.append_many(events)
         print(format_report(report))
@@ -308,7 +341,14 @@ async def _fetch(
         wallets = list(dict.fromkeys([*(e.payload.wallet for e in events), *stored_wallets]))
         try:
             failed |= await _trades_and_closes(
-                rec_path, client, store, wallets, stored, clock=clock
+                rec_path,
+                client,
+                store,
+                wallets,
+                stored,
+                store_leagues=cfg.store_leagues,
+                full=full,
+                clock=clock,
             )
         except Exception:
             _log.exception("trades and closes failed; the positions are stored")
@@ -335,7 +375,9 @@ async def _run(
     store = await SqliteEventStore.open(cfg.store_path, clock=clock)
     try:
         if args.command == "fetch":
-            return await _fetch(cfg, store, transport=transport, sleep=sleep, clock=clock)
+            return await _fetch(
+                cfg, store, full=args.full, transport=transport, sleep=sleep, clock=clock
+            )
         return await _score(cfg, store, as_of=args.as_of, save=not args.no_save, clock=clock)
     finally:
         _log.info("store: duplicate_conflicts=%d", store.duplicate_conflicts)

@@ -213,7 +213,9 @@ async def test_bad_row_is_skipped_and_counted_and_failed_wallet_yields_none() ->
     board = [{"rank": i + 1, "user_id": u} for i, u in enumerate((W, other))]
     scripts["all"] = _chain(board)
     src = Scripted(scripts, fail_users=frozenset({other}))
-    events, report = await run_fetch(src, [], periods=("all",), top_n=2, clock=FixedClock())
+    events, report = await run_fetch(
+        src, [], periods=("all",), top_n=2, clock=FixedClock(), store_leagues=("*",)
+    )
     assert len(events) == 1 and events[0].payload.wallet == W
     assert report.bad_rows == 1
     assert report.failed == 1
@@ -290,7 +292,9 @@ async def test_seed_failure_fails_the_run() -> None:
             raise DataApiError("down", status=503)
 
     with pytest.raises(DataApiError):
-        await run_fetch(Down(), [], periods=("all",), top_n=3, clock=FixedClock())
+        await run_fetch(
+            Down(), [], periods=("all",), top_n=3, clock=FixedClock(), store_leagues=("*",)
+        )
 
 
 def _board(*wallets: str) -> list[str]:
@@ -299,7 +303,9 @@ def _board(*wallets: str) -> list[str]:
 
 async def test_no_league_filter_and_rows_by_league() -> None:
     src = Scripted({"all": _board(W), "CLOSED": _chain(_rows("positions_closed_nongame"))})
-    events, report = await run_fetch(src, [], periods=("all",), top_n=1, clock=FixedClock())
+    events, report = await run_fetch(
+        src, [], periods=("all",), top_n=1, clock=FixedClock(), store_leagues=("*",)
+    )
     (ev,) = events
     assert "next-ceo-of-nvidia" in {p.event_slug for p in ev.payload.positions}
     assert report.rows_by_league == {"untagged": 1, "nba": len(ev.payload.positions) - 1}
@@ -326,11 +332,13 @@ async def test_run_fetch_second_run_is_unchanged_and_stored_wallets_refetch_from
         "all": _board(W),
     }
     clock = FixedClock()
-    events1, r1 = await run_fetch(Scripted(scripts), [], periods=("all",), top_n=1, clock=clock)
+    events1, r1 = await run_fetch(
+        Scripted(scripts), [], periods=("all",), top_n=1, clock=clock, store_leagues=("*",)
+    )
     assert r1.new == 15 and r1.unchanged == 0
 
     events2, r2 = await run_fetch(
-        Scripted(scripts), events1, periods=("all",), top_n=1, clock=clock
+        Scripted(scripts), events1, periods=("all",), top_n=1, clock=clock, store_leagues=("*",)
     )
     assert r2.new == 0 and r2.unchanged == 15
     assert events2[0].payload.positions == ()
@@ -338,10 +346,138 @@ async def test_run_fetch_second_run_is_unchanged_and_stored_wallets_refetch_from
     # A stored wallet that is no longer in the seed is refetched from its watermark.
     wm = watermarks(events1)[W]
     src = Scripted({**scripts, "all": _board(other)})
-    events3, r3 = await run_fetch(src, events1, periods=("all",), top_n=1, clock=clock)
+    events3, r3 = await run_fetch(
+        src, events1, periods=("all",), top_n=1, clock=clock, store_leagues=("*",)
+    )
     assert {e.payload.wallet for e in events3} == {W, other}
     assert r3.fetched == 2 and r3.seeded == 1
     starts = {p["user"]: p["start"] for p in src.params_for("CLOSED") if "start" in p}
     assert starts == {W: str(int((wm - timedelta(days=1)).timestamp()))}
     assert all("start" not in p for p in src.params_for("CLOSED") if p["user"] == other)
     assert r3.requests == len(src.calls)
+
+
+# --- store_leagues filter and --full ------------------------------------------------
+
+
+async def _league_run(
+    store_leagues: tuple[str, ...], store_events: list[WalletPositionsFetched] | None = None
+) -> tuple[list[WalletPositionsFetched], Any, Scripted]:
+    src = Scripted({"all": _board(W), "CLOSED": _chain(_rows("positions_closed_nongame"))})
+    events, report = await run_fetch(
+        src,
+        store_events or [],
+        periods=("all",),
+        top_n=1,
+        clock=FixedClock(),
+        store_leagues=store_leagues,
+    )
+    return events, report, src
+
+
+async def test_store_leagues_drops_other_and_untagged_rows_and_counts_them() -> None:
+    events, report, _ = await _league_run(("nba",))
+    (ev,) = events
+    slugs = {p.event_slug for p in ev.payload.positions}
+    assert "next-ceo-of-nvidia" not in slugs
+    assert report.rows_by_league == {"nba": len(ev.payload.positions)}
+    assert report.dropped_by_league == {"untagged": 1}
+    assert report.new == len(ev.payload.positions)
+
+    events, report, _ = await _league_run(("epl",))  # no nba row kept either
+    assert events[0].payload.positions == ()
+    assert report.rows_by_league == {}
+    assert report.dropped_by_league["untagged"] == 1 and report.dropped_by_league["nba"] > 0
+
+
+async def test_store_leagues_star_keeps_every_row() -> None:
+    events, report, _ = await _league_run(("*",))
+    (ev,) = events
+    assert "next-ceo-of-nvidia" in {p.event_slug for p in ev.payload.positions}
+    assert report.rows_by_league == {"untagged": 1, "nba": len(ev.payload.positions) - 1}
+    assert not report.dropped_by_league
+
+
+async def test_dropped_rows_are_not_compared_to_known_or_counted_unchanged() -> None:
+    # Widen later: a first run under "*" stores the row; a narrow run neither re-emits it
+    # nor counts it unchanged.
+    first, _, _ = await _league_run(("*",))
+    _, report, _ = await _league_run(("nba",), first)
+    assert report.dropped_by_league == {"untagged": 1}
+    assert report.new == 0 and report.unchanged == len(first[0].payload.positions) - 1
+
+
+async def test_full_ignores_watermark_but_still_skips_unchanged_rows() -> None:
+    first, _, _ = await _league_run(("*",))
+    src = Scripted({"all": _board(W), "CLOSED": _chain(_rows("positions_closed_nongame"))})
+    events, report = await run_fetch(
+        src, first, periods=("all",), top_n=1, clock=FixedClock(), store_leagues=("*",), full=True
+    )
+    assert all("start" not in p for p in src.params_for("CLOSED"))
+    assert events[0].payload.positions == () and report.new == 0
+    assert report.unchanged == len(first[0].payload.positions)
+
+    src = Scripted({"all": _board(W), "CLOSED": _chain(_rows("positions_closed_nongame"))})
+    await run_fetch(src, first, periods=("all",), top_n=1, clock=FixedClock(), store_leagues=("*",))
+    assert any("start" in p for p in src.params_for("CLOSED"))  # without full: watermark
+
+
+# --- scanned_through (watermark hold-back) -------------------------------------------
+
+
+def _all_closed_nongame() -> list[WalletPosition]:
+    rows = parse_page((_FIX / "v2_positions_closed_nongame.json").read_text()).rows
+    return [parse_position(r, run="CLOSED") for r in rows]
+
+
+async def test_wallet_with_no_stored_rows_still_advances_its_watermark() -> None:
+    newest = max(p.last_event_at for p in _all_closed_nongame())
+    src = Scripted({"all": _board(W), "CLOSED": _chain(_rows("positions_closed_nongame"))})
+    kw: dict[str, Any] = {"periods": ("all",), "top_n": 1, "clock": FixedClock()}
+    events1, _ = await run_fetch(src, [], store_leagues=("epl",), **kw)
+    (ev,) = events1
+    assert ev.payload.positions == ()  # every row is outside store_leagues
+    assert ev.payload.scanned_through == newest
+    assert watermarks(events1) == {W: newest}
+
+    src2 = Scripted({"all": _board(W), "CLOSED": _chain([])})
+    await run_fetch(src2, events1, store_leagues=("epl",), **kw)
+    starts = [p["start"] for p in src2.params_for("CLOSED") if p["user"] == W]
+    assert starts == [str(int((newest - timedelta(days=1)).timestamp()))]
+
+
+async def test_nothing_read_leaves_scanned_through_none() -> None:
+    src = Scripted({"all": _board(W)})
+    events, _ = await run_fetch(
+        src, [], periods=("all",), top_n=1, clock=FixedClock(), store_leagues=("*",)
+    )
+    assert events[0].payload.scanned_through is None
+
+
+def test_watermark_is_max_of_stored_rows_and_scanned_through() -> None:
+    (pos,) = _all_closed_nongame()[:1]
+    later = pos.last_event_at + timedelta(hours=5)
+    earlier = pos.last_event_at - timedelta(hours=5)
+
+    def ev(scanned: datetime | None) -> WalletPositionsFetched:
+        payload = WalletPositionsPayload(
+            wallet=W, since=None, capped=False, positions=(pos,), scanned_through=scanned
+        )
+        return WalletPositionsFetched(ts=T0, source=Component.WALLETS, payload=payload)
+
+    assert watermarks([ev(later)]) == {W: later}
+    assert watermarks([ev(earlier)]) == {W: pos.last_event_at}
+    assert watermarks([ev(None)]) == {W: pos.last_event_at}  # old events: stored rows only
+    only_scan = WalletPositionsPayload(
+        wallet=W, since=None, capped=False, positions=(), scanned_through=later
+    )
+    assert watermarks(
+        [WalletPositionsFetched(ts=T0, source=Component.WALLETS, payload=only_scan)]
+    ) == {W: later}
+
+
+def test_old_event_without_scanned_through_still_parses() -> None:
+    payload = WalletPositionsPayload.model_validate(
+        {"wallet": W, "since": None, "capped": False, "positions": []}
+    )
+    assert payload.scanned_through is None

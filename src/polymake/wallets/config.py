@@ -1,18 +1,20 @@
-"""Wallets job configuration (plan docs/plans/phase2-wallets.md, S9, OP1, OP2, OP6).
+"""Wallets job configuration (plan docs/plans/phase2-wallets.md, S9, OP1, OP2, OP6, OP9).
 
 Config picks scorer refs only; scorer parameters are pinned in code per version (OP6).
-There is no league setting: storage keeps everything and each scorer pins its leagues.
-No environment variables are read here.
+``store_leagues`` picks the leagues fetch stores (OP9, re-revised 2026-12-17); each scorer
+still pins its own leagues. No environment variables are read here.
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from polymake.contracts.plugins import PluginRef
+from polymake.events.leagues import DEFAULT_LEAGUE_CODES
 from polymake.wallets.scorers import REGISTRY
 
 __all__ = ["SeedPeriod", "WalletsConfig"]
@@ -21,6 +23,7 @@ _FROZEN = ConfigDict(frozen=True, extra="forbid")
 
 SeedPeriod = Literal["all", "month", "week", "day"]
 """Leaderboard time period used for seeding (OP2)."""
+_LEAGUE = re.compile(r"[a-z0-9]+")
 
 
 class WalletsConfig(BaseModel):
@@ -40,6 +43,10 @@ class WalletsConfig(BaseModel):
         min_length=1,
     )
     """One ``SmartWalletSet`` per ref, in this order. Each must be a registered scorer."""
+    store_leagues: tuple[str, ...] = DEFAULT_LEAGUE_CODES
+    """``league_of`` prefixes whose rows fetch stores (OP9); the default is the shared list
+    discovery uses. ``("*",)`` keeps every row, untagged ones included. Widening needs one
+    ``fetch --full`` to backfill."""
 
     @field_validator("store_path", "recording_store_path")
     @classmethod
@@ -51,6 +58,22 @@ class WalletsConfig(BaseModel):
     def _unique_periods(cls, v: tuple[SeedPeriod, ...]) -> tuple[SeedPeriod, ...]:
         if len(set(v)) != len(v):
             raise ValueError("duplicate seed period")
+        return v
+
+    @field_validator("store_leagues")
+    @classmethod
+    def _valid_leagues(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        if not v:
+            raise ValueError("store_leagues must not be empty")
+        if len(set(v)) != len(v):
+            raise ValueError("duplicate league in store_leagues")
+        if "*" in v:
+            if len(v) != 1:
+                raise ValueError('"*" must be the only entry in store_leagues')
+            return v
+        for league in v:
+            if not _LEAGUE.fullmatch(league):
+                raise ValueError(f"league {league!r} must be a lower-case slug prefix")
         return v
 
     @field_validator("scorers")

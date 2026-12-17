@@ -28,6 +28,7 @@ import httpx
 import pytest
 
 from polymake.events import (
+    DEFAULT_LEAGUE_CODES,
     Component,
     EventBase,
     MarketDiscovered,
@@ -82,6 +83,7 @@ class Api:
     def __init__(self, fail_user: str | None = None, fail_trades_user: str | None = None) -> None:
         self.fail_user = fail_user
         self.fail_trades_user = fail_trades_user
+        self.closed_fixture: str | None = None  # override the first CLOSED page (no start)
         self.requests: list[dict[str, str]] = []
         self.transport = httpx.MockTransport(self._handle)
 
@@ -111,7 +113,9 @@ class Api:
             status = q["status"]
             if status == "CLOSED":
                 body = _load(
-                    "v2_positions_closed_since" if "start" in q else "v2_positions_closed_p1"
+                    "v2_positions_closed_since"
+                    if "start" in q
+                    else self.closed_fixture or "v2_positions_closed_p1"
                 )
             else:
                 body = _load(
@@ -611,3 +615,55 @@ def test_liveness_from_own_band_events_alone(tmp_path: Path) -> None:
     by_token = {c.token_id: c for c in closes.payload.closes}
     assert by_token[TOK_A].source == "band_mid"
     assert by_token[TOK_A].price == Decimal("0.50")
+
+
+# --- store_leagues (default drops non-league rows) and fetch --full ----------------------
+
+
+def _slugs(evs: list[EventBase]) -> set[str]:
+    return {p.event_slug for e in fetched(evs) for p in e.payload.positions}
+
+
+def test_default_config_drops_non_league_positions_and_trades(tmp_path: Path) -> None:
+    api = Api()
+    api.closed_fixture = "v2_positions_closed_nongame"
+    rec = _recording(tmp_path)
+    assert run(api, _rec_cfg(tmp_path, rec), "fetch") == 0
+    evs = events(tmp_path)
+    assert _slugs(evs) and "next-ceo-of-nvidia" not in _slugs(evs)
+    trade_slugs = {t.event_slug for e in trades_events(evs) for t in e.payload.trades}
+    assert trade_slugs and not any(s.startswith("nhl-") for s in trade_slugs)
+
+
+def test_star_keeps_every_league(tmp_path: Path) -> None:
+    api = Api()
+    api.closed_fixture = "v2_positions_closed_nongame"
+    cfg = _write_cfg(tmp_path, 'store_leagues = ["*"]\n')
+    assert run(api, cfg, "fetch") == 0
+    assert "next-ceo-of-nvidia" in _slugs(events(tmp_path))
+
+
+def test_full_sends_no_start_and_backfills_after_widening(tmp_path: Path) -> None:
+    api = Api()
+    api.closed_fixture = "v2_positions_closed_nongame"
+    cfg = _write_cfg(tmp_path)
+    assert run(api, cfg, "fetch") == 0
+    assert "next-ceo-of-nvidia" not in _slugs(events(tmp_path))
+
+    api.requests.clear()
+    wide = _write_cfg(tmp_path, 'store_leagues = ["*"]\n')
+    assert run(api, wide, "fetch") == 0  # incremental: from the watermark
+    assert all("start" in r for r in api.closed())
+    assert "next-ceo-of-nvidia" not in _slugs(events(tmp_path))
+
+    api.requests.clear()
+    assert run(api, wide, "fetch", "--full") == 0
+    closed = api.closed()
+    assert len(closed) == 6 and all("start" not in r for r in closed)
+    assert "next-ceo-of-nvidia" in _slugs(events(tmp_path))
+
+
+def test_committed_config_documents_store_leagues() -> None:
+    text = (REPO / "config" / "wallets.toml").read_text()
+    assert "store_leagues" in text and '"*"' in text and "--full" in text
+    assert load_config(REPO / "config" / "wallets.toml").store_leagues == DEFAULT_LEAGUE_CODES

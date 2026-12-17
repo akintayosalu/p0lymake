@@ -1,6 +1,6 @@
 # Plan: Phase 2 Wallet Intel (`wallets/`)
 
-Status: **Approved 2026-12-16** (OP1 to OP10); **revision 2 approved 2026-12-16** (OP9 revised, OP10 refined, OP11, OP12, RQ10, RQ10b). It records OP9 (revised), OP10 (refined), OP11, OP12 and RQ10 as decided (section 7). It applies the research addendum and the facts found while recording the S3 fixtures. RQ8, RQ10b and RQ11 are settled (section 5); RQ12 remains open and blocks nothing.
+Status: **Approved 2026-12-16** (OP1 to OP10); **revision 2 approved 2026-12-16** (OP9 revised, OP10 refined, OP11, OP12, RQ10, RQ10b). It records OP9 (revised; re-revised 2026-12-17), OP10 (refined), OP11, OP12 and RQ10 as decided (section 7). It applies the research addendum and the facts found while recording the S3 fixtures. RQ8, RQ10b and RQ11 are settled (section 5); RQ12 remains open and blocks nothing.
 Author: planner. Drafted 2026-12-16 against `main` at `758864c`. Rev 1 against `4c872a5`. Rev 2 against `4c872a5` plus the addendum and the S3 recordings.
 Refs:
 - `CLAUDE.md` hard rules 1 to 6
@@ -16,7 +16,7 @@ The job is a command you run daily, or whenever you want: `polymake-wallets fetc
 - **fetch** takes the Polymarket sports leaderboard as a list of candidate wallets. For each wallet it downloads:
   - its finished positions: closed, or resolved but not yet redeemed (won or lost). Each has its average price, size, PnL and current price.
   - its trades with timestamps (from S11 on)
-  It stores **every** row, from any league, in its own event store file. Leagues are chosen at scoring time (OP9). Later runs download only what changed and store only rows that changed. The fetch summary counts rows per league prefix, so mis-tagged rows are visible. From S11 on, fetch also works out each traded market's price at kickoff from our recorded books, and saves it once.
+  It stores the rows of the configured leagues (`store_leagues`, by default our 8; OP9 re-revised) in its own event store file. Later runs download only what changed and store only rows that changed. The fetch summary counts stored rows per league prefix, and dropped rows too. From S11 on, fetch also works out each traded market's price at kickoff from our recorded books, and saves it once.
 - **score** works offline. It reads the saved history and runs each configured scorer. Each scorer saves one `SmartWalletSet`: its definition id and version, plus the chosen wallets with scores. Phase 3's signal engine reads these sets. There are two scorers:
   - `sports_pnl@1`: a profitable sports bettor. Needs at least 30 games in our leagues, at least 5% return net of fees, and a profit even after removing the single best game.
   - `pre_kickoff@1` (S11): its pre-kickoff buys beat the price at kickoff (closing-line value). Under D1 we exit before kickoff, so we profit from price movement after their entry, not from the game result.
@@ -36,7 +36,7 @@ Build component 2, **Wallet Intel** (`src/polymake/wallets/`), as a batch job. I
 - incremental per-wallet history:
   - from `/v2/positions`, with one run per status: `CLOSED`, `REDEEMABLE`, `REDEEMABLE_LOST`
   - from `/v2/trades` for S11
-  - all leagues are stored (OP9), as append-only events
+  - rows in `store_leagues` are stored (OP9 re-revised), as append-only events
 - kickoff prices ("closes") for traded tokens, worked out once from the recording store and stored (S11)
 - a pure fold of that history, with a no-lookahead `as_of` cut
 - the `WalletScorer` plugin framework with two scorers, `sports_pnl@1` and `pre_kickoff@1`. Each pins its league set, thresholds and market-maker rule.
@@ -336,19 +336,19 @@ It makes one `/v2/positions` paging run per status, in the order `REDEEMABLE`, `
   - On a tie, the later run in fetch order wins. So an overlapping lost row is tagged `REDEEMABLE_LOST`, and `CLOSED`, the final state, beats both.
   - The lost flag never depends on this choice, because it comes from `current_price`.
 - **Skip unchanged rows:** a row equal to `known[token_id]` (the latest stored row for this wallet) is not stored again. This keeps the full re-reads of the unredeemed runs from growing the store.
-- **No league filter (OP9):** every row is stored.
+- **League filter (OP9 re-revised):** rows whose `league_of` is not in `store_leagues` (untagged included, unless `"*"`) are dropped before the comparison with `known`, never stored, and counted in `dropped_by_league`.
 - **Page cap (OP10):** at most `PAGE_CAP = 10` pages per run, to bound download cost. Hitting it sets `capped=True`. Rows come newest first, so a capped wallet keeps its most recent history.
 - **Bad rows (C3):** a row that raises `DataApiParseError` (for example `last_event_at` 0, "no native state") is skipped and counted in `FetchReport.bad_rows`; the wallet's other rows are still stored. Errors caught per wallet: `(DataApiError, DataApiParseError)` from paging; per row: `DataApiParseError`.
 - Returns `None` if the wallet failed after retries (logged and counted). The next run retries it from the same watermark.
 
 **`latest_positions(events) -> dict[(wallet, token_id), WalletPosition]`** gives the latest stored row per key.
 
-**`watermarks(events) -> dict[wallet, datetime]`** gives the max `last_event_at` per wallet over the stored rows of any run. It is used only for the CLOSED run's `start`.
+**`watermarks(events) -> dict[wallet, datetime]`** gives the max `last_event_at` per wallet over the stored rows of any run and the events' `scanned_through`. It is used only for the CLOSED run's `start`.
 
-**`async run_fetch(source, store_events, *, periods, top_n, clock) -> (events, FetchReport)`**
-- Wallets already in the store are re-fetched from their watermark.
+**`async run_fetch(source, store_events, *, periods, top_n, clock, store_leagues, full=False) -> (events, FetchReport)`**
+- Wallets already in the store are re-fetched from their watermark; `full=True` (`fetch --full`) ignores it (no CLOSED `start`), still skipping unchanged rows.
 - One event is stored per fetched wallet, even when it has no new rows.
-- `FetchReport` holds seeded, fetched, failed, capped, requests, `rows_by_league` and `unchanged`. `rows_by_league` counts new rows per `league_of` prefix, with `"untagged"` for `None`, so mis-tags are visible.
+- `FetchReport` holds seeded, fetched, failed, capped, requests, `rows_by_league`, `dropped_by_league` and `unchanged`. `rows_by_league` counts stored rows and `dropped_by_league` dropped rows, per `league_of` prefix, with `"untagged"` for `None`.
 
 Acceptance (ScriptedDataApi over S3 fixtures, with synthetic terminal pages where a recorded page has a cursor):
 1. `seed` with the two-page leaderboard fixture:
@@ -360,7 +360,7 @@ Acceptance (ScriptedDataApi over S3 fixtures, with synthetic terminal pages wher
    - It sends three status runs and no `start`.
    - The event holds the union of the three status fixtures, one row per `token_id`. The five lost rows shared by `REDEEMABLE` and `REDEEMABLE_LOST` appear once each, tagged `REDEEMABLE_LOST` and `is_lost`.
    - `capped=False` and `since=None`.
-3. With `v2_positions_closed_nongame.json` served as the CLOSED run, the `next-ceo-of-nvidia` row is stored. `rows_by_league` counts it as `"untagged"` and the NBA rows under `"nba"`.
+3. With `v2_positions_closed_nongame.json` served as the CLOSED run, the `next-ceo-of-nvidia` row is stored only under `["*"]` (counted `"untagged"` in `rows_by_league`); under the default it is dropped and counted in `dropped_by_league`. The NBA rows count under `"nba"`.
 4. With `since=S`, the CLOSED requests carry `start=<S − 86400 s>`, the two unredeemed runs carry no `start`, and the event's `since == S`.
 5. Synthetic cross-run case: one token returned by both the `REDEEMABLE_LOST` and the `CLOSED` run. The CLOSED row is kept, whether its `last_event_at` is later or equal.
 6. A second `fetch_wallet` with `known` equal to the first event's rows, against the same fixtures, gives an event with no positions and counts them all as `unchanged`.
@@ -458,7 +458,7 @@ Behaviour:
   - `seed_top_n: int = 500` (1 to 2,000 per period)
   - `scorers: tuple[PluginRef, ...] = (sports_pnl@1,)`
 
-  Unknown keys raise. An empty or duplicate `scorers` raises, and so does a ref of the wrong `kind`. There is no league setting: storage keeps everything (OP9), and the league sets are pinned in each scorer.
+  Unknown keys raise. An empty or duplicate `scorers` raises, and so does a ref of the wrong `kind`. `store_leagues` (OP9 re-revised) defaults to the shared `DEFAULT_LEAGUE_CODES`; it must be non-empty, lower-case and unique, with `"*"` only on its own. Scorers still pin their own league sets.
 - `score_all(history, cfg, *, as_of, clock) -> list[SmartWalletSet]` makes one event per ref.
   - `candidates` counts the wallets in `cut(history, as_of)` (with positions or trades).
   - It sets `capped=True` on each returned score whose wallet is in `History.capped`.
@@ -469,7 +469,7 @@ Acceptance:
    - `candidates == 3`, and exactly the two qualifying wallets in `wallets`. The capped one has `capped=True` and the other `capped=False`.
    - `source=WALLETS` and `ts == clock.now()`
 2. Two refs give two events, in config order.
-3. `WalletsConfig.model_validate` raises for a ref with `kind="signal_rule"`, for an unknown key, and for a `store_leagues` key.
+3. `WalletsConfig.model_validate` raises for a ref with `kind="signal_rule"`, for an unknown key, and for an invalid `store_leagues` (empty, upper-case, duplicate).
 4. `parse_event(dump_event(e)) == e` for every event built.
 
 ### S10. composition root: `polymake-wallets` command, plus integration (tests offline)
@@ -508,7 +508,7 @@ Acceptance (`HttpDataApiClient` over `httpx.MockTransport` serving S3 fixtures p
 **Inputs and sources (decided here):**
 - **Trades** come from `/v2/trades?user=<w>&taker_only=false&start=<epoch s>&limit=1000`, paged by cursor. The addendum confirms `start` is honoured together with `user`, and rows come newest first (DAA timing section).
   - `/v2/trades` was chosen over `/v2/activity` because it has the higher rate limit (300 vs 200 per 10 s, DA§5) and smaller rows.
-  - Trades are fetched for every seeded wallet, and all leagues are stored (OP9).
+  - Trades are fetched for every seeded wallet; only rows in `store_leagues` are stored (OP9 re-revised).
 - **Kickoff times:**
   - **Source of truth:** Gamma `gameStartTime`, which equals the market `endDate` on game markets (DAA timing section).
   - **What the plan reads:** the **recording store**, whose values come from Gamma discovery. These are the `market.discovered` (`game_start_at`) and `market.lifecycle_changed` (`new_game_start_at`) events, taking the latest value per `condition_id`. A latest value of "unknown" means no kickoff.
@@ -527,11 +527,11 @@ Acceptance (`HttpDataApiClient` over `httpx.MockTransport` serving S3 fixtures p
 Files: `src/polymake/wallets/fetch.py`, `tests/wallets/test_fetch_trades.py`.
 Behaviour:
 - `async fetch_trades(source, wallet, *, since) -> WalletTradesFetched | None` makes one `/v2/trades` paging run with `user`, `taker_only=false`, `start=<epoch s of since>` and `limit=1000`.
-  - `PAGE_CAP`, the `capped` flag and failure handling are as in S6. There is no league filter.
+  - `PAGE_CAP`, the `capped` flag and failure handling are as in S6. `fetch_trades` keeps every league; `run_fetch_trades` applies the S6 `store_leagues` filter.
   - Rows are deduped on the S1 trade key.
-  - New rows are counted per league prefix in the report.
+  - Stored and dropped rows are counted per league prefix in the report.
 - `trade_watermarks(events)`: as S6 `watermarks`, on the max `at`.
-- `async run_fetch_trades(source, wallets, store_events, *, floor, clock) -> (events, FetchReport)`. `since` per wallet is `max(watermark − 1 d, floor)`. The caller passes `floor` (S11d: the earliest known kickoff − 1 d).
+- `async run_fetch_trades(source, wallets, store_events, *, floor, clock, store_leagues, full=False) -> (events, FetchReport)`. `since` per wallet is `max(watermark − 1 d, floor)` (`full`: `floor`). The caller passes `floor` (S11d: the earliest known kickoff − 1 d).
 
 Acceptance (ScriptedDataApi over the S3 trades fixtures plus a synthetic terminal page):
 1. The trades p1/p2 fixtures give one event with all rows of both pages. The requests carry exactly `user`, `taker_only=false`, `start` and `limit`, plus `cursor` from p2 on.
@@ -662,7 +662,7 @@ Recording-store data for S11b and S11d (`market.discovered`, `market.lifecycle_c
 - **RQ3 (corrected, C2).** On CLOSED rows `avg_price` includes the entry fee, so `avg_price × total_size` is the fee-inclusive cost. On unredeemed rows `avg_price` excludes it.
 - **RQ4.** No category or league field exists on positions or trades; the `event_slug` prefix is the only cheap tag.
   - The prefix is reliable back to 2025-10 for `nba`, `nfl`, `lal`, `ucl`, `epl` and `bun`, including companion events.
-  - `sea-` and `fl1-` are not yet seen on positions, and year-less slugs exist. This now affects **scoring only** (OP9), not S6 sign-off. `rows_by_league` makes mis-tags visible.
+  - `sea-` and `fl1-` are not yet seen on positions, and year-less slugs exist. Settled 2026-12-17: the real fetch verified all 8 prefixes tag correctly. `rows_by_league` and `dropped_by_league` keep mis-tags visible.
 - **RQ5.** `end_date` is the UTC kickoff date (the `1970-01-01` sentinel means none), and resolution comes 2 to 4 h after kickoff. `known_at` keeps `+2 days` (reason in S7).
 - **RQ6.** `start` and `end` are inclusive on `last_event_at`. `sort_by=TIMESTAMP` sorts on it, newest first with `DESC`. Rows are cumulative per (wallet, token), which is inferred; the latest version is used.
   - New in this revision: on unredeemed rows `last_event_at` is the last trade, so those runs send no `start` (S6).
@@ -696,7 +696,7 @@ Recording-store data for S11b and S11d (`market.discovered`, `market.lifecycle_c
 ### 5.4 Engineering risks
 - **R1, selection bias.** Today's all-time leaderboard is chosen with hindsight. Re-scoring at a past `as_of` limits leakage per row, but the candidate pool is still biased. Phase 3 backtests must treat sets built before about 2026-12-16 as optimistic, or use S12.
 - **R1b, late resolution (C5).** `known_at` for unredeemed rows assumes the market resolves within `end_date + 2 days` (a game). A postponed game, or a league-prefixed non-game market with no `end_date`, can resolve later, so such a row could count a few days early in a past-dated cut. Accepted; revisit if the notebook shows such rows.
-- **R2, storage and requests.** All leagues are stored (OP9), and both unredeemed runs are read in full on every fetch, returning overlapping rows (FX).
+- **R2, storage and requests.** Only `store_leagues` rows are stored (OP9 re-revised); watermarks also count rows read but not stored (`scanned_through`), and both unredeemed runs are read in full on every fetch, returning overlapping rows (FX).
   - Skipping unchanged rows (S6) keeps the store growing only with real changes. `FetchReport` prints new, unchanged and per-league row counts.
   - RQ12 may let one run go.
 - **R3, capped wallets and market makers (OP10).** Capped wallets are scored on their most recent ≤ 10k rows per run, so their 180-day window may be truncated. They are flagged `capped`, not excluded.
@@ -734,7 +734,8 @@ Recording-store data for S11b and S11d (`market.discovered`, `market.lifecycle_c
 | OP6 | Scorer parameters | 2026-12-16. **Pinned in code per version**; config picks refs only. |
 | OP7 | Timing scorer | 2026-12-16. **`pre_kickoff@1` (S11, closing-line value) is in Phase 2**, built right after S10. With D1's exit before kickoff, we profit from price movement after their entry, not from the game result. |
 | OP8 | Notebook | 2026-12-16. **N1 after the first real fetch.** It may later become a UI view (Phase 6), outside this plan. |
-| OP9 | Rows stored | **REVISED 2026-12-16: store ALL positions and trades, in every league; filter by league at scoring time.** The same pages are fetched either way, and filtering at fetch time loses mis-tagged data for good (`sea-`/`fl1-` unverified, year-less slugs). The fetch-time filter and the "wider league list re-fetches" mechanism are removed. The fetch summary counts rows per league prefix. RQ4 no longer blocks S6. |
+| OP9 | Rows stored | *Superseded by the re-revised row below.* **REVISED 2026-12-16: store ALL positions and trades, in every league; filter by league at scoring time.** The same pages are fetched either way, and filtering at fetch time loses mis-tagged data for good (`sea-`/`fl1-` unverified, year-less slugs). The fetch-time filter and the "wider league list re-fetches" mechanism are removed. The fetch summary counts rows per league prefix. RQ4 no longer blocks S6. |
+| OP9 (re-revised) | Rows stored | **RE-REVISED 2026-12-17: store only `store_leagues` (default our 8) at fetch time, configurable** (`["*"]` keeps all). The default is the shared `DEFAULT_LEAGUE_CODES` (`polymake.events`), the same list discovery uses; scorers keep their pinned sets (OP6). The real fetch verified all 8 prefixes tag correctly. Widening needs one `polymake-wallets fetch --full` to backfill; the summary counts dropped rows per prefix. Watermarks include rows read but not stored (`scanned_through` on both fetched payloads, fix (b) 2026-12-17), so wallets betting mostly outside `store_leagues` don't re-read their history every run. | **`scanned_through` keeps `schema_version` 1 (operator, 2026-12-17):** the field is optional and every existing event still parses; the wallets store is rebuilt fresh after this change and nothing else reads these events yet, so foundation R3's version bump and ADR are not needed here.
 | OP10 | Page cap and market makers | **REFINED 2026-12-16.** Keep the 10-page cap per run, for download cost only. Capped wallets are kept and flagged `capped`. The market-maker exclusion combines signals, pinned per scorer version: exclude if the share of two-sided markets is > 50%, **or** if the median position size is < 100 shares **and** the median number of distinct markets per game is ≥ 5. The thresholds are uncalibrated (two wallets) and get revisited with N1 as a new version. |
 | OP11 | `pre_kickoff@1` thresholds | **Decided 2026-12-16:** ≥ 20 markets, size-weighted average gain by kickoff ≥ 1¢ (size-weighted per market, mean over markets, close = mid), gain in ≥ 55% of markets, 180-day lookback, and the same OP10 exclusion. |
 | OP12 | Size target | **Decided 2026-12-16:** no size target or hard cap as a gate. The per-module table stays as an estimate, and tests stay lean and behaviour-level. |
@@ -762,4 +763,4 @@ Recording-store data for S11b and S11d (`market.discovered`, `market.lifecycle_c
 | 3. Offline tests | ScriptedDataApi and `MockTransport`, with an injected clock and sleep. Terminal pages and error bodies are synthetic in test code. Recording-store data is built in test code in `tmp_path`. The only network test is `@pytest.mark.live` (S5 criterion 8). Fixtures are recorded once by the orchestrator, outside the tests. |
 | 4. Bus-only coupling | `wallets/` imports only `events/` (including the shared `BandBook` and market events), `contracts/` and itself. `httpx` is allowed there by S18.6. Store wiring, including the read-only use of the recording store, is only in the top-level `wallets_cli.py`. Output reaches Phase 3 as stored events. |
 | 5. Execution-only orders | Read-only GETs. No `place_order`. |
-| 6. Pluggable smart money | Definitions sit behind `WalletScorer`, picked by `PluginRef` in config through a registry. Each scorer version pins its league set, thresholds, fee treatment and market-maker rule. Storage keeps every league (OP9), so a new definition with other leagues needs no re-fetch. |
+| 6. Pluggable smart money | Definitions sit behind `WalletScorer`, picked by `PluginRef` in config through a registry. Each scorer version pins its league set, thresholds, fee treatment and market-maker rule. A new definition with other leagues needs `store_leagues` widened and one `fetch --full` (OP9 re-revised). |

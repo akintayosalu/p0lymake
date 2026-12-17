@@ -120,6 +120,9 @@ class WalletPositionsPayload(BaseModel):
     """A page cap was hit in some run."""
     positions: tuple[WalletPosition, ...]
     """Only new or changed rows (may be empty); ``token_id`` is unique."""
+    scanned_through: UtcDatetime | None = None
+    """Newest ``last_event_at`` among all rows read, stored or not (league-dropped or
+    unchanged); ``None`` if none were read. Absent on events stored before 2026-12-17."""
 
     @model_validator(mode="after")
     def _unique_tokens(self) -> Self:
@@ -161,6 +164,9 @@ class WalletTradesPayload(BaseModel):
     capped: bool
     trades: tuple[WalletTrade, ...]
     """Unique on ``(tx_hash, token_id, side, price, size, at)``."""
+    scanned_through: UtcDatetime | None = None
+    """Newest ``at`` among all rows read, stored or not; ``None`` if none were read. Absent
+    on events stored before 2026-12-17."""
 
     @model_validator(mode="after")
     def _unique_trades(self) -> Self:
