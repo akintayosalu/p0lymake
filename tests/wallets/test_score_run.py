@@ -16,7 +16,8 @@ import pytest
 from pydantic import ValidationError
 
 from polymake.contracts.plugins import PluginRef
-from polymake.events import Component, dump_event, parse_event
+from polymake.discovery.config import DiscoveryConfig
+from polymake.events import DEFAULT_LEAGUE_CODES, Component, dump_event, parse_event
 from polymake.events.wallet import (
     SmartWalletSet,
     WalletPosition,
@@ -108,10 +109,29 @@ def test_config_defaults() -> None:
     )
 
 
+def test_store_leagues_default_and_overrides() -> None:
+    base = {"store_path": "/data/w.sqlite"}
+    default = ("nba", "nfl", "epl", "lal", "bun", "sea", "fl1", "ucl")
+    assert WalletsConfig.model_validate(base).store_leagues == default
+    assert WalletsConfig.model_validate({**base, "store_leagues": ["*"]}).store_leagues == ("*",)
+    assert WalletsConfig.model_validate({**base, "store_leagues": ["nhl"]}).store_leagues == (
+        "nhl",
+    )
+
+
+def test_default_leagues_are_shared_by_discovery_and_wallets() -> None:
+    wallets = WalletsConfig.model_validate({"store_path": "/data/w.sqlite"})
+    discovery = tuple(lg.code for lg in DiscoveryConfig().leagues)
+    assert discovery == DEFAULT_LEAGUE_CODES == wallets.store_leagues
+
+
 @pytest.mark.parametrize(
     "bad",
     [
-        {"store_leagues": ["nba"]},
+        {"store_leagues": []},
+        {"store_leagues": ["*", "nba"]},
+        {"store_leagues": ["NBA"]},
+        {"store_leagues": ["nba", "nba"]},
         {"surprise": 1},
         {"scorers": [{**_SCORER, "kind": "signal_rule"}]},
         {"scorers": [{**_SCORER, "version": "9"}]},

@@ -11,6 +11,7 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from polymake.events.leagues import DEFAULT_LEAGUE_CODES
 from polymake.events.primitives import Sport
 
 __all__ = ["MIN_POLL_INTERVAL", "DiscoveryConfig", "LeagueConfig"]
@@ -33,15 +34,20 @@ class LeagueConfig(BaseModel):
     sport: Sport
 
 
-_DEFAULT_LEAGUES: tuple[LeagueConfig, ...] = (
-    LeagueConfig(code="nba", sport=Sport.NBA),
-    LeagueConfig(code="nfl", sport=Sport.NFL),
-    LeagueConfig(code="epl", sport=Sport.SOCCER),
-    LeagueConfig(code="lal", sport=Sport.SOCCER),
-    LeagueConfig(code="bun", sport=Sport.SOCCER),
-    LeagueConfig(code="sea", sport=Sport.SOCCER),
-    LeagueConfig(code="fl1", sport=Sport.SOCCER),
-    LeagueConfig(code="ucl", sport=Sport.SOCCER),
+_SPORT_OF: dict[str, Sport] = {
+    "nba": Sport.NBA,
+    "nfl": Sport.NFL,
+    "epl": Sport.SOCCER,
+    "lal": Sport.SOCCER,
+    "bun": Sport.SOCCER,
+    "sea": Sport.SOCCER,
+    "fl1": Sport.SOCCER,
+    "ucl": Sport.SOCCER,
+}
+"""``Sport`` per shared default league code; a code missing here fails at import (KeyError)."""
+
+_DEFAULT_LEAGUES: tuple[LeagueConfig, ...] = tuple(
+    LeagueConfig(code=code, sport=_SPORT_OF[code]) for code in DEFAULT_LEAGUE_CODES
 )
 
 

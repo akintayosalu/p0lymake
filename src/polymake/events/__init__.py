@@ -16,6 +16,7 @@ from polymake.events.feed import (
     FeedStatusKind,
     FeedStatusPayload,
 )
+from polymake.events.leagues import DEFAULT_LEAGUE_CODES
 from polymake.events.market import (
     LifecyclePayload,
     MarketDiscovered,
@@ -73,6 +74,7 @@ from polymake.events.wallet import (
 )
 
 __all__ = [
+    "DEFAULT_LEAGUE_CODES",
     "EVENT_TYPES",
     "RESERVED_EVENT_TYPES",
     "AnyEvent",

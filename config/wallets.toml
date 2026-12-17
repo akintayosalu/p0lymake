@@ -17,6 +17,12 @@ store_path = "~/polymake-data/wallets.sqlite"
 seed_periods = ["all", "month"]
 seed_top_n = 500
 
+# Leagues whose positions and trades fetch stores (OP9), as event_slug prefixes; other and
+# untagged rows are dropped and counted. Unset: the shared DEFAULT_LEAGUE_CODES (our 8, the same
+# list discovery uses). ["*"] keeps every row. After widening, run `polymake-wallets fetch --full`
+# once to backfill older rows.
+# store_leagues = ["*"]
+
 # One SmartWalletSet per scorer, in this order (hard rule 6: picked by versioned ref).
 [[scorers]]
 kind = "wallet_scorer"
