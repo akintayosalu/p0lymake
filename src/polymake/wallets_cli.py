@@ -1,11 +1,13 @@
 """The ``polymake-wallets`` command: a one-shot composition root (plan phase2-wallets, S10).
 
-``fetch`` seeds wallets from the Data API and stores their new or changed positions;
+``fetch`` seeds wallets from the Data API and stores their new or changed positions; with a
+recording store (S11d) it also stores their trades and the kickoff prices of traded tokens.
 ``score`` folds the stored history and stores one ``SmartWalletSet`` per configured scorer.
 The operator runs it daily and on demand (OP5); there is no scheduler and no bus. Events go
 straight to the wallets store, its own file (OP1), and Phase 3 reads them by replay (CF-W1).
 
-This top-level module is the only wallets code that imports ``store/`` (hard rule 4). It reads
+This top-level module is the only wallets code that imports ``store/`` (hard rule 4). The
+recording store is opened read-only (R4) and never written. It reads
 no environment and the config has no credential fields. Exit codes: 0 ok, 1 if any wallet or
 the run failed, 2 for a config error (then no store is opened and no request is sent).
 """
@@ -18,26 +20,41 @@ import logging
 import sys
 import time
 import tomllib
-from collections.abc import Awaitable, Callable, Sequence
-from datetime import UTC, datetime
+from collections import Counter, defaultdict
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
 from polymake.contracts.clock import Clock
-from polymake.events.primitives import utc_now
+from polymake.events.base import EventBase
+from polymake.events.feed import FeedStatus
+from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
+from polymake.events.primitives import Component, utc_now
 from polymake.events.wallet import (
     ClosesResolved,
+    ClosesResolvedPayload,
     SmartWalletSet,
+    TokenClose,
     WalletPositionsFetched,
+    WalletTrade,
     WalletTradesFetched,
 )
 from polymake.store.sqlite import SqliteEventStore
+from polymake.wallets.closes import (
+    BAND_LOOKBACK,
+    LIVENESS_WINDOW,
+    Kickoff,
+    kickoffs_from,
+    resolve_close,
+    tokens_to_resolve,
+)
 from polymake.wallets.config import WalletsConfig
-from polymake.wallets.data_api import HttpDataApiClient
-from polymake.wallets.fetch import FetchReport, run_fetch
-from polymake.wallets.history import fold
+from polymake.wallets.data_api import DataApiSource, HttpDataApiClient
+from polymake.wallets.fetch import FetchReport, run_fetch, run_fetch_trades
+from polymake.wallets.history import History, fold
 from polymake.wallets.score import score_all
 
 __all__ = ["ConfigError", "load_config", "main"]
@@ -48,6 +65,11 @@ _CONFIG_VERSION = 1
 _RECORDER_DB = "events.sqlite"
 """The recorder's store file name (``runner._DB_FILE``); never a wallets store (OP1)."""
 _TOP = 20
+_TRADES_FLOOR_SLACK = timedelta(days=1)
+"""Trades are fetched from the earliest known kickoff minus this (S11a ``floor``)."""
+_MAX_CLOSE_AGE = timedelta(days=29)
+"""Kickoffs older than ``now`` minus this are resolved from trades only (sources 3 or 4), with
+no book read: the recorder's 30-day book retention may delete band rows during the read."""
 _NOISY_LOGGERS = ("httpx", "httpcore")
 
 Sleep = Callable[[float], Awaitable[None]]
@@ -115,14 +137,21 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def format_report(report: FetchReport) -> str:
+def format_report(report: FetchReport, *, label: str = "fetch") -> str:
+    """Counts of one fetch run; ``seeded`` is shown for the positions run (``fetch``) only."""
     leagues = " ".join(f"{k}={v}" for k, v in sorted(report.rows_by_league.items())) or "-"
+    seeded = f"seeded={report.seeded} " if label == "fetch" else ""
     return (
-        f"fetch: seeded={report.seeded} fetched={report.fetched} failed={report.failed} "
+        f"{label}: {seeded}fetched={report.fetched} failed={report.failed} "
         f"capped={report.capped} requests={report.requests} new={report.new} "
         f"unchanged={report.unchanged} bad_rows={report.bad_rows}\n"
-        f"new rows by league: {leagues}"
+        f"new {'' if label == 'fetch' else label + ' '}rows by league: {leagues}"
     )
+
+
+def format_closes(closes: Sequence[TokenClose]) -> str:
+    by_source = Counter(c.source for c in closes)
+    return "closes: " + (" ".join(f"{k}={v}" for k, v in sorted(by_source.items())) or "-")
 
 
 def format_set(s: SmartWalletSet) -> str:
@@ -138,6 +167,116 @@ def format_set(s: SmartWalletSet) -> str:
     return "\n".join(lines)
 
 
+async def _feed_and_alive(
+    rec: SqliteEventStore, k: datetime
+) -> tuple[list[FeedStatus], datetime | None]:
+    """Feed statuses in ``[K - 2 h, K)`` and the latest events-table ``ts`` in
+    ``[K - 5 min, K)``; shared by all tokens with kickoff ``K``."""
+    feed = [
+        se.event
+        async for se in rec.replay(types=[FeedStatus], start=k - BAND_LOOKBACK, end=k)
+        if isinstance(se.event, FeedStatus)
+    ]
+    # Only "alive within LIVENESS_WINDOW before K" matters, so earlier events are not read.
+    recent = [se.event.ts async for se in rec.replay(start=k - LIVENESS_WINDOW, end=k)]
+    return feed, max(recent, default=None)
+
+
+async def _resolve_closes(
+    rec: SqliteEventStore,
+    history: History,
+    kickoffs: Mapping[str, Kickoff],
+    by_token: Mapping[str, Sequence[WalletTrade]],
+    *,
+    now: datetime,
+) -> list[TokenClose]:
+    """Resolve the closes now due, reading the recording store around each kickoff (C6)."""
+    kick_of = {t: k for k in kickoffs.values() for t in k.token_ids}
+    per_kickoff: dict[datetime, tuple[list[FeedStatus], datetime | None]] = {}
+    closes: list[TokenClose] = []
+    for tok in tokens_to_resolve(history, kickoffs, now=now):
+        kickoff = kick_of[tok]
+        k = kickoff.kickoff_at
+        trades = by_token.get(tok, [])
+        if k < now - _MAX_CLOSE_AGE:
+            # Books may be mid-deletion by retention: read none, so only trades can count.
+            closes.append(
+                resolve_close(
+                    tok,
+                    kickoff,
+                    own_band=[],
+                    sibling_band=[],
+                    trades=trades,
+                    feed_events=(),
+                    recorder_alive_at=None,
+                )
+            )
+            continue
+        if k not in per_kickoff:
+            per_kickoff[k] = await _feed_and_alive(rec, k)
+        feed, alive = per_kickoff[k]
+        own = [e async for e in rec.read_book(tok, start=k - BAND_LOOKBACK, end=k)]
+        siblings = [t for t in kickoff.token_ids if t != tok]
+        sibling = (
+            [e async for e in rec.read_book(siblings[0], start=k - BAND_LOOKBACK, end=k)]
+            if len(siblings) == 1
+            else []
+        )
+        # Liveness sees events-table rows plus this token's and its sibling's band rows only
+        # (other tokens' band rows are not read): it can miss proof of life, never invent it.
+        alive_ts = [e.ts for e in (*own, *sibling)] + ([] if alive is None else [alive])
+        closes.append(
+            resolve_close(
+                tok,
+                kickoff,
+                own_band=own,
+                sibling_band=sibling,
+                trades=trades,
+                feed_events=feed,
+                recorder_alive_at=max(alive_ts, default=None),
+            )
+        )
+    return closes
+
+
+async def _trades_and_closes(
+    rec_path: Path,
+    client: DataApiSource,
+    store: SqliteEventStore,
+    wallets: Sequence[str],
+    stored: Sequence[EventBase],
+    *,
+    clock: Clock,
+) -> bool:
+    """Fetch trades from the earliest kickoff, store them, then resolve and store the closes
+    now due (S11d). The recording store is opened read-only (R4). True if a wallet failed."""
+    _log.info("recording store %s (read-only)", rec_path)
+    rec = await SqliteEventStore.open_read_only(rec_path, clock=clock)
+    try:
+        market_types = [MarketDiscovered, MarketLifecycleChanged]
+        kickoffs = kickoffs_from([se.event async for se in rec.replay(types=market_types)])
+        if not kickoffs:
+            _log.warning("recording store has no kickoffs: trades and closes skipped")
+            return False
+        floor = min(k.kickoff_at for k in kickoffs.values()) - _TRADES_FLOOR_SLACK
+        trades, report = await run_fetch_trades(client, wallets, stored, floor=floor, clock=clock)
+        await store.append_many(trades)
+        print(format_report(report, label="trades"))
+        history = fold([*stored, *trades])
+        by_token: defaultdict[str, list[WalletTrade]] = defaultdict(list)
+        for t in (t for ts in history.trades.values() for t in ts):
+            by_token[t.token_id].append(t)
+        now = clock.now()
+        closes = await _resolve_closes(rec, history, kickoffs, by_token, now=now)
+        if closes:
+            payload = ClosesResolvedPayload(closes=tuple(closes))
+            await store.append(ClosesResolved(ts=now, source=Component.WALLETS, payload=payload))
+        print(format_closes(closes))
+        return bool(report.failed)
+    finally:
+        await rec.close()
+
+
 async def _fetch(
     cfg: WalletsConfig,
     store: SqliteEventStore,
@@ -146,14 +285,35 @@ async def _fetch(
     sleep: Sleep,
     clock: Clock,
 ) -> int:
-    stored = [se.event async for se in store.replay(types=[WalletPositionsFetched])]
+    """Positions are stored first, then trades, then closes: a later failure (for example
+    an unreadable recording store) never discards what was already fetched."""
+    types = [WalletPositionsFetched, WalletTradesFetched, ClosesResolved]
+    stored = [se.event async for se in store.replay(types=types)]
+    rec_path = cfg.recording_store_path
     async with HttpDataApiClient(transport=transport, sleep=sleep, clock=clock) as client:
         events, report = await run_fetch(
             client, stored, periods=cfg.seed_periods, top_n=cfg.seed_top_n, clock=clock
         )
-    await store.append_many(events)
-    print(format_report(report))
-    return 1 if report.failed else 0
+        await store.append_many(events)
+        print(format_report(report))
+        failed = bool(report.failed)
+        if rec_path is None or not rec_path.is_file():
+            _log.warning("no recording store (%s): trades and closes skipped", rec_path)
+            return 1 if failed else 0
+        stored_wallets = (
+            e.payload.wallet
+            for e in stored
+            if isinstance(e, WalletPositionsFetched | WalletTradesFetched)
+        )
+        wallets = list(dict.fromkeys([*(e.payload.wallet for e in events), *stored_wallets]))
+        try:
+            failed |= await _trades_and_closes(
+                rec_path, client, store, wallets, stored, clock=clock
+            )
+        except Exception:
+            _log.exception("trades and closes failed; the positions are stored")
+            failed = True
+    return 1 if failed else 0
 
 
 async def _score(
