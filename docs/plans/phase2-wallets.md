@@ -515,7 +515,7 @@ Acceptance (`HttpDataApiClient` over `httpx.MockTransport` serving S3 fixtures p
   - Consequence: this scorer only sees games since the recorder started (late Nov 2026). Its effective window grows daily up to the 180-day lookback.
   - A Gamma backfill for older games is not built (out of scope; about 80 more lines).
 - **Close (the price at kickoff)** for token `k` with kickoff `K`, tried in this order:
-  1. `band_mid`: fold `k`'s band events in `[K − 15 min, K)` with the shared `BandBook` (`events/book.py`). If the book has a base and both a best bid and a best ask, the close is `(bid + ask) / 2`. 15 min is enough because BS7 records a snapshot at least every 10 min while messages arrive.
+  1. `band_mid` (amended 2026-12-16, C6): seed from the **latest snapshot of `k` within `[K − 2 h, K)`**, then fold `k`'s band events up to (not including) `K` with the shared `BandBook`. The recorder snapshots only after a book message (BS7, NEX F11), so a quiet book often has no snapshot in the last 15 min although its deltas are exact; requiring one there dropped quiet markets. **CF21 validity:** the interval ends, and the book is discarded until the next snapshot, on a `local_seq` break within a run, a new `run_id`, or a `FeedStatus` for `k` (or for all tokens) of kind `resync_requested`, `unsubscribed`, `disconnected`, `stopped` or `started` between that snapshot and `K`. If the book has a valid base and both a best bid and a best ask at `K`, the close is `(bid + ask) / 2`; otherwise fall through.
   2. `band_sibling`: if `k` has no usable band but the other token of the same binary `condition_id` does, the close is `1 − sibling mid`. This is needed because `both_books="neg_risk"` records only one side of non-neg-risk moneylines.
   3. `data_api_trade`: otherwise, the price of the last stored `WalletTrade` on `k` from **any** fetched wallet, with `at` in `[K − 30 min, K]`. This costs no extra requests. Per-market `/v2/trades?condition=` crawling is too costly (DA§3).
   4. `none`: otherwise the close is missing. The scorer skips that market, and fetch counts it by source.
@@ -603,7 +603,7 @@ Behaviour:
 - After positions, if `cfg.recording_store_path` is set, `fetch` opens the recording store **for reading only**. It calls `replay` and `read_book`, and never `append`. Then:
   1. It builds kickoffs from the market events.
   2. It runs `run_fetch_trades` with `floor = min(kickoff) − 1 d`.
-  3. For each token from `tokens_to_resolve`, it reads `read_book(k, start=K−15m, end=K)` (and the sibling's) and calls `resolve_close`.
+  3. For each token from `tokens_to_resolve`, it reads `read_book(k, start=K−2h, end=K)` (and the sibling's) and the recording store's `FeedStatus` events in `[K−2h, K)` and the time of its last event of any kind before `K`, and calls `resolve_close` with them (C6).
   4. It appends the trades events, and one `wallet.closes_resolved` when there are closes, to the wallets store. It prints closes by source.
 - If `recording_store_path` is unset or missing, trades and closes are skipped with a warning, and positions are fetched as before.
 
@@ -690,6 +690,8 @@ Recording-store data for S11b and S11d (`market.discovered`, `market.lifecycle_c
 - **C3:** S6 skips and counts rows that fail to parse (`bad_rows`).
 - **C4:** S7 does not keep the fetch `ts`.
 - **C5:** risk R1b, late resolution.
+
+- **C6 (2026-12-16, operator-approved, S11b review):** `band_mid` seeds from the latest snapshot within 2 h before kickoff (not 15 min) and honours CF21 validity (local_seq breaks, new runs, feed statuses), so quiet markets aren't dropped and a recorded feed outage can't store a stale close. **Liveness:** an outage that writes no status (crash, kill, Mac sleep, unplugged drive) is caught by requiring a recording-store event (any token or status) within 5 min before K (`recorder_alive_at`, supplied by S11d); otherwise band sources are skipped. `feed_events` and `recorder_alive_at` are required arguments. `trade_close` ties within the last second use the midpoint of the lowest and highest price (side-neutral).
 
 ### 5.4 Engineering risks
 - **R1, selection bias.** Today's all-time leaderboard is chosen with hindsight. Re-scoring at a past `as_of` limits leakage per row, but the candidate pool is still biased. Phase 3 backtests must treat sets built before about 2026-12-16 as optimistic, or use S12.
