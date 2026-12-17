@@ -24,6 +24,21 @@ short-lived read-only (``mode=ro``) connection; any other format is refused with
 the main database file (a read-only connection cannot write it or checkpoint a WAL).
 Empty ``-wal``/``-shm`` side files may appear next to a WAL-mode file.
 
+``open_read_only`` (plan phase2-wallets risk R4) reads an existing format-2 store, for
+example a live recording store, through a ``mode=ro`` connection only: no journal mode
+pragma, no schema setup, no write transaction, so it never writes the main file and
+never checkpoints or deletes a ``-wal`` (SQLite refuses to checkpoint from a read-only
+connection, ``SQLITE_READONLY``). Writes and retention raise ``RuntimeError`` before any
+SQL. It takes no write lock, with one exception: when it is the first connection to a
+crash image (a ``-wal`` with no valid ``-shm``), SQLite rebuilds the WAL index and
+briefly holds the WAL write lock; a writer starting at that instant waits (busy
+timeout), it does not fail. SQLite side files: opening a cleanly closed WAL-mode file
+(no ``-wal``) creates an empty ``-wal`` and a ``-shm``, and a missing ``-shm`` next to a
+``-wal`` (a crash image) is created; since the read-only connection cannot checkpoint,
+it does not remove either on close, so they stay. A later read-write open and close
+removes them. This needs write access to the directory unless both side files already
+exist; otherwise the open raises ``sqlite3.OperationalError`` naming that cause.
+
 ``sqlite3.connect`` and ``dump_event`` are looked up as module attributes at call time
 so tests can wrap them.
 """
@@ -427,11 +442,25 @@ class _Lookup:
         self._pending.clear()
 
 
+def _side_file_error(path: Path, exc: sqlite3.OperationalError) -> sqlite3.OperationalError:
+    """A clearer error when a ``mode=ro`` open fails because SQLite cannot create side files."""
+    if "readonly database" not in str(exc):
+        return exc
+    missing = [s for s in ("-wal", "-shm") if not Path(f"{path}{s}").exists()]
+    if not missing:
+        return exc
+    return sqlite3.OperationalError(
+        f"cannot open {path} read-only: SQLite must create {' and '.join(missing)} next to"
+        f" it and the directory is not writable ({exc})"
+    )
+
+
 class _Db:
     """Connection-owning logic. Every method runs on the store's dedicated thread."""
 
-    def __init__(self, path: Path, clock: Clock) -> None:
+    def __init__(self, path: Path, clock: Clock, *, read_only: bool = False) -> None:
         self._path = path
+        self.read_only = read_only
         self._clock = clock
         self._con: sqlite3.Connection | None = None
         self._tokens = _Lookup("book_token", "token_no", "token_id", "condition_id")
@@ -472,6 +501,25 @@ class _Db:
                 if con.in_transaction:
                     con.execute("ROLLBACK")
                 raise
+        except BaseException:
+            self.close()
+            raise
+
+    def open_read_only(self) -> None:
+        """Open a ``mode=ro`` connection to an existing format-2 store; writes nothing."""
+        if not self._path.is_file():
+            raise FileNotFoundError(f"no store file at {self._path}")
+        uri = f"{self._path.resolve().as_uri()}?mode=ro"
+        con = sqlite3.connect(uri, uri=True, isolation_level=None)
+        self._con = con
+        try:
+            try:
+                con.execute(f"PRAGMA cache_size=-{_CACHE_SIZE_KIB}")  # connection-local
+                _, found = _found_format(con)
+            except sqlite3.OperationalError as exc:
+                raise _side_file_error(self._path, exc) from exc
+            if found != STORE_FORMAT_VERSION:
+                raise _format_error(self._path, found)
         except BaseException:
             self.close()
             raise
@@ -706,14 +754,38 @@ class SqliteEventStore:
 
     @classmethod
     async def open(cls, path: Path | str, *, clock: Clock) -> SqliteEventStore:
+        return await cls._open(_Db(Path(path), clock))
+
+    @classmethod
+    async def open_read_only(cls, path: Path | str, *, clock: Clock) -> SqliteEventStore:
+        """Open an existing format-2 store for reading only (plan phase2-wallets R4).
+
+        ``replay``, ``read_book`` and ``last_seq`` work as usual and see rows a live
+        writer has committed, including rows still only in its ``-wal``. ``append``,
+        ``append_many`` and ``delete_book_before`` raise ``RuntimeError``. A missing
+        file raises ``FileNotFoundError`` and is not created; any other format raises
+        ``StoreFormatError``. The main file is never written and no write lock is taken,
+        except that the first connection to a crash image (a ``-wal`` with no valid
+        ``-shm``) briefly holds the WAL write lock while SQLite rebuilds the WAL index
+        (a writer starting then waits on its busy timeout). See the module docstring for
+        the ``-wal``/``-shm`` side files SQLite may create.
+        """
+        return await cls._open(_Db(Path(path), clock, read_only=True))
+
+    @classmethod
+    async def _open(cls, db: _Db) -> SqliteEventStore:
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="polymake-store")
-        db = _Db(Path(path), clock)
+        opener = db.open_read_only if db.read_only else db.open
         try:
-            await asyncio.get_running_loop().run_in_executor(executor, db.open)
+            await asyncio.get_running_loop().run_in_executor(executor, opener)
         except BaseException:
             executor.shutdown(wait=True)
             raise
         return cls(db, executor)
+
+    def _check_writable(self) -> None:
+        if self._db.read_only:
+            raise RuntimeError("SqliteEventStore was opened read-only; writes are refused")
 
     async def _run(self, fn: Callable[[], _T]) -> _T:
         if self._closed:
@@ -747,6 +819,7 @@ class SqliteEventStore:
         batch = list(events)
         if self._closed:
             raise RuntimeError("SqliteEventStore is closed")
+        self._check_writable()
         if not batch:
             return []
         check_registered(batch)
@@ -894,8 +967,9 @@ class SqliteEventStore:
         ``max_rows_per_step`` ``book_event`` rows with their ``book_level`` rows, and
         is submitted to the worker on its own, so appends and reads run between steps.
         Returns the number of ``book_event`` rows deleted. Lookup rows and ``events``
-        are never deleted.
+        are never deleted. A read-only store raises ``RuntimeError``.
         """
+        self._check_writable()
         cutoff_us = retention_cutoff_us(cutoff)
         check_max_rows_per_step(max_rows_per_step)
         total = 0
