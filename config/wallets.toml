@@ -1,4 +1,4 @@
-# Phase 2 wallets job config (docs/plans/phase2-wallets.md, S9 and S10). No credentials belong
+# Phase 2 wallets job config (docs/plans/phase2-wallets.md, S9 to S11). No credentials belong
 # here: the public Data API needs none. Unset keys use the WalletsConfig defaults in
 # src/polymake/wallets/config.py. Run: polymake-wallets fetch|score --config config/wallets.toml
 config_version = 1
@@ -8,6 +8,11 @@ config_version = 1
 # drive; if it does, it uses space under the recorder's min_free_disk_gb guard.
 store_path = "~/polymake-data/wallets.sqlite"
 
+# The recorder's live store (S11d), read-only: kickoff times and band books for trades and
+# kickoff prices ("closes"). Never the wallets store above. Unset or missing: fetch stores
+# positions only, with a warning. Set it in the untracked local copy, for example:
+# recording_store_path = "~/polymake-data/events.sqlite"
+
 # Leaderboard seeding (OP2): the top seed_top_n sports-PnL wallets per period.
 seed_periods = ["all", "month"]
 seed_top_n = 500
@@ -16,4 +21,9 @@ seed_top_n = 500
 [[scorers]]
 kind = "wallet_scorer"
 definition_id = "sports_pnl"
+version = "1"
+
+[[scorers]]
+kind = "wallet_scorer"
+definition_id = "pre_kickoff"
 version = "1"
