@@ -20,6 +20,7 @@ dev = [
   "pytest-asyncio>=0.23",
   "ruff>=0.6",
   "pyright>=1.1.380",
+  "coverage[toml]>=7.4",  # code tracing for the trim review (docs/runbook-coverage.md)
 ]
 # notebooks/ only (plan phase2-wallets N1); not installed by a plain `uv sync`.
 # Install with `uv sync --group explore`.
@@ -42,6 +43,15 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-m 'not live'"
 markers = ["live: hits real external APIs; excluded by default"]
+
+# Code tracing (docs/runbook-coverage.md): which src lines production runs and tests execute.
+# Each run tags its data with a --context label; scripts/coverage_split.py compares them.
+[tool.coverage.run]
+source_pkgs = ["polymake"]
+branch = true
+
+[tool.coverage.report]
+skip_empty = true
 
 [tool.ruff]
 line-length = 100

@@ -1,6 +1,6 @@
 # Plan: Phase 1 trim review (candidate list for the operator)
 
-Status: **Deferred until after Phase 2 (operator, 2026-12-16).** Nothing here is decided except TR6 and TR15, which the operator chose to fix now as a small PR. When the trim resumes, redo it with a stricter brief: justify every feature against what Phases 2 to 4 actually use, aiming for about 25% of `src/` and about 50% of `tests/`; these 22 candidates fold into it.
+Status: **Superseded by `docs/plans/trim.md` (2026-12-17).** Previously: deferred until after Phase 2 (operator, 2026-12-16). Nothing here is decided except TR6 and TR15, which the operator chose to fix now as a small PR. When the trim resumes, redo it with a stricter brief: justify every feature against what Phases 2 to 4 actually use, aiming for about 25% of `src/` and about 50% of `tests/`; these 22 candidates fold into it.
 Author: planner, 2026-12-16, against `main` at `fb2ca21` (all of Phase 1 merged).
 Refs: `CLAUDE.md` hard rules 1 to 6, `docs/architecture.md`, `docs/plans/phase1-{foundation,discovery,marketdata,runner,book-storage}.md`.
 

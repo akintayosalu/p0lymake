@@ -1,0 +1,72 @@
+# Trim T0 baseline: test-suite coverage of src/ (docs/plans/trim.md section 5, T0).
+# main at cf88c2e, 2026-12-17. Statements and branches; Cover counts both.
+# Made with: coverage run --context=tests -m pytest; coverage report --contexts=tests (docs/runbook-coverage.md).
+# Rule: after a suite rebuild, each kept module's Cover stays >= this value minus 3 points.
+
+Name                                          Stmts   Miss Branch BrPart  Cover
+-------------------------------------------------------------------------------
+src/polymake/bus/__init__.py                      2      0      0      0   100%
+src/polymake/bus/inprocess.py                   187      5     54      4    96%
+src/polymake/contracts/__init__.py                6      0      0      0   100%
+src/polymake/contracts/bus.py                    21      0      0      0   100%
+src/polymake/contracts/clock.py                   6      0      0      0   100%
+src/polymake/contracts/plugins.py                35      0      0      0   100%
+src/polymake/contracts/store.py                  35      0      0      0   100%
+src/polymake/contracts/venue.py                  23      0      0      0   100%
+src/polymake/discovery/config.py                 89      0     32      0   100%
+src/polymake/discovery/emit.py                   31      0     10      0   100%
+src/polymake/discovery/gamma_client.py           94      4     16      0    96%
+src/polymake/discovery/gamma_parse.py           110      5     42      3    95%
+src/polymake/discovery/lifecycle.py             164      1     72      1    99%
+src/polymake/discovery/mapping.py               131      0     44      1    99%
+src/polymake/discovery/model.py                  72      0      0      0   100%
+src/polymake/discovery/rehydrate.py              42      0     14      0   100%
+src/polymake/discovery/resolution.py             24      0     10      0   100%
+src/polymake/discovery/schedule.py               32      1     16      1    96%
+src/polymake/discovery/service.py               364      7     94     10    96%
+src/polymake/events/__init__.py                  10      0      0      0   100%
+src/polymake/events/base.py                      20      0      2      0   100%
+src/polymake/events/book.py                     186      0     42      1    99%
+src/polymake/events/feed.py                      86      0     22      0   100%
+src/polymake/events/leagues.py                    4      0      0      0   100%
+src/polymake/events/market.py                    92      0     24      0   100%
+src/polymake/events/marketdata.py                46      0      2      0   100%
+src/polymake/events/primitives.py               124      4     30      4    95%
+src/polymake/events/registry.py                  38      1      6      1    95%
+src/polymake/events/wallet.py                   155      0     12      0   100%
+src/polymake/marketdata/book.py                 121      1     32      1    99%
+src/polymake/marketdata/config.py                74      2     18      2    96%
+src/polymake/marketdata/connection.py           244      2     58      2    99%
+src/polymake/marketdata/frames.py               302     10     82     12    94%
+src/polymake/marketdata/mapping.py              178      5     46      2    97%
+src/polymake/marketdata/protocol.py              25      0      2      0   100%
+src/polymake/marketdata/scope.py                 37      0     10      1    98%
+src/polymake/marketdata/service.py              212      4     48      3    97%
+src/polymake/marketdata/session.py              405      1    134      3    99%
+src/polymake/marketdata/shards.py               102      0     28      0   100%
+src/polymake/marketdata/stats.py                 43      0      2      0   100%
+src/polymake/marketdata/transport.py             76      3      8      0    96%
+src/polymake/marketdata/universe.py              89      0     24      0   100%
+src/polymake/runner.py                          652     24    116     10    96%
+src/polymake/store/__init__.py                    4      0      0      0   100%
+src/polymake/store/_book.py                     105      3     32      3    96%
+src/polymake/store/_common.py                    44      0     16      0   100%
+src/polymake/store/memory.py                    171      0     38      0   100%
+src/polymake/store/recorder.py                  274      3     88     10    96%
+src/polymake/store/sqlite.py                    441     26    112     10    92%
+src/polymake/wallets/closes.py                  101      0     36      1    99%
+src/polymake/wallets/config.py                   61      0     20      0   100%
+src/polymake/wallets/data_api.py                125      9     22      2    93%
+src/polymake/wallets/fetch.py                   224      4     36      0    98%
+src/polymake/wallets/history.py                  68      0     32      1    99%
+src/polymake/wallets/parse.py                    99      9     26      4    90%
+src/polymake/wallets/score.py                    24      0      6      0   100%
+src/polymake/wallets/scorers/__init__.py         13      0      2      0   100%
+src/polymake/wallets/scorers/common.py           41      0     12      1    98%
+src/polymake/wallets/scorers/pre_kickoff.py      55      0     12      0   100%
+src/polymake/wallets/scorers/sports_pnl.py       53      1     12      1    97%
+src/polymake/wallets_cli.py                     224     14     30      4    93%
+-------------------------------------------------------------------------------
+TOTAL                                          6916    149   1684     99    97%
+
+11 empty files skipped.
