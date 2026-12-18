@@ -15,3 +15,8 @@ data/
 
 # Jupyter autosave folders
 .ipynb_checkpoints/
+
+# Code tracing data (docs/runbook-coverage.md)
+.coverage
+.coverage.*
+htmlcov/
