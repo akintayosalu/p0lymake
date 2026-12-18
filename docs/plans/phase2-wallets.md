@@ -618,6 +618,8 @@ Acceptance (MockTransport serves the S3 fixtures; a recording store in `tmp_path
 This step would seed candidates from `/v2/trades?condition=<cid>&taker_only=false` for resolved markets in the recording store. That reduces selection bias (R1), but costs many pages per busy market (DA§3). **Deferred.** The operator agrees that wider discovery will likely be needed later, because leaderboard wallets are already widely copied.
 
 ### N1. (OP8: after the first real fetch) exploration notebook
+**Done 2026-12-17:** `notebooks/wallets_explore.ipynb` (deps: `uv sync --group explore`); operator runbook in `docs/runbook-wallets.md`.
+
 `notebooks/wallets_explore.ipynb` is outside `src/` and untested. It calls `history.fold` and `cut` on a copy of the wallets store. Its dependencies go in an optional `explore` group, not in `dependencies`. Build it after the first real `fetch`. It is also where the OP10 market-maker thresholds get calibrated; any new values become a new scorer version. The operator may later want the notebook as a UI view (Phase 6); that is not part of this plan.
 
 ---
