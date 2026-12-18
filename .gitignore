@@ -12,3 +12,6 @@ secrets/
 .claude/worktrees/
 .claude/settings.local.json
 data/
+
+# Jupyter autosave folders
+.ipynb_checkpoints/
