@@ -6,6 +6,8 @@ Paths below use `/Volumes/poly/polymake-run1`, the fresh `data_dir` of your loca
 `config/run-recording.toml` (section 3); replace it with yours. Commands run from the main
 checkout.
 
+The Phase 2 wallets job, which reads this store, has its own runbook: `docs/runbook-wallets.md`.
+
 ## 1. Disk space
 
 The runner refuses to start (exit 2) when free space on the data directory's volume is below

@@ -21,6 +21,13 @@ dev = [
   "ruff>=0.6",
   "pyright>=1.1.380",
 ]
+# notebooks/ only (plan phase2-wallets N1); not installed by a plain `uv sync`.
+# Install with `uv sync --group explore`.
+explore = [
+  "notebook>=7",
+  "ipykernel>=6",
+  "matplotlib>=3.8",
+]
 
 [build-system]
 requires = ["hatchling"]
