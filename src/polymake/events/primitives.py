@@ -198,9 +198,7 @@ def _shortest_six_dp(value: Decimal) -> Decimal:
 
 _SixDp = AfterValidator(_shortest_six_dp)
 
-MicroPrice = Annotated[
-    Decimal, _DecimalInput, Field(ge=0, le=1, allow_inf_nan=False), _UnsignedZero, _SixDp
-]
+MicroPrice = Annotated[Decimal, _DecimalInput, Field(ge=0, le=1, allow_inf_nan=False), _SixDp]
 """``Price`` with at most 6 decimal places, so it maps exactly to micros (BS4).
 
 Decimal or str input only (O9). Prices are not assumed to sit on any tick (F12). The
@@ -208,9 +206,7 @@ value is held in its shortest plain form (``"0.50"`` becomes ``0.5``; OQ13), so 
 round-trips through micros unchanged.
 """
 
-MicroSize = Annotated[
-    Decimal, _DecimalInput, Field(ge=0, allow_inf_nan=False), _UnsignedZero, _SixDp
-]
+MicroSize = Annotated[Decimal, _DecimalInput, Field(ge=0, allow_inf_nan=False), _SixDp]
 """``Size`` (``>= 0``) with at most 6 decimal places (BS4), in shortest plain form (OQ13).
 
 Decimal or str input only (O9).
