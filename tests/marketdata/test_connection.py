@@ -438,7 +438,7 @@ async def test_c11_tick_runs_each_second_and_a_far_delta_never_resyncs(
         # is checked or resynced (BS20; the drift backstop is gone).
         assert [p for p in r.statuses() if p.kind is K.RESYNC_REQUESTED] == []
         assert ticks >= 60
-        assert r.stats.frames_by_type.get("price_change") == 1  # the far delta was processed
+        assert r.stats.dropped_by_reason.get("out_of_band") == 1  # the far delta was processed
         ops = [json.loads(s).get("operation") for _, s in r.transport.sent if s != "PING"]
         assert "unsubscribe" not in ops
 
@@ -952,7 +952,10 @@ async def test_m6_sustained_overload_still_processes_frames_and_ticks(
     async with running([script], cfg=cfg, publish=slow_publish) as r:
         for _ in range(total + 20):  # the flood arrives over 1.5 s of fake time
             await r.vt.advance(0.01)
-        processed = r.stats.frames_by_type.get("book", 0)
+        d = r.stats.dropped_by_reason
+        processed = r.stats.events_by_type.get("book.band_snapshot", 0) + sum(
+            d.get(k, 0) for k in ("snapshot_unchanged", "pre_request_book", "book_not_recorded")
+        )
         assert r.stats.inbound_overflows >= 3  # repeated episodes
         assert ticks >= 1
         # Progress: at least one queued frame is processed per overflow carry.

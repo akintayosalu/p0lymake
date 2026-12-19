@@ -23,16 +23,10 @@ def _bad(**kw: Any) -> None:
 
 def test_criterion_1_defaults_table_field_by_field() -> None:
     c = MarketDataConfig()
-    assert c.ws_url == "wss://ws-subscriptions-clob.polymarket.com/ws/market"
     assert c.ping_interval == 10 * S
     assert c.pong_timeout == 30 * S
     assert c.backoff_initial == timedelta(milliseconds=500)
     assert c.backoff_max == 30 * S
-    assert c.backoff_multiplier == Decimal(2)
-    assert isinstance(c.backoff_multiplier, Decimal)
-    assert c.backoff_jitter == Decimal("0.2")
-    assert isinstance(c.backoff_jitter, Decimal)
-    assert c.backoff_reset_after == 60 * S
     assert c.max_tokens_per_connection == 250
     assert c.max_connections == 20
     assert c.max_tokens_per_frame == 100
@@ -54,14 +48,10 @@ def test_m1_criterion_1_new_defaults() -> None:
 def test_criterion_1_exact_field_set_has_no_removed_or_fixed_behaviour_fields() -> None:
     fields = set(MarketDataConfig.model_fields)
     assert fields == {
-        "ws_url",
         "ping_interval",
         "pong_timeout",
         "backoff_initial",
         "backoff_max",
-        "backoff_multiplier",
-        "backoff_jitter",
-        "backoff_reset_after",
         "max_tokens_per_connection",
         "max_connections",
         "max_tokens_per_frame",
@@ -88,6 +78,8 @@ def test_criterion_1_exact_field_set_has_no_removed_or_fixed_behaviour_fields() 
 
 
 def test_criterion_1_unknown_field_rejected() -> None:
+    for knob in ("ws_url", "backoff_multiplier", "backoff_jitter", "backoff_reset_after"):
+        _bad(**{knob: "1"})  # fixed constants since TR18
     _bad(periodic_resync_interval="PT5M")
     _bad(drift_mismatch_deltas=3)
     _bad(**{"drift_" + "backstop": "PT60S"})
@@ -114,23 +106,6 @@ def test_criterion_3_backoff_initial_above_max_rejected() -> None:
     _bad(backoff_initial="PT31S", backoff_max="PT30S")
     ok = MarketDataConfig.model_validate({"backoff_initial": "PT30S", "backoff_max": "PT30S"})
     assert ok.backoff_initial == ok.backoff_max
-
-
-@pytest.mark.parametrize("value", ["-0.1", "1", "1.5"])
-def test_criterion_3_jitter_outside_half_open_unit_interval_rejected(value: str) -> None:
-    _bad(backoff_jitter=value)
-
-
-@pytest.mark.parametrize("value", ["0", "0.9999"])
-def test_criterion_3_jitter_inside_accepted(value: str) -> None:
-    c = MarketDataConfig.model_validate({"backoff_jitter": value})
-    assert c.backoff_jitter == Decimal(value)
-
-
-def test_criterion_3_multiplier_below_one_rejected() -> None:
-    _bad(backoff_multiplier="0.99")
-    _bad(backoff_multiplier="0")
-    assert MarketDataConfig.model_validate({"backoff_multiplier": "1"}).backoff_multiplier == 1
 
 
 def test_criterion_4_frame_cap_above_connection_cap_rejected() -> None:
@@ -215,13 +190,11 @@ def test_criterion_8_model_validate_plain_dict_with_iso_durations() -> None:
         {
             "ping_interval": "PT5S",
             "pong_timeout": "PT20S",
-            "backoff_reset_after": "PT2M",
             "snapshot_timeout": "PT1M",
         }
     )
     assert c.ping_interval == 5 * S
     assert c.pong_timeout == 20 * S
-    assert c.backoff_reset_after == 120 * S
 
 
 def test_m2_criterion_5_scope_and_per_market_token_choice_are_gone() -> None:
@@ -237,7 +210,7 @@ def test_m2_criterion_5_scope_and_per_market_token_choice_are_gone() -> None:
 def test_criterion_8_models_are_frozen() -> None:
     c = MarketDataConfig()
     with pytest.raises(ValidationError):
-        setattr(c, "ws_url", "wss://x")  # noqa: B010
+        setattr(c, "ping_interval", 5 * S)  # noqa: B010
 
 
 def test_criterion_8_defaults_round_trip_through_json() -> None:
@@ -255,8 +228,3 @@ def test_module_docstring_has_no_md9_sentence() -> None:
 
     assert _RAW_RETENTION_KEY not in (cfg_mod.__doc__ or "")
     assert "MD9" not in (cfg_mod.__doc__ or "")
-
-
-@pytest.mark.parametrize("field", ["backoff_multiplier", "backoff_jitter"])
-def test_backoff_decimals_reject_floats(field: str) -> None:
-    _bad(**{field: 1.5 if field == "backoff_multiplier" else 0.2})

@@ -64,8 +64,7 @@ Every method returns ``Actions``: frames to send and events to publish, in order
 - While disconnected every token counts as awaiting and frames are ignored; ``on_connected``
   starts every token afresh (new book, cursor, retry and parse-error counts). A resync
   unsets the token's cursor. ``local_seq`` is never reset (CF2).
-- ``stats.resyncs_by_reason`` counts once per ``RESYNC_REQUESTED`` event, not per token;
-  ``stats.frames_by_type`` counts every parsed message by its exchange ``event_type`` (S11 c19).
+- ``stats.resyncs_by_reason`` counts once per ``RESYNC_REQUESTED`` event, not per token.
 - A ``FeedStatus`` whose token set would be empty is never published (criterion 20).
 - **Token flags (book-storage M7, OQ14).** Each token's ``records_book`` and market
   ``neg_risk`` are read from the ``records_book``/``neg_risk_of`` callables when it joins the
@@ -106,17 +105,10 @@ from polymake.events.primitives import to_micros
 from polymake.marketdata.book import TokenBook, band_step, diff_levels, restrict
 from polymake.marketdata.config import MarketDataConfig
 from polymake.marketdata.frames import (
-    BestBidAskMsg,
     BookMsg,
-    LastTradeMsg,
     Malformed,
-    MarketResolvedMsg,
     Msg,
-    NewMarketMsg,
-    Pong,
     PriceChangeMsg,
-    TickSizeMsg,
-    UnknownMsg,
 )
 from polymake.marketdata.mapping import (
     BookInput,
@@ -165,18 +157,6 @@ cursor (OQ15): ignored. A differing one resyncs the token instead (OQ16)."""
 
 _BOOK_EVENT_TYPES = frozenset({"book", "price_change"})
 """``Malformed`` messages of these types resync their asset ids (S10 parse errors)."""
-
-_MSG_TYPES: dict[type, str] = {
-    BookMsg: "book",
-    PriceChangeMsg: "price_change",
-    LastTradeMsg: "last_trade_price",
-    TickSizeMsg: "tick_size_change",
-    BestBidAskMsg: "best_bid_ask",
-    NewMarketMsg: "new_market",
-    MarketResolvedMsg: "market_resolved",
-    Pong: "pong",
-}
-"""The exchange ``event_type`` of each parsed message class (``frames_by_type`` keys)."""
 
 _ONE = Decimal(1)
 _TICK: Final = timedelta(microseconds=1)
@@ -237,13 +217,6 @@ def _record_all(_token_id: str) -> bool:
 
 def _neg_risk_unknown(_token_id: str) -> bool | None:
     return None
-
-
-def _msg_type(msg: Msg) -> str:
-    """The ``frames_by_type`` key: the exchange ``event_type``, ``pong`` or ``malformed``."""
-    if isinstance(msg, UnknownMsg | Malformed):
-        return msg.event_type or "malformed"
-    return _MSG_TYPES[type(msg)]
 
 
 def _parse_errors(msg: Msg, result: InputResult) -> tuple[str, set[str]]:
@@ -446,8 +419,6 @@ class SessionCore:
 
     def on_frame(self, msgs: Sequence[Msg], *, received_at: datetime) -> Actions:
         """Map and apply one frame's messages; events built from them carry ``received_at``."""
-        for msg in msgs:
-            _bump(self._stats.frames_by_type, _msg_type(msg))
         if self._conn_id is None:
             return Actions()
         if self._fatal is not None:
@@ -516,7 +487,7 @@ class SessionCore:
         seq = _sequence(book.epoch, book.seq)
         awaiting = state.awaiting_since is not None
         diff = diff_levels(state.book, book.bids, book.asks)
-        differs = isinstance(diff, int) and diff > 0
+        differs = diff is not None and diff > 0
         if not awaiting and state.cursor is not None:
             if seq is None:
                 if differs:
@@ -529,8 +500,6 @@ class SessionCore:
         width = self._cfg.band_width
         records = self._flags[token].records_book
         before = restrict(state.book, width) if records and state.book.has_base else None
-        if isinstance(diff, int):
-            self._stats.snapshot_diff_levels += diff
         state.book.apply_snapshot(book.bids, book.asks)  # size-0 levels are dropped
         state.awaiting_since = None
         state.retries = 0

@@ -81,7 +81,7 @@ def uni(*markets: MarketInfo) -> Universe:
     events: list[Any] = []
     for m in markets:
         events += watching(m)
-    return rehydrate_universe(events)[0]
+    return rehydrate_universe(events)
 
 
 def watching(m: MarketInfo) -> list[Any]:
@@ -416,6 +416,7 @@ async def test_c11_hourly_rate_log_matches_stats_and_published_events(
         assert "bbo_mi" + "smatch" not in text  # the drift counter is gone (M5b)
         assert "crossed" not in text
         assert "resyncs" in text
+        assert "reconnects=0 snapshot_retries_exhausted=0" in text  # TR9: surfaced, at zero
 
 
 # --- 12 -----------------------------------------------------------------------------------

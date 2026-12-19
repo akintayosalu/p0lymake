@@ -18,7 +18,7 @@ Interface assumed (the plan names these but not their exact shape):
   ``duplicate_entry`` and ``unsequenced_entry`` are read with ``counter()``: a plain ``int``
   attribute of ``MarketDataStats`` or, failing that, a key of ``dropped_by_reason`` (the runner
   plan R2 lists them under "md_dropped"). ``mirror_ok``/``mirror_violation`` are read with
-  ``total()``: an ``int`` or a per-class dict, summed (the class key is not asserted).
+  ``total()``: ``stats.mirror`` summed over its classes (the class key is not asserted).
 - A frame entry is *sequenced* iff it has a ``seq`` and an ``epoch``; anything else is
   unsequenced (BS19). That is this file's reading of "seq None means unsequenced whatever the
   epoch" and of "decide what a ``seq`` with no ``epoch`` means".
@@ -285,11 +285,9 @@ def counter(stats: MarketDataStats, name: str) -> int:
 
 
 def total(stats: MarketDataStats, name: str) -> int:
-    """``mirror_ok``/``mirror_violation``: an ``int``, or a dict by ``neg_risk`` class."""
-    value: Any = getattr(stats, name)
-    if isinstance(value, int):
-        return value
-    return sum(cast("dict[str, int]", value).values())
+    """``mirror_ok``/``mirror_violation``: summed over ``stats.mirror``'s ``neg_risk`` classes."""
+    outcome = "ok" if name == "mirror_ok" else "violation"
+    return sum(counts[outcome] for counts in stats.mirror.values())
 
 
 # --- rig ------------------------------------------------------------------------------------

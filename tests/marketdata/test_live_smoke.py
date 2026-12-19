@@ -20,7 +20,7 @@ import pytest
 
 from polymake.events import FeedReason, FeedStatus, FeedStatusKind
 from polymake.events.book import BandSnapshot
-from polymake.marketdata.config import MarketDataConfig
+from polymake.marketdata.config import WS_URL, MarketDataConfig
 from polymake.marketdata.frames import BookMsg, Malformed, Pong, parse_frame
 from polymake.marketdata.protocol import opening_frames
 from polymake.marketdata.transport import WebsocketsTransport, WsConnection
@@ -68,7 +68,7 @@ async def _ping_forever(conn: WsConnection) -> None:
 async def test_live_book_for_both_tokens_then_pong_and_no_malformed() -> None:
     tokens = _fetch_two_tokens()
     cfg = MarketDataConfig()
-    conn = await WebsocketsTransport(cfg).connect(cfg.ws_url)
+    conn = await WebsocketsTransport(cfg).connect(WS_URL)
     pinger: asyncio.Task[None] | None = None
     try:
         for frame in opening_frames(tokens, cfg):
@@ -129,7 +129,7 @@ async def test_live_service_runs_20s_on_two_tokens() -> None:
 
     a, b = _fetch_two_tokens()
     market = info("live", tokens=(a, b))
-    universe, _ = rehydrate_universe(
+    universe = rehydrate_universe(
         [
             discovered(market),
             lifecycle("live", from_state=None, to_state="discovered"),

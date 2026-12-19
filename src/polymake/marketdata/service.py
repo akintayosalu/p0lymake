@@ -26,8 +26,9 @@ docs/plans/phase1-book-storage.md step M7 (OQ1, OQ1b, OQ1c, OQ14).
   ``STOPPED`` with no reason. Any other exception in a service or shard task takes the same
   fatal path. ``BusClosedError`` ends the service like ``stop()``, silently.
 - MD9b rate log: one INFO line per hour with the published events of the last hour and, since
-  start, the resyncs by reason, the band and overflow counters (every one by name, ``k=v``,
-  even at zero) and the mirror check's ``ok``/``violation`` per ``neg_risk`` class.
+  start, the resyncs by reason, the band, reconnect, snapshot-retry and overflow counters
+  (every one by name, ``k=v``, even at zero) and the mirror check's ``ok``/``violation`` per
+  ``neg_risk`` class.
 """
 
 from __future__ import annotations
@@ -217,7 +218,7 @@ class MarketDataService:
     async def _read(self, sub: Subscription[EventBase]) -> None:
         """Fold events only; never publish (criterion 15). Ends when the bus closes."""
         async for event in sub:
-            self._universe, warnings = fold(self._universe, event)
+            warnings = fold(self._universe, event)
             for warning in warnings:
                 _log.warning("universe: %s (event %s)", warning, event.event_id)
             self._dirty.set()
@@ -277,7 +278,6 @@ class MarketDataService:
             await asyncio.wait({shard.task})
             del self._shards[sid]
 
-        self.stats.unassigned_tokens = len(plan.unassigned)
         if plan.unassigned:
             _log.error("%d desired tokens could not be placed on a shard", len(plan.unassigned))
 
@@ -370,6 +370,7 @@ class MarketDataService:
             _log.info(
                 "market data, last hour: events %s; tokens=%d connections=%d; "
                 "since start: resyncs %s; band %s book_mismatch_at_seq=%d; "
+                "reconnects=%d snapshot_retries_exhausted=%d; "
                 "overflow inbound_overflows=%d overflow_frames_dropped=%d "
                 "overflow_trades_lost=%d; mirror %s",
                 _counts(self._window),
@@ -378,6 +379,8 @@ class MarketDataService:
                 _named(s.resyncs_by_reason, RESYNC_KEYS),
                 _named(s.dropped_by_reason, BAND_COUNTERS),
                 s.book_mismatch_at_seq,
+                s.reconnects,
+                s.snapshot_retries_exhausted,
                 s.inbound_overflows,
                 s.overflow_frames_dropped,
                 s.overflow_trades_lost,

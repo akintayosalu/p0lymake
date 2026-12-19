@@ -276,7 +276,6 @@ def test_c1_connect_resets_books(make_rig: Callable[..., Rig]) -> None:
     rig.connect("s0.c2")
     rig.frame(book_frame(A), book_frame(B))
     assert resyncs(rig.tick(T0 + sec(61) + US)) == []
-    assert rig.stats.snapshot_diff_levels == 0  # book was reset: first snapshot has no base
 
 
 # --- 2. array reply ----------------------------------------------------------------------
@@ -636,34 +635,24 @@ def _malformed(event_type: str | None, ids: tuple[str, ...]) -> Malformed:
 # --- 15. unprompted snapshot diff --------------------------------------------------------
 
 
-def test_c15_snapshot_diff_levels_counted_and_book_replaced(
-    make_rig: Callable[..., Rig],
-) -> None:
+def test_c15_unprompted_snapshot_replaces_the_book(make_rig: Callable[..., Rig]) -> None:
     rig = make_rig()
     rig.connect_with_snapshots()
-    assert rig.stats.snapshot_diff_levels == 0  # a first snapshot has no base to compare
     # base bids {0.48: 50, 0.49: 100}, asks {0.51: 100}
     # new  bids {0.47: 10, 0.49: 120}, asks {0.51: 100}: 0.49 size, 0.48 gone, 0.47 new
     new = book_frame(A, bids=(("0.47", "10"), ("0.49", "120")), asks=(("0.51", "100"),))
     actions = rig.frame(new)
     assert statuses(actions) == []
     assert [type(e) for e in actions.publish] == [BandSnapshot]
-    assert rig.stats.snapshot_diff_levels == 3
-    # An identical snapshot adds nothing.
-    rig.frame(new)
-    assert rig.stats.snapshot_diff_levels == 3
-    rig.frame(delta_frame(A, price="0.40", best_bid="0.49", best_ask="0.51"))
-    # The diff is against the model with deltas applied: re-sending `new` drops the 0.40 bid.
-    rig.frame(new)
-    assert rig.stats.snapshot_diff_levels == 4
 
 
-def test_c15_snapshot_after_resync_has_no_diff_base_noise(make_rig: Callable[..., Rig]) -> None:
-    """The first snapshot after connect (NoBase) must not raise or count."""
+def test_c15_first_snapshot_after_connect_has_no_base_and_is_recorded(
+    make_rig: Callable[..., Rig],
+) -> None:
     rig = make_rig()
     rig.connect()
-    rig.frame(book_frame(A, bids=(("0.1", "1"),), asks=(("0.9", "1"),)))
-    assert rig.stats.snapshot_diff_levels == 0
+    actions = rig.frame(book_frame(A, bids=(("0.1", "1"),), asks=(("0.9", "1"),)))
+    assert [type(e) for e in actions.publish] == [BandSnapshot]
 
 
 # --- 16. overflow ------------------------------------------------------------------------
@@ -1113,18 +1102,6 @@ def test_c25_remove_all_then_add_after_nonempty_connect_is_a_subscribe(
     rig.take(rig.core.remove_tokens({A, B}, FeedReason.SCOPE))
     actions = rig.take(rig.core.add_tokens({C}))
     assert actions.send == subscribe_frames([C], rig.cfg)
-
-
-# --- 19. frames_by_type (added 2026-12-02) ---------------------------------------------
-
-
-def test_c19_frames_by_type_counts_parsed_messages(make_rig: Callable[..., Rig]) -> None:
-    rig = make_rig()
-    rig.connect()
-    rig.frame(book_frame(A))
-    rig.frame(book_frame(B))
-    rig.frame(far_delta(A))
-    assert rig.stats.frames_by_type == {"book": 2, "price_change": 1}
 
 
 # --- M5b: overflow needs its argument; the drift path is gone (criteria 11, 15, 16) ---------

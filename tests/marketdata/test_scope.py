@@ -35,7 +35,7 @@ def build(infos: list[MarketInfo], state: str = "watching") -> Universe:
         )
         if state != "discovered":
             events.append(lifecycle(i.market_id, from_state="discovered", to_state=state))
-    return rehydrate_universe(events)[0]
+    return rehydrate_universe(events)
 
 
 def game(
@@ -230,7 +230,7 @@ def test_criterion_3_non_eligible_markets_are_never_selected() -> None:
     infos = [info("a"), info("b"), info("c")]
     assert select_markets(build(infos, state="discovered"), CFG) == frozenset()
     u = build(infos)
-    u, _ = apply(
+    apply(
         u,
         lifecycle(
             "b",
@@ -239,9 +239,7 @@ def test_criterion_3_non_eligible_markets_are_never_selected() -> None:
             resolution_kind=ResolutionKind.FIFTY_FIFTY,
         ),
     )
-    u, _ = apply(
-        u, lifecycle("c", from_state="watching", to_state="watching", accepting_orders=False)
-    )
+    apply(u, lifecycle("c", from_state="watching", to_state="watching", accepting_orders=False))
     assert select_markets(u, CFG) == {"a"}
 
 

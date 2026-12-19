@@ -34,42 +34,29 @@ MIRROR_CLASSES: Final = ("neg_risk", "binary", "unknown")
 class MarketDataStats:
     started_at: datetime
     """From the injected clock; must be timezone-aware."""
-    frames_by_type: dict[str, int] = field(default_factory=dict[str, int])
-    """Frames received, by message type."""
     events_by_type: dict[str, int] = field(default_factory=dict[str, int])
     """Events published, by event type."""
     dropped_by_reason: dict[str, int] = field(default_factory=dict[str, int])
     """Dropped messages, by reason (MD5 types, parse errors, ...)."""
     resyncs_by_reason: dict[str, int] = field(default_factory=dict[str, int])
     reconnects: int = 0
+    """Connections opened after a shard's first one (in the hourly rate line)."""
     inbound_overflows: int = 0
     """Inbound overflow episodes (M6)."""
     overflow_frames_dropped: int = 0
     """Inbound frames dropped on a full queue (M6, BS9)."""
     overflow_trades_lost: int = 0
     """``last_trade_price`` messages in those frames (M6)."""
-    snapshot_diff_levels: int = 0
     book_mismatch_at_seq: int = 0
     """Sequenced books at the token's cursor ``(epoch, seq)`` that differ from its full book
     (OQ17). The book still replaces the full book; not counted while awaiting."""
-    unassigned_tokens: int = 0
     snapshot_retries_exhausted: int = 0
-    """Tokens that hit ``max_snapshot_retries`` without a snapshot (S10)."""
+    """Tokens that hit ``max_snapshot_retries`` without a snapshot (S10); in the rate line."""
     mirror: dict[str, dict[MirrorOutcome, int]] = field(
         default_factory=dict[str, dict[MirrorOutcome, int]]
     )
     """Live mirror check (BS21), one count per entry pair: ``{class: {"ok": n, "violation": n}}``
     with the class from ``MIRROR_CLASSES``. A class appears with both keys once it is seen."""
-
-    @property
-    def mirror_ok(self) -> dict[str, int]:
-        """Mirror-check passes by ``neg_risk`` class (a view of ``mirror``)."""
-        return {c: o["ok"] for c, o in self.mirror.items()}
-
-    @property
-    def mirror_violation(self) -> dict[str, int]:
-        """Mirror-check failures by ``neg_risk`` class (a view of ``mirror``)."""
-        return {c: o["violation"] for c, o in self.mirror.items()}
 
     def __post_init__(self) -> None:
         if self.started_at.tzinfo is None or self.started_at.utcoffset() is None:

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from types import MappingProxyType
 
 from polymake.events import (
     EventBase,
@@ -24,7 +23,6 @@ __all__ = [
     "ORPHAN",
     "SUBSCRIBED_STATES",
     "MarketView",
-    "RehydrateReport",
     "Universe",
     "apply",
     "eligible",
@@ -50,24 +48,11 @@ class MarketView:
     accepting_orders: bool | None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class Universe:
-    """Every known market by ``market_id``. Immutable; compared by value."""
+    """Every known market by ``market_id``. Mutable: ``apply`` updates it in place."""
 
-    markets: Mapping[str, MarketView] = field(default_factory=lambda: MappingProxyType({}))
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "markets", MappingProxyType(dict(self.markets)))
-
-
-@dataclass(frozen=True, slots=True)
-class RehydrateReport:
-    events: int = 0
-    """Events seen, of any type."""
-    applied: int = 0
-    """Market events that changed the universe."""
-    orphans: int = 0
-    identity_conflicts: int = 0
+    markets: dict[str, MarketView] = field(default_factory=dict[str, MarketView])
 
 
 def eligible(view: MarketView) -> bool:
@@ -77,17 +62,6 @@ def eligible(view: MarketView) -> bool:
 
 def _token_ids(info: MarketInfo) -> tuple[str, ...]:
     return tuple(o.token_id for o in info.outcomes)
-
-
-def _owned(markets: dict[str, MarketView]) -> Universe:
-    """Wrap a dict the caller hands over and never touches again, without copying it.
-
-    ``Universe(markets=...)`` copies its input so outside callers cannot mutate it later;
-    internal callers that build a fresh dict skip that second copy.
-    """
-    universe = object.__new__(Universe)
-    object.__setattr__(universe, "markets", MappingProxyType(markets))
-    return universe
 
 
 def _discovered_view(
@@ -138,36 +112,20 @@ def _step(
     return None, ()
 
 
-def apply(universe: Universe, event: EventBase) -> tuple[Universe, Sequence[str]]:
-    """Fold one event into the universe. Idempotent; non-market events are ignored.
+def apply(universe: Universe, event: EventBase) -> Sequence[str]:
+    """Fold one event into ``universe`` in place and return its warnings.
 
-    Returns the same ``Universe`` object when the event changes nothing.
+    Idempotent; non-market events are ignored.
     """
     view, warnings = _step(universe.markets, event)
-    if view is None:
-        return universe, warnings
-    markets = dict(universe.markets)
-    markets[view.info.market_id] = view
-    return _owned(markets), warnings
+    if view is not None:
+        universe.markets[view.info.market_id] = view
+    return warnings
 
 
-def rehydrate_universe(events: Iterable[EventBase]) -> tuple[Universe, RehydrateReport]:
-    """MD11: fold past events, in order, into a universe (accepts any iterable).
-
-    Same result as folding ``apply`` event by event, but into one private dict so the
-    cost is linear in the number of events rather than events times markets.
-    """
-    markets: dict[str, MarketView] = {}
-    seen = applied = orphans = conflicts = 0
+def rehydrate_universe(events: Iterable[EventBase]) -> Universe:
+    """MD11: fold past events, in order, into a new universe (accepts any iterable)."""
+    universe = Universe()
     for event in events:
-        seen += 1
-        view, warnings = _step(markets, event)
-        if view is not None:
-            markets[view.info.market_id] = view
-            applied += 1
-        orphans += warnings.count(ORPHAN)
-        conflicts += warnings.count(IDENTITY_CONFLICT)
-    report = RehydrateReport(
-        events=seen, applied=applied, orphans=orphans, identity_conflicts=conflicts
-    )
-    return _owned(markets), report
+        apply(universe, event)
+    return universe
