@@ -27,7 +27,7 @@ from typing import Any, cast
 import pytest
 
 from polymake.contracts.bus import BusClosedError
-from polymake.discovery.config import DiscoveryConfig, LeagueConfig
+from polymake.discovery.config import LISTING_END_SLACK, DiscoveryConfig, LeagueConfig
 from polymake.discovery.gamma_client import GammaError
 from polymake.discovery.gamma_parse import parse_markets_body, parse_page
 from polymake.discovery.lifecycle import KICKOFF_CHANGED
@@ -847,7 +847,7 @@ async def test_od18_after_a_stale_resolution_a_restart_and_a_later_poll_publish_
         for e in bus1.events
         if isinstance(e, MarketDiscovered) and e.payload.market.market_id == "7086116"
     ]
-    state1, _ = rehydrate(bus1.events)
+    state1 = rehydrate(bus1.events)
 
     bus2 = RecordingBus()
     second, _, _, clock2 = _make(state=state1, bus=bus2, listings_edit=drop_listed)
@@ -857,7 +857,7 @@ async def test_od18_after_a_stale_resolution_a_restart_and_a_later_poll_publish_
     await second.poll()
     _assert_stale_resolved(bus2, "7086116")
 
-    state2, _ = rehydrate([*bus1.events, *bus2.events])
+    state2 = rehydrate([*bus1.events, *bus2.events])
     bus3 = RecordingBus()
     third, source3, _, clock3 = _make(state=state2, bus=bus3, listings_edit=drop_listed)
     clock3.set(kickoff + 2 * STALE)
@@ -1186,7 +1186,7 @@ async def test_s12_c14_every_end_date_max_is_now_plus_horizon_plus_slack() -> No
     assert len(calls) > 8
     for call in calls:
         assert call.at is not None
-        assert call.end_date_max == call.at + CFG.horizon + CFG.listing_end_slack
+        assert call.end_date_max == call.at + CFG.horizon + LISTING_END_SLACK
     assert {c.at for c in calls} == {NOW, NOW + timedelta(hours=2)}
 
 
@@ -1204,7 +1204,7 @@ async def test_s12_one_now_per_tick_all_events_share_the_first_now(kind: str) ->
     assert bus.events
     assert {e.ts for e in bus.events} == {first_now}
     for call in source.of_kind("list_events"):
-        assert call.end_date_max == first_now + CFG.horizon + CFG.listing_end_slack
+        assert call.end_date_max == first_now + CFG.horizon + LISTING_END_SLACK
     published = len(bus.events)
 
     clock.set(NOW + timedelta(hours=30))

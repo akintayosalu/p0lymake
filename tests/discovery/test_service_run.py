@@ -379,11 +379,11 @@ def _failing_build_for(monkeypatch: pytest.MonkeyPatch, market_id: str) -> list[
     real = service_module.build_events
     attempts: list[int] = []
 
-    def build(outputs: Any, *, track_before: Track | None, obs: Any, clock: Any) -> Any:
+    def build(outputs: Any, *, track_before: Track | None, obs: Any, now: Any) -> Any:
         if track_before is not None and track_before.info.market_id == market_id:
             attempts.append(1)
             raise ValueError("scripted: this market's events cannot be built")
-        return real(outputs, track_before=track_before, obs=obs, clock=clock)
+        return real(outputs, track_before=track_before, obs=obs, now=now)
 
     monkeypatch.setattr(service_module, "build_events", build)
     return attempts

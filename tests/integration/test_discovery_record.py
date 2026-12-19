@@ -144,8 +144,7 @@ async def rehydrated_state(
             types=[MarketDiscovered, MarketLifecycleChanged],
         )
     ]
-    state, report = rehydrate(events)
-    assert report.orphans == 0
+    state = rehydrate(events)
     return state, store
 
 

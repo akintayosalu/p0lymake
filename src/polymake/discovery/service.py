@@ -24,11 +24,11 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any
 
 from polymake.contracts.bus import BusClosedError, EventBus
 from polymake.contracts.clock import Clock
-from polymake.discovery.config import DiscoveryConfig
+from polymake.discovery.config import LISTING_END_SLACK, DiscoveryConfig
 from polymake.discovery.emit import build_events
 from polymake.discovery.gamma_client import MAX_MARKET_IDS, GammaError, GammaSource
 from polymake.discovery.gamma_parse import (
@@ -37,7 +37,7 @@ from polymake.discovery.gamma_parse import (
     parse_page,
     parse_sports,
 )
-from polymake.discovery.lifecycle import WARN_UNPARSEABLE_KICKOFF, StepResult, step
+from polymake.discovery.lifecycle import StepResult, step
 from polymake.discovery.mapping import (
     UNPARSEABLE_KICKOFF,
     extract_observations,
@@ -73,9 +73,10 @@ class DiscoveryConfigError(ValueError):
     """The configuration cannot work against Gamma (e.g. a league code missing from ``/sports``)."""
 
 
-@dataclass(frozen=True)
+@dataclass
 class TickReport:
-    """What one ``poll`` or ``evaluate`` did. Plan S12."""
+    """What one ``poll`` or ``evaluate`` did. Plan S12. Filled in during the tick, then
+    returned; the service keeps no reference to it."""
 
     markets_seen: int = 0
     """Distinct markets mapped to an observation from the listings in this tick."""
@@ -92,40 +93,8 @@ class TickReport:
     gamma_calls: int = 0
     """``GammaSource`` calls made in this tick, failed ones included."""
 
-
-@dataclass
-class _Tally:
-    markets_seen: int = 0
-    rejected: Counter[str] = field(default_factory=Counter[str])
-    warnings: Counter[str] = field(default_factory=Counter[str])
-    events_published: int = 0
-    errors: list[str] = field(default_factory=lambda: list[str]())
-    truncated: bool = False
-    gamma_calls: int = 0
-
     def error(self, message: str) -> None:
-        self.errors.append(message)
-
-    def freeze(self) -> TickReport:
-        return TickReport(
-            markets_seen=self.markets_seen,
-            rejected=Counter(self.rejected),
-            warnings=Counter(self.warnings),
-            events_published=self.events_published,
-            errors=tuple(self.errors),
-            truncated=self.truncated,
-            gamma_calls=self.gamma_calls,
-        )
-
-
-class _FrozenClock:
-    """A ``Clock`` stuck at one instant: every event of a tick gets the tick's ``now``."""
-
-    def __init__(self, now: datetime) -> None:
-        self._now = now
-
-    def now(self) -> datetime:
-        return self._now
+        self.errors = (*self.errors, message)
 
 
 @dataclass(frozen=True)
@@ -324,7 +293,7 @@ class DiscoveryService:
         """
         async with self._tick_lock:
             now = self._read_now()
-            tally = _Tally()
+            tally = TickReport()
             self._unbuildable.clear()  # the poll retries every market
             leagues = await self._resolve_leagues(tally)
             if leagues is None:
@@ -339,7 +308,7 @@ class DiscoveryService:
                     now=now,
                 )
             await self._publish(work, now=now, tally=tally)
-            return tally.freeze()
+            return tally
 
     async def evaluate(self) -> TickReport:
         """The clock-only pass: step every non-resolved track with ``obs=None``.
@@ -348,10 +317,10 @@ class DiscoveryService:
         """
         async with self._tick_lock:
             now = self._read_now()
-            tally = _Tally()
+            tally = TickReport()
             work = self._clock_only_work(now, skip=self._unbuildable)
             await self._publish(work, now=now, tally=tally)
-            return tally.freeze()
+            return tally
 
     def _read_now(self) -> datetime:
         now = self._clock.now()
@@ -359,7 +328,7 @@ class DiscoveryService:
             raise ValueError("clock.now() must be timezone-aware")
         return now.astimezone(UTC)
 
-    async def _resolve_leagues(self, tally: _Tally) -> tuple[LeagueRef, ...] | None:
+    async def _resolve_leagues(self, tally: TickReport) -> tuple[LeagueRef, ...] | None:
         """The configured leagues with their tag ids; cached after the first success."""
         if self._leagues is not None:
             return self._leagues
@@ -384,9 +353,9 @@ class DiscoveryService:
         return self._leagues
 
     async def _list_leagues(
-        self, leagues: Sequence[LeagueRef], *, now: datetime, tally: _Tally
+        self, leagues: Sequence[LeagueRef], *, now: datetime, tally: TickReport
     ) -> _Listing:
-        end_date_max = now + self._cfg.horizon + self._cfg.listing_end_slack
+        end_date_max = now + self._cfg.horizon + LISTING_END_SLACK
         observations: dict[str, MarketObservation] = {}
         failed: set[str] = set()
         seen: set[str] = set()
@@ -401,8 +370,8 @@ class DiscoveryService:
                 failed.add(league.code)
                 continue
             # One call over every page of the league, so duplicates dedup across pages.
-            seen.update(_listed_ids(items))
             extracted = extract_observations(items, league=league, cfg=self._cfg)
+            seen.update(extracted.seen_ids)
             tally.rejected.update(extracted.rejected)
             type_excluded.update(extracted.type_excluded_ids)
             tally.warnings.update(extracted.warnings)
@@ -417,7 +386,7 @@ class DiscoveryService:
         )
 
     async def _list_league(
-        self, league: LeagueRef, *, end_date_max: datetime, tally: _Tally
+        self, league: LeagueRef, *, end_date_max: datetime, tally: TickReport
     ) -> list[Mapping[str, Any]]:
         items: list[Mapping[str, Any]] = []
         cursor: str | None = None
@@ -446,7 +415,7 @@ class DiscoveryService:
             cursor = page.next_cursor
 
     async def _refetch_missing(
-        self, listing: _Listing, *, leagues: Sequence[LeagueRef], tally: _Tally
+        self, listing: _Listing, *, leagues: Sequence[LeagueRef], tally: TickReport
     ) -> _Refetch:
         """Re-fetch tracked, non-resolved markets the listing did not return (F-ID, R5).
 
@@ -518,7 +487,7 @@ class DiscoveryService:
         *,
         asked: Collection[str],
         refs: Mapping[str, LeagueRef],
-        tally: _Tally,
+        tally: TickReport,
     ) -> MarketObservation | None:
         """The observation of one re-fetched market, or ``None`` if it is not usable."""
         market_id = gamma_id_str(market.get("id"))
@@ -533,7 +502,7 @@ class DiscoveryService:
             tally.rejected[result.reason] += 1
             return None
         if result.kickoff_unparseable:
-            # ``_publish`` leaves this warning to the mapper's caller.
+            # Counted here, by the mapper's caller; ``step`` never counts it.
             tally.warnings[UNPARSEABLE_KICKOFF] += 1
         return result
 
@@ -594,12 +563,10 @@ class DiscoveryService:
         work.sort(key=_order_key)
         return work
 
-    async def _publish(self, work: Sequence[_Work], *, now: datetime, tally: _Tally) -> None:
-        clock = _FrozenClock(now)
+    async def _publish(self, work: Sequence[_Work], *, now: datetime, tally: TickReport) -> None:
         for item in work:
             result = item.result
-            # The mapper already counted every unparseable kickoff it saw.
-            tally.warnings.update(w for w in result.warnings if w != WARN_UNPARSEABLE_KICKOFF)
+            tally.warnings.update(result.warnings)
             if result.track is None:
                 continue  # a new market that is not discovered (closed or beyond the horizon)
             if not result.outputs:
@@ -607,7 +574,7 @@ class DiscoveryService:
                 continue
             try:
                 events = build_events(
-                    result.outputs, track_before=item.track, obs=item.obs, clock=clock
+                    result.outputs, track_before=item.track, obs=item.obs, now=now
                 )
             except ValueError as exc:
                 message = f"could not build events for market {item.market_id!r}: {exc}"
@@ -619,21 +586,6 @@ class DiscoveryService:
                 await self._bus.publish(event)
                 tally.events_published += 1
                 self._tracks[item.market_id] = _committed(item, events, index)
-
-
-def _listed_ids(event_items: Iterable[Mapping[str, Any]]) -> set[str]:
-    """Every market id in a league's listing, whether the mapper accepts it or not."""
-    ids: set[str] = set()
-    for event in event_items:
-        markets = event.get("markets")
-        if not isinstance(markets, list):
-            continue
-        for market in cast("list[object]", markets):
-            if isinstance(market, dict):
-                mid = gamma_id_str(cast("dict[str, Any]", market).get("id"))
-                if mid is not None:
-                    ids.add(mid)
-    return ids
 
 
 def _order_key(item: _Work) -> tuple[bool, datetime, str]:
@@ -651,7 +603,7 @@ def _committed(item: _Work, events: Sequence[EventBase], index: int) -> Track:
     if item.track is None:
         # A new market part-way through its batch: fold what was published, exactly
         # as a restart would (S10), so the next tick continues from there.
-        return rehydrate(events[: index + 1])[0].tracks[item.market_id]
+        return rehydrate(events[: index + 1]).tracks[item.market_id]
     raise AssertionError(
         f"step gave tracked market {item.market_id!r} {len(events)} outputs; S8 allows one"
     )

@@ -1,6 +1,6 @@
 """S10: rebuild discovery state from past events (plan docs/plans/phase1-discovery.md, S10).
 
-``rehydrate(events) -> (DiscoveryState, RehydrateReport)`` folds in input order (OD10).
+``rehydrate(events) -> DiscoveryState`` folds in input order (OD10); orphans are ignored.
 Criteria 2 to 4 (restart idempotency) also drive S8's ``step`` and S9's ``build_events``.
 """
 
@@ -31,8 +31,6 @@ from polymake.events.market import MarketDiscovered, MarketInfo, OutcomeToken
 from polymake.events.primitives import LifecycleState, ResolutionKind, Sport
 from tests.conftest import (
     T0,
-    FixedClock,
-    StepClock,
     make_band_delta,
     make_band_snapshot,
     make_discovered,
@@ -102,8 +100,7 @@ def _built(
         kickoff_unparseable=False,
         raw=RAW,
     )
-    clock = StepClock(T0 + timedelta(seconds=start))
-    return build_events(outs, track_before=before, obs=obs, clock=clock)
+    return build_events(outs, track_before=before, obs=obs, now=T0 + timedelta(seconds=start))
 
 
 def _first_seen_events() -> tuple[EventBase, ...]:
@@ -135,27 +132,25 @@ def _tracks(state: DiscoveryState) -> dict[str, Track]:
 # --- fold basics --------------------------------------------------------------------
 
 
-def test_empty_input_gives_empty_state_and_no_orphans() -> None:
-    state, report = rehydrate([])
+def test_empty_input_gives_empty_state() -> None:
+    state = rehydrate([])
     assert _tracks(state) == {}
-    assert report.orphans == 0
 
 
 def test_accepts_any_iterable_including_a_one_shot_generator() -> None:
     def gen() -> Iterator[EventBase]:
         yield from _first_seen_events()
 
-    state, _ = rehydrate(gen())
+    state = rehydrate(gen())
     assert set(state.tracks) == {"m1"}
 
 
 def test_discovered_event_creates_a_track_from_its_market_info() -> None:
-    state, report = rehydrate([make_discovered(1, ts=t(0))])
+    state = rehydrate([make_discovered(1, ts=t(0))])
     track = state.tracks["m1"]
     assert track.info == make_discovered(1).payload.market
     assert track.state is LifecycleState.DISCOVERED
     assert track.closed_since is None
-    assert report.orphans == 0
 
 
 # --- criterion 1: fold equals the track step returned ---------------------------------
@@ -163,7 +158,7 @@ def test_discovered_event_creates_a_track_from_its_market_info() -> None:
 
 def test_fold_of_first_seen_batch_gives_the_expected_watching_track() -> None:
     events = _first_seen_events()
-    state, report = rehydrate(events)
+    state = rehydrate(events)
     assert _tracks(state) == {
         "m1": Track(
             info=_info(),
@@ -174,12 +169,11 @@ def test_fold_of_first_seen_batch_gives_the_expected_watching_track() -> None:
             last_event_id=events[-1].event_id,
         )
     }
-    assert report.orphans == 0
 
 
 def test_fold_of_first_seen_then_kickoff_move_matches_s8_criterion_7() -> None:
     first = _first_seen_events()
-    before = rehydrate(first)[0].tracks["m1"]
+    before = rehydrate(first).tracks["m1"]
     moved = KICKOFF + timedelta(hours=2)
     second = _built(
         (
@@ -194,7 +188,7 @@ def test_fold_of_first_seen_then_kickoff_move_matches_s8_criterion_7() -> None:
         before=before,
         start=3600,
     )
-    state, _ = rehydrate((*first, *second))
+    state = rehydrate((*first, *second))
     track = state.tracks["m1"]
     assert track.state is LifecycleState.WATCHING
     assert track.game_start_at == moved
@@ -205,20 +199,20 @@ def test_fold_of_first_seen_then_kickoff_move_matches_s8_criterion_7() -> None:
 
 def test_folding_is_idempotent_for_the_same_input() -> None:
     events = _first_seen_events()
-    assert _tracks(rehydrate(events)[0]) == _tracks(rehydrate(events)[0])
+    assert _tracks(rehydrate(events)) == _tracks(rehydrate(events))
 
 
 def test_round_trip_through_dump_and_parse_gives_the_same_state() -> None:
     events = _first_seen_events()
     parsed = [parse_event(dump_event(e)) for e in events]
-    assert _tracks(rehydrate(parsed)[0]) == _tracks(rehydrate(events)[0])
+    assert _tracks(rehydrate(parsed)) == _tracks(rehydrate(events))
 
 
 # --- lifecycle field rules ------------------------------------------------------------
 
 
 def _discovered_then(*lifecycle: EventBase) -> Track:
-    state, _ = rehydrate([make_discovered(1, ts=t(0)), *lifecycle])
+    state = rehydrate([make_discovered(1, ts=t(0)), *lifecycle])
     return state.tracks["m1"]
 
 
@@ -315,7 +309,7 @@ def _pending_stream() -> tuple[EventBase, ...]:
 
 
 def test_closed_pending_resolution_event_sets_closed_since_to_its_ts() -> None:
-    state, _ = rehydrate(_pending_stream())
+    state = rehydrate(_pending_stream())
     track = state.tracks["m1"]
     assert track.closed_since == T0 + 5 * H
     assert track.accepting_orders is False
@@ -357,7 +351,7 @@ def _resolved_stream() -> tuple[EventBase, ...]:
 
 
 def test_resolved_event_leaves_a_resolved_track() -> None:
-    track = rehydrate(_resolved_stream())[0].tracks["m1"]
+    track = rehydrate(_resolved_stream()).tracks["m1"]
     assert track.state is LifecycleState.RESOLVED
     assert track.accepting_orders is False
     assert track.last_event_id == UUID(int=5)
@@ -367,19 +361,16 @@ def test_resolved_event_leaves_a_resolved_track() -> None:
 
 
 def test_lifecycle_event_without_a_discovered_event_is_an_orphan() -> None:
-    state, report = rehydrate(
-        [make_lifecycle(1, ts=t(0), from_state="discovered", to_state="watching")]
-    )
+    state = rehydrate([make_lifecycle(1, ts=t(0), from_state="discovered", to_state="watching")])
     assert _tracks(state) == {}
-    assert report.orphans == 1
 
 
-def test_each_orphan_is_counted_and_known_markets_are_unaffected() -> None:
+def test_orphans_are_ignored_and_known_markets_are_unaffected() -> None:
     stranger = make_lifecycle(7, ts=t(5), to_state="discovered")
     stranger = stranger.model_copy(
         update={"payload": stranger.payload.model_copy(update={"market_id": "zzz"})}
     )
-    state, report = rehydrate(
+    state = rehydrate(
         [
             stranger,
             make_discovered(1, ts=t(0)),
@@ -388,17 +379,15 @@ def test_each_orphan_is_counted_and_known_markets_are_unaffected() -> None:
         ]
     )
     assert set(state.tracks) == {"m1"}
-    assert report.orphans == 2
 
 
 def test_input_order_is_respected_a_lifecycle_event_before_its_discovered_is_an_orphan() -> None:
-    state, report = rehydrate(
+    state = rehydrate(
         [
             make_lifecycle(2, ts=t(1), to_state="discovered"),
             make_discovered(1, ts=t(0)),
         ]
     )
-    assert report.orphans == 1
     assert state.tracks["m1"].state is LifecycleState.DISCOVERED
     assert state.tracks["m1"].last_event_id != UUID(int=2)
 
@@ -416,15 +405,13 @@ def test_book_and_trade_events_are_ignored() -> None:
         make_band_delta(ts=t(2)),
         clean[2],
     )
-    state, report = rehydrate(noisy)
-    assert _tracks(state) == _tracks(rehydrate(clean)[0])
-    assert report.orphans == 0
+    state = rehydrate(noisy)
+    assert _tracks(state) == _tracks(rehydrate(clean))
 
 
 def test_only_other_event_types_give_empty_state() -> None:
-    state, report = rehydrate([make_trade(1), make_band_snapshot(), make_band_delta()])
+    state = rehydrate([make_trade(1), make_band_snapshot(), make_band_delta()])
     assert _tracks(state) == {}
-    assert report.orphans == 0
 
 
 def test_markets_are_tracked_independently() -> None:
@@ -437,7 +424,7 @@ def test_markets_are_tracked_independently() -> None:
         }
     )
     assert isinstance(other, MarketDiscovered)
-    state, _ = rehydrate(
+    state = rehydrate(
         [
             make_discovered(1, ts=t(0)),
             other,
@@ -454,12 +441,11 @@ def test_markets_are_tracked_independently() -> None:
 
 def test_sample_stream_folds_to_one_resolved_track() -> None:
     events = [parse_event(line) for line in SAMPLE_STREAM.read_text().splitlines() if line.strip()]
-    state, report = rehydrate(events)
+    state = rehydrate(events)
     assert set(state.tracks) == {"m1"}
     track = state.tracks["m1"]
     assert track.state is LifecycleState.RESOLVED
     assert track.accepting_orders is False
-    assert report.orphans == 0
 
 
 # --- S8-dependent criteria (2, 3, 4): restart idempotency through ``step`` -------------
@@ -491,13 +477,11 @@ def _drive(
     """Run ``step`` + S9 over (obs, now) pairs; return events, final track, last obs/now."""
     track: Track | None = None
     events: list[EventBase] = []
-    clock = FixedClock(T0)
     last_obs: MarketObservation | None = None
     last_now: datetime = T0
     for obs, now in steps:
         result = step(track, obs, now=now, cfg=CFG)
-        clock.set(now)  # one clock read per tick: events carry the tick's `now`
-        built = build_events(result.outputs, track_before=track, obs=obs, clock=clock)
+        built = build_events(result.outputs, track_before=track, obs=obs, now=now)
         events.extend(built)
         track = result.track
         last_obs, last_now = obs, now
@@ -577,8 +561,7 @@ def test_restart_idempotency_after_rehydrate_the_same_obs_gives_no_outputs(name:
 
     events, track, last_obs, last_now = _drive(_SCENARIOS[name])
     assert track is not None
-    state, report = rehydrate(events)
-    assert report.orphans == 0
+    state = rehydrate(events)
     assert state.tracks["m1"].state is track.state
     assert state.tracks["m1"].game_start_at == track.game_start_at
     assert state.tracks["m1"].accepting_orders == track.accepting_orders
@@ -594,7 +577,7 @@ def test_closed_since_survives_restart_so_the_resolution_timeout_still_fires() -
     t1 = T0 + H
     pending = _obs(kickoff=T0 - H, closed=True, accepting=False, prices=("0.5", "0.5"))
     events, _, _, _ = _drive([(_obs(kickoff=T0 - H), T0), (pending, t1)])
-    state, _ = rehydrate(events)
+    state = rehydrate(events)
     track = state.tracks["m1"]
     assert track.closed_since == t1
     early = step(track, pending, now=t1 + timedelta(days=7) - timedelta(microseconds=1), cfg=CFG)
@@ -610,7 +593,7 @@ def test_closed_since_survives_restart_so_the_resolution_timeout_still_fires() -
 def test_resolved_track_stays_resolved_and_later_steps_give_nothing() -> None:
     """Criterion 4 (needs S8 ``step``)."""
 
-    state, _ = rehydrate(_resolved_stream())
+    state = rehydrate(_resolved_stream())
     track = state.tracks["m1"]
     assert track.state is LifecycleState.RESOLVED
     later = T0 + timedelta(days=30)
@@ -634,7 +617,7 @@ def test_reopened_event_clears_closed_since_and_sets_accepting_orders() -> None:
                 reason=REOPENED,
             ),
         )
-    )[0].tracks["m1"]
+    ).tracks["m1"]
     assert track.closed_since is None
     assert track.accepting_orders is True
     assert track.state is LifecycleState.IN_PLAY
@@ -647,7 +630,7 @@ def test_reopened_market_is_not_resolved_unknown_after_restart_past_the_timeout(
     pending = _obs(kickoff=T0 - H, closed=True, accepting=False, prices=("0.5", "0.5"))
     reopened = _obs(kickoff=T0 - H, accepting=True)
     events, _, _, _ = _drive([(_obs(kickoff=T0 - H), T0), (pending, t1), (reopened, t1 + 2 * H)])
-    state, _ = rehydrate(events)
+    state = rehydrate(events)
     track = state.tracks["m1"]
     assert track.closed_since is None
     result = step(track, None, now=t1 + CFG.resolution_timeout + H, cfg=CFG)
@@ -674,9 +657,8 @@ def test_repeat_discovered_event_gives_a_fresh_track() -> None:
         accepting_orders=True,
         new_game_start_at=KICKOFF,
     )
-    state, report = rehydrate((*first, again, fresh))
+    state = rehydrate((*first, again, fresh))
     track = state.tracks["m1"]
-    assert report.orphans == 0
     assert track.closed_since is None
     assert track.state is LifecycleState.DISCOVERED
     assert track.info == new_info

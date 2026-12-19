@@ -14,12 +14,15 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from polymake.events.leagues import DEFAULT_LEAGUE_CODES
 from polymake.events.primitives import Sport
 
-__all__ = ["MIN_POLL_INTERVAL", "DiscoveryConfig", "LeagueConfig"]
+__all__ = ["LISTING_END_SLACK", "MIN_POLL_INTERVAL", "DiscoveryConfig", "LeagueConfig"]
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
 
 MIN_POLL_INTERVAL = timedelta(seconds=5)
 """Guard against hammering Gamma (S3 criterion 3)."""
+
+LISTING_END_SLACK = timedelta(days=1)
+"""``end_date_max = now + horizon + LISTING_END_SLACK`` (section 2.3). Fixed, not config."""
 
 
 class LeagueConfig(BaseModel):
@@ -73,8 +76,6 @@ class DiscoveryConfig(BaseModel):
     """OD18: an unobservable ``IN_PLAY`` market resolves ``UNKNOWN`` this long after kickoff."""
     rehydrate_lookback: timedelta = timedelta(days=30)
     """OD10."""
-    listing_end_slack: timedelta = timedelta(days=1)
-    """``end_date_max = now + horizon + listing_end_slack`` (section 2.3)."""
     versions: tuple[Literal["v1", "v2"], ...] = ("v1", "v2")
     """OD9."""
     page_limit: int = Field(default=50, ge=1)
@@ -111,8 +112,6 @@ def _config_problems(c: DiscoveryConfig) -> list[str]:
         problems.append("resolution_timeout must be > 0")
     if c.stale_after <= zero:
         problems.append("stale_after must be > 0")
-    if c.listing_end_slack < zero:
-        problems.append("listing_end_slack must be >= 0")
     if c.rehydrate_lookback < c.horizon + c.resolution_timeout:
         problems.append("rehydrate_lookback must be >= horizon + resolution_timeout (R4)")
     if not c.leagues:
