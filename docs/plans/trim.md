@@ -1,7 +1,7 @@
 # Plan: trim review (whole codebase, after Phase 2)
 
-Status: **draft, waiting for operator picks (section 3).** Nothing here is decided.
-Author: main session, 2026-12-17, against `main` at `cf88c2e` (Phases 1 and 2 merged).
+Status: **draft, waiting for operator picks (section 3).** Nothing here is decided. Updated 2026-12-19 with the production trace (section 2.1).
+Author: main session, 2026-12-17, against `main` at `cf88c2e` (Phases 1 and 2 merged); the trace ran on `8b73630` (same `src/`).
 Supersedes `docs/plans/phase1-trim.md`. Its TR6 and TR15 are merged (PR #70). Its other TR items are folded in here and cross-referenced by id.
 Brief (operator, 2026-12-16): justify every feature against what Phases 2 to 4 actually use; aim for about 25% off `src/` and about 50% off `tests/`.
 
@@ -47,12 +47,65 @@ Also, nothing reads *when* a market moves through `watching`, `entry_window` and
 - Wallets reads kickoff from `game_start_at` (`wallets/closes.py:67-89`).
 - Phase 4 watchers can key on `game_start_at` too.
 
+### 2.1 Production trace (2026-12-19)
+
+Two traced recording sessions (`docs/runbook-coverage.md`) were combined with a traced `polymake-wallets fetch` and `score` and a traced test-suite run:
+- `97089eee`: 2026-12-18 04:54Z to 13:27Z, the US overnight.
+- `93f22ca8`: 2026-12-18 23:09Z to 2026-12-19 17:47Z, covering the evening NBA games and the next day's soccer.
+
+**Overall, by statement (6,916 statements):**
+- Production ran **82%**.
+- Only tests ran **16%** (1,126 statements).
+- Nothing ran **2%** (145 statements).
+
+So most of the code is used. What production skips is mostly error handling, and that path stays.
+
+**What the two sessions saw:**
+
+| Signal | `97089eee` | `93f22ca8` |
+|---|---|---|
+| Peak tokens / connections | 132 / 1 | **234** / 1 (the per-connection cap is 250) |
+| Resyncs | none | **38 `seq_gap` (epoch)**, all recovered |
+| Overflows | 0 | 0 |
+| Mirror check, binary | 195,757 ok / 0 violations | 4,824,860 ok / 0 violations |
+| Mirror check, `neg_risk` | 166,688 ok / 0 violations | 7,018,367 ok / 0 violations |
+| Recorder failed / abandoned, bus stalls | 0 / 0, 0 | 0 / 0, 0 |
+| Disconnects | 3, all recovered | 3, all recovered |
+
+**What the trace says about each candidate:**
+
+| Candidate | Trace | Verdict |
+|---|---|---|
+| C2 overflow | `frame_book_assets`, `_scan_price_changes`, `_Dropped.add`, `_drop` and `on_overflow` never ran in production | **Confirmed** |
+| C6 in-memory store | All of `memory.py` is tests-only | **Confirmed** |
+| C7 recorder | `_write_singly`, `_record_failed`, `_abandon_unwritable`, `_collect_abandoned`, `_take_held`, `_trip` and reader death never ran in production. The simplified recorder keeps a trip. | **Confirmed** |
+| C3 mirror check | It ran millions of times with 0 violations. Its `mirror_ok` and `mirror_violation` properties are tests-only. | A **design** cut. Evidence for P1 is now complete on the live side (below). |
+| C1 sharding | `plan_shards` runs on every reconcile but only ever uses one shard. The peak of 234 tokens is close to the 250 cap. | A **design** cut, and riskier than first thought. P2 lean changes to **b**. |
+| C10 clock-only pass | It ran: lifecycle events land exactly on boundaries (for example 00:30:00 and 14:30:00), between hourly polls. Nothing reads that precision. | A **design** cut. It is used, but not needed. |
+| C8, C9 storage counters and report | Run on every write and every hour. Nothing outside the report reads them. | A **design** cut. |
+
+**Production never ran these, but they stay:**
+- **The Phase 3 read path:** `read_book`, `band_event_from_rows`, `fetch_book_page`, `BandBook`. Only the wallets closes step calls it, and no close was due during the traced fetch. 38 closes resolved in earlier fetches, so the path works.
+- **Error paths:** snapshot-timeout retries, parse-error resyncs, the stale-book checks (OQ15/OQ16), the bus stall warning, the lock and disk refusals, store-format refusal, and shutdown overruns.
+- **Retention deletes and the in-play resolution timeout (`_stale_resolve`):** nothing old enough or stale yet.
+
+**Tracer caveat.** One statement shows as "never run" although the store proves it ran: the line in the discovery loop that selects the clock-only pass. Treat function-level results as solid. Cross-check a single unrun line before cutting anything because of it.
+
 ## 3. Operator picks (one table)
+
+**Operator decisions, 2026-12-19:**
+- **P1 to P8 are skipped.** The feature cuts were reviewed against the production trace (section 2.1) and are kept. None changes what gets recorded, and the removable code is modest (about 1,800 lines in all). Don't reopen them unless one gets in the way; C6, the in-memory store, is the most likely to.
+- **P11: keep all scripts.** They may be useful later.
+- **P12: all small carry-overs, done now.** TR19 and TR20 are in PR #92; TR8, TR9, TR11, TR14, TR16 and TR18 are in progress.
+- **P9 c: no docstring diet for existing code.** The short-docstring rule is in CLAUDE.md's Code style section and applies to new code from Phase 3 on.
+- **P10 c: scaffolding only (T1, about −1,000 test lines).** Delete the tests that check removed names, runbook wording, docstring text or field shapes. There is no suite rebuild (T2), and the lean-test rule is in CLAUDE.md. T1 runs after the discovery and market-data trim batches merge, because it touches the same test files.
+- P13 applies only to T1, which runs alone. P14 (disk) is an ops decision and is still open.
+
 
 | # | Pick | Options | Lean |
 |---|---|---|---|
-| P1 | Mirror check and `both_books` (C3) | **a:** cut the mirror check and settle OQ20 as `both_books = "neg_risk"` for good. **b:** keep the check until a run shows at least 1,000 `neg_risk` checks, then cut it. | a |
-| P2 | Sharding (C1) | **a:** one connection with a token cap (default 500); tokens past the cap are skipped with one ERROR. **b:** keep several connections, but chunk plainly (no game grouping, no stable placement). **c:** keep as is. | a |
+| P1 | Mirror check and `both_books` (C3) | **a:** cut the mirror check and keep `both_books = "neg_risk"` for good. **b:** run the OQ20 offline capture check first, which is the only part of the rule left (live: 7.0M `neg_risk` ok, 0 violations); if it is clean, set `"never"`, then cut. | a (b saves one book per negRisk market) |
+| P2 | Sharding (C1) | **a:** one connection with a token cap (default 500); tokens past the cap are skipped with one ERROR. **b:** keep several connections, but chunk plainly (no game grouping, no stable placement). **c:** keep as is. | **b** (changed 2026-12-19: the peak was 234 tokens against the 250 cap) |
 | P3 | Overflow (C2) | **a:** an overflow drops and reconnects that connection, so every token resyncs. **b:** keep the frame scan and per-token resync. | a |
 | P4 | Recorder (C7) | **a:** one task; retry a batch, then trip; one `dropped` counter. **b:** keep CF7 and do only TR5 (one task). | a |
 | P5 | Health report (C9) | **a:** a slim row of current counters; rates are computed offline from consecutive rows. **b:** keep every key. | a |
@@ -62,7 +115,7 @@ Also, nothing reads *when* a market moves through `watching`, `entry_window` and
 | P9 | Docstring diet (D1) | do / skip | do |
 | P10 | Test rebuild (T1, T2) | do / skip; confirm the budgets in section 5 | do |
 | P11 | Scripts (S1) | confirm the list | delete five |
-| P12 | Carry-overs | TR8, TR9 (incl. surfacing `reconnects`), TR11, TR14, TR16, TR18, TR19, TR20 | all |
+| P12 | Carry-overs | TR8, TR9 (incl. surfacing `reconnects`), TR11, TR14, TR16, TR18, TR19, TR20 | **Operator decision 2026-12-19: all, now** (TR16: delete the orphan count) |
 | P13 | Batching | confirm the waves in section 7 | |
 
 ## 4. Source candidates
@@ -86,6 +139,10 @@ Every candidate is one component. Call-site-only edits in `runner.py` are allowe
   - `max_tokens_per_connection` stays as a cap (default 500). Tokens past it, in sorted order, are not subscribed. They are counted, with one ERROR per reconcile that changes the count.
   - Delete `shards.py`, `ShardToken` (TR12) and `max_connections`.
 - **Lines:** src −230; tests −500 (`test_shards.py`, 346 lines, plus multi-shard service cases).
+- **Trace update (2026-12-19):** session `93f22ca8` peaked at 234 tokens with moneylines only, close to the 250 cap. A busy weekend could need a second connection, and Polymarket documents no per-connection limit, so a single connection at 500 tokens is untested. The lean moves to **P2 b**:
+  - Keep the per-shard connections in the service.
+  - Replace the game-by-game, stable-placement planner with plain chunking: new tokens fill the lowest shard with room, and an empty shard closes.
+  - Lines: src −120; tests −300.
 - **Risk:** low today. If scope ever passes the cap, tokens go missing (loudly) until the cap is raised. The sharding code is in git history.
 - **Acceptance:**
   1. Up to the cap, every token is on one connection.
