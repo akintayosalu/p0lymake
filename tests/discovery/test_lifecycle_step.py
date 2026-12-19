@@ -312,7 +312,7 @@ def test_c11_unparseable_kickoff_keeps_the_known_kickoff() -> None:
     obs = make_obs(kickoff=None, unparseable=True)
     res = run(track, obs, T0)
     assert res.outputs == ()
-    assert res.warnings == ("unparseable_kickoff",)
+    assert res.warnings == ()  # the mapper counts it (TR14)
     assert res.track is not None
     assert res.track.game_start_at == kickoff
     assert res.track.state is S.ENTRY_WINDOW

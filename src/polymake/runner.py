@@ -795,7 +795,7 @@ class _Session:
         since = deps.clock.now() - cfg.discovery.rehydrate_lookback
         replay = self.store.replay(start=since, types=[MarketDiscovered, MarketLifecycleChanged])
         past = [se.event async for se in replay]
-        state, _ = rehydrate(past)
+        state = rehydrate(past)
         universe, _ = rehydrate_universe(past)
         counts = (len(state.tracks), len(universe.markets), len(past))
         _log.info("rehydrate: discovery=%d marketdata=%d (events=%d)", *counts)

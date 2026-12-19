@@ -2,7 +2,7 @@
 
 Plan: docs/plans/phase1-discovery.md step S9 (decision OD11).
 
-Pure apart from the injected clock, which is read once per built event. This is
+Pure: every event built in one call gets the caller's ``now`` as its ``ts``. This is
 where ``LifecyclePayload`` validation (shape rules L1 to L3, L5 to L7) runs: a
 ``TransitionOut`` that breaks a rule raises ``pydantic.ValidationError`` (a
 ``ValueError``) whose message carries the rule tag.
@@ -11,9 +11,9 @@ where ``LifecyclePayload`` validation (shape rules L1 to L3, L5 to L7) runs: a
 from __future__ import annotations
 
 from collections.abc import Iterable
+from datetime import datetime
 from uuid import UUID
 
-from polymake.contracts.clock import Clock
 from polymake.discovery.model import (
     DiscoveredOut,
     MarketObservation,
@@ -37,7 +37,7 @@ def build_events(
     *,
     track_before: Track | None,
     obs: MarketObservation | None,
-    clock: Clock,
+    now: datetime,
 ) -> tuple[EventBase, ...]:
     """Turn step outputs into ``MarketDiscovered`` / ``MarketLifecycleChanged`` events.
 
@@ -58,7 +58,7 @@ def build_events(
         if isinstance(out, DiscoveredOut):
             market_id = out.info.market_id
             event = MarketDiscovered(
-                ts=clock.now(),
+                ts=now,
                 source=Component.DISCOVERY,
                 causation_id=last_ids.get(market_id),
                 payload=MarketDiscoveredPayload(market=out.info, raw=out.raw),
@@ -66,7 +66,7 @@ def build_events(
         else:
             market_id = out.market_id
             event = MarketLifecycleChanged(
-                ts=clock.now(),
+                ts=now,
                 source=Component.DISCOVERY,
                 causation_id=last_ids.get(market_id),
                 payload=_lifecycle_payload(out, obs),

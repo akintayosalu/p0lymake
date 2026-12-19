@@ -349,6 +349,16 @@ def test_s5_c4_first_half_spreads_is_excluded_by_default() -> None:
     assert rejected.market_id == market["id"]
 
 
+def test_extract_seen_ids_lists_mapped_and_rejected_markets_once() -> None:
+    """TR14: the service reads listed ids from here instead of re-walking the listing."""
+    event, market = _nfl_moneyline()
+    _, excluded = _find(_events("events_nfl_p1.json"), "first_half_spreads")
+    items = [{**event, "markets": [market, excluded, market]}, {"markets": "not a list"}]
+    result = extract_observations(items, league=NFL, cfg=CFG)
+    assert len(result.observations) == 1
+    assert result.seen_ids == frozenset({market["id"], excluded["id"]})
+
+
 def test_s5_c4_player_prop_is_excluded_by_default() -> None:
     event, market = _find(_events("events_nfl_p1.json"), "passing_touchdowns")
     assert _rejected(market, event).reason == "market_type_excluded"

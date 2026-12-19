@@ -44,7 +44,6 @@ __all__ = [
     "SUSPENDED",
     "TIME_WINDOW",
     "WARN_IDENTITY_CONFLICT",
-    "WARN_UNPARSEABLE_KICKOFF",
     "StepOutput",
     "StepResult",
     "step",
@@ -67,7 +66,6 @@ STALE_UNOBSERVED: typing.Final = "stale_unobserved"
 REOPENED: typing.Final = "reopened"
 """A tracked market with ``closed_since`` set is seen not closed (plan 2.4 "Exceptions")."""
 
-WARN_UNPARSEABLE_KICKOFF: typing.Final = "unparseable_kickoff"
 WARN_IDENTITY_CONFLICT: typing.Final = "identity_conflict"
 
 _S = LifecycleState
@@ -163,7 +161,6 @@ def _stale_resolve(track: Track) -> StepResult:
         kickoff=track.game_start_at,
         kickoff_changed=False,
         from_observation=False,
-        warnings=(),
     )
     return ctx.resolve(kind=ResolutionKind.UNKNOWN, reason=STALE_UNOBSERVED, clock_only=True)
 
@@ -220,16 +217,11 @@ def _step_tracked(
     if obs is not None and _token_ids(obs) != tuple(o.token_id for o in track.info.outcomes):
         return StepResult(track=track, warnings=(WARN_IDENTITY_CONFLICT,))
 
-    warnings: list[str] = []
-
-    # Kickoff (compared by instant). Absence and unparseable values never clear it (R10).
+    # Kickoff (compared by instant). Absence and unparseable values never clear it (R10);
+    # the mapper already counted an unparseable one.
     kickoff = track.game_start_at
-    if obs is not None:
-        if obs.kickoff_unparseable and obs.info.game_start_at is None:
-            if track.game_start_at is not None:
-                warnings.append(WARN_UNPARSEABLE_KICKOFF)
-        else:
-            kickoff = obs.info.game_start_at
+    if obs is not None and not (obs.kickoff_unparseable and obs.info.game_start_at is None):
+        kickoff = obs.info.game_start_at
     kickoff_changed = kickoff != track.game_start_at
     if not kickoff_changed:
         kickoff = track.game_start_at  # keep the stored value (same instant)
@@ -247,7 +239,6 @@ def _step_tracked(
         kickoff=kickoff,
         kickoff_changed=kickoff_changed,
         from_observation=obs is not None,
-        warnings=tuple(warnings),
     )
 
     if isinstance(resolution, Final):
@@ -311,7 +302,7 @@ def _step_tracked(
     else:
         reason = None
     if reason is None:
-        return StepResult(track=track, warnings=ctx.warnings)
+        return StepResult(track=track)
     return ctx.emit(
         to_state=target,
         reason=reason,
@@ -351,7 +342,6 @@ class _Ctx:
     kickoff: datetime | None
     kickoff_changed: bool
     from_observation: bool
-    warnings: tuple[str, ...]
 
     def _kickoff_fields(self) -> tuple[datetime | None, datetime | None]:
         if self.kickoff_changed:
@@ -386,7 +376,7 @@ class _Ctx:
         new_track = _updated(
             track, state=_S.RESOLVED, game_start_at=self.kickoff, accepting_orders=False
         )
-        return StepResult(track=new_track, outputs=(out,), warnings=self.warnings)
+        return StepResult(track=new_track, outputs=(out,))
 
     def emit(
         self,
@@ -422,4 +412,4 @@ class _Ctx:
             accepting_orders=accepting,
             closed_since=closed_since,
         )
-        return StepResult(track=new_track, outputs=(out,), warnings=self.warnings)
+        return StepResult(track=new_track, outputs=(out,))

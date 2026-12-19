@@ -10,44 +10,31 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from pydantic import BaseModel, ConfigDict
-
 from polymake.discovery.lifecycle import CLOSED_PENDING_RESOLUTION, REOPENED
 from polymake.discovery.model import DiscoveryState, Track
 from polymake.events.base import EventBase
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
 from polymake.events.primitives import LifecycleState
 
-__all__ = ["RehydrateReport", "rehydrate"]
+__all__ = ["rehydrate"]
 
 
-class RehydrateReport(BaseModel):
-    """What the fold saw besides the resulting state."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    orphans: int = 0
-    """Lifecycle events whose market had no earlier ``market.discovered`` in the input."""
-
-
-def rehydrate(events: Iterable[EventBase]) -> tuple[DiscoveryState, RehydrateReport]:
+def rehydrate(events: Iterable[EventBase]) -> DiscoveryState:
     """Fold ``market.discovered`` / ``market.lifecycle_changed`` events into state.
 
     Other event types are skipped. A lifecycle event for a market not yet seen in a
-    ``market.discovered`` event is counted in ``RehydrateReport.orphans`` and ignored.
+    ``market.discovered`` event (an orphan) is ignored.
     """
     tracks: dict[str, Track] = {}
-    orphans = 0
     for event in events:
         if isinstance(event, MarketDiscovered):
             tracks[event.payload.market.market_id] = _apply_discovered(event)
         elif isinstance(event, MarketLifecycleChanged):
             track = tracks.get(event.payload.market_id)
             if track is None:
-                orphans += 1
                 continue
             tracks[event.payload.market_id] = _apply_lifecycle(track, event)
-    return DiscoveryState(tracks=tracks), RehydrateReport(orphans=orphans)
+    return DiscoveryState(tracks=tracks)
 
 
 def _apply_discovered(event: MarketDiscovered) -> Track:

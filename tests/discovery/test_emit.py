@@ -1,6 +1,6 @@
 """S9: discovery event builder (plan docs/plans/phase1-discovery.md, step S9).
 
-``build_events(outputs, *, track_before, obs, clock)`` is pure apart from the clock.
+``build_events(outputs, *, track_before, obs, now)`` is pure; every event gets ``ts=now``.
 Inputs are built directly (``DiscoveredOut`` / ``TransitionOut``); no S8 code is used.
 """
 
@@ -11,7 +11,6 @@ from uuid import UUID
 
 import pytest
 
-from polymake.contracts.clock import Clock
 from polymake.discovery.emit import build_events
 from polymake.discovery.model import (
     DiscoveredOut,
@@ -28,7 +27,7 @@ from polymake.events.market import (
     OutcomeToken,
 )
 from polymake.events.primitives import Component, LifecycleState, ResolutionKind, Sport
-from tests.conftest import T0, FixedClock, StepClock
+from tests.conftest import T0
 
 KICKOFF = T0 + timedelta(hours=24)
 RAW = '{"id":"m1","question":"Arsenal vs Chelsea?"}'
@@ -115,37 +114,33 @@ def _lifecycle(e: EventBase) -> MarketLifecycleChanged:
 
 
 def _build_first_seen(
-    *, track_before: Track | None = None, clock: Clock | None = None
+    *, track_before: Track | None = None, now: datetime = T0
 ) -> tuple[EventBase, ...]:
     return build_events(
         _first_seen_outputs(),
         track_before=track_before,
         obs=_obs(),
-        clock=clock if clock is not None else StepClock(T0),
+        now=now,
     )
 
 
 # --- criterion 1 ---------------------------------------------------------------------
 
 
-def test_first_seen_outputs_give_discovered_then_two_lifecycle_events_with_stepped_ts() -> None:
+def test_first_seen_outputs_give_discovered_then_two_lifecycle_events_sharing_now() -> None:
     events = _build_first_seen()
     assert [type(e) for e in events] == [
         MarketDiscovered,
         MarketLifecycleChanged,
         MarketLifecycleChanged,
     ]
-    assert [e.ts for e in events] == [
-        T0,
-        T0 + timedelta(microseconds=1),
-        T0 + timedelta(microseconds=2),
-    ]
+    assert [e.ts for e in events] == [T0, T0, T0]
     assert all(e.source is Component.DISCOVERY for e in events)
 
 
-def test_ts_comes_from_the_injected_clock_and_is_utc_aware() -> None:
+def test_ts_is_the_given_now_and_is_utc_aware() -> None:
     other = datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC)
-    events = _build_first_seen(clock=FixedClock(other))
+    events = _build_first_seen(now=other)
     assert [e.ts for e in events] == [other, other, other]
     assert all(e.ts.utcoffset() == timedelta(0) for e in events)
 
@@ -175,7 +170,7 @@ def test_resolution_fields_are_carried_into_the_payload() -> None:
         winning_token_id="tokA",
         winning_outcome="Arsenal",
     )
-    (event,) = build_events((out,), track_before=_track(U), obs=_obs(), clock=StepClock(T0))
+    (event,) = build_events((out,), track_before=_track(U), obs=_obs(), now=T0)
     payload = _lifecycle(event).payload
     assert payload.to_state is LifecycleState.RESOLVED
     assert payload.resolution_kind is ResolutionKind.NORMAL
@@ -184,10 +179,8 @@ def test_resolution_fields_are_carried_into_the_payload() -> None:
     assert payload.accepting_orders is False
 
 
-def test_no_outputs_give_no_events_and_do_not_read_the_clock() -> None:
-    clock = StepClock(T0)
-    assert build_events((), track_before=None, obs=_obs(), clock=clock) == ()
-    assert clock.now() == T0
+def test_no_outputs_give_no_events() -> None:
+    assert build_events((), track_before=None, obs=_obs(), now=T0) == ()
 
 
 # --- criterion 2 ---------------------------------------------------------------------
@@ -235,7 +228,7 @@ def test_clock_driven_transition_has_raw_none() -> None:
         reason="kickoff_time",
         from_observation=False,
     )
-    (event,) = build_events((out,), track_before=_track(U), obs=None, clock=StepClock(T0))
+    (event,) = build_events((out,), track_before=_track(U), obs=None, now=T0)
     assert _lifecycle(event).payload.raw is None
 
 
@@ -246,7 +239,7 @@ def test_clock_driven_transition_ignores_an_obs_when_not_from_observation() -> N
         reason="kickoff_time",
         from_observation=False,
     )
-    (event,) = build_events((out,), track_before=_track(U), obs=_obs(), clock=StepClock(T0))
+    (event,) = build_events((out,), track_before=_track(U), obs=_obs(), now=T0)
     assert _lifecycle(event).payload.raw is None
 
 
@@ -272,9 +265,7 @@ def test_mixed_batch_raw_follows_each_outputs_from_observation_flag() -> None:
             from_observation=False,
         ),
     )
-    obs_event, clock_event = build_events(
-        outs, track_before=_track(U), obs=_obs(), clock=StepClock(T0)
-    )
+    obs_event, clock_event = build_events(outs, track_before=_track(U), obs=_obs(), now=T0)
     assert _lifecycle(obs_event).payload.raw == RAW
     assert _lifecycle(clock_event).payload.raw is None
 
@@ -295,7 +286,7 @@ def test_kickoff_unknown_transition_round_trips() -> None:
         previous_game_start_at=KICKOFF,
         new_game_start_at=None,
     )
-    (event,) = build_events((out,), track_before=_track(U), obs=_obs(), clock=StepClock(T0))
+    (event,) = build_events((out,), track_before=_track(U), obs=_obs(), now=T0)
     assert parse_event(dump_event(event)) == event
 
 
@@ -314,7 +305,7 @@ def test_identical_inputs_give_distinct_event_ids() -> None:
 
 
 def _build_one(out: TransitionOut) -> tuple[EventBase, ...]:
-    return build_events((out,), track_before=_track(U), obs=_obs(), clock=StepClock(T0))
+    return build_events((out,), track_before=_track(U), obs=_obs(), now=T0)
 
 
 def test_l1_none_from_state_with_non_discovered_target_raises() -> None:
@@ -384,7 +375,7 @@ def test_a_rule_breaking_output_in_a_batch_raises_rather_than_dropping_it() -> N
         _tr(from_state=None, to_state=LifecycleState.WATCHING),
     )
     with pytest.raises(ValueError, match="L1"):
-        build_events(outs, track_before=None, obs=_obs(), clock=StepClock(T0))
+        build_events(outs, track_before=None, obs=_obs(), now=T0)
 
 
 def test_observation_driven_transition_without_an_obs_raises() -> None:
@@ -396,4 +387,4 @@ def test_observation_driven_transition_without_an_obs_raises() -> None:
         from_observation=True,
     )
     with pytest.raises(ValueError):
-        build_events((out,), track_before=_track(U), obs=None, clock=StepClock(T0))
+        build_events((out,), track_before=_track(U), obs=None, now=T0)

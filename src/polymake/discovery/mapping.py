@@ -54,6 +54,8 @@ class ExtractResult:
     """E.g. ``"unparseable_kickoff"``."""
     type_excluded_ids: frozenset[str] = frozenset()
     """Ids of the markets rejected as ``market_type_excluded`` (OD18b)."""
+    seen_ids: frozenset[str] = frozenset()
+    """Every market id in the input, whether mapped or rejected."""
 
 
 def gamma_id_str(value: object) -> str | None:
@@ -268,4 +270,5 @@ def extract_observations(
         rejected=rejected,
         warnings=warnings,
         type_excluded_ids=frozenset(type_excluded),
+        seen_ids=frozenset(seen),
     )

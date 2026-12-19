@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from polymake.discovery.config import DiscoveryConfig, LeagueConfig
+from polymake.discovery.config import LISTING_END_SLACK, DiscoveryConfig, LeagueConfig
 from polymake.events.primitives import Sport
 
 H = timedelta(hours=1)
@@ -42,7 +42,6 @@ def test_defaults_table() -> None:
     assert c.resolution_timeout == 24 * H
     assert c.stale_after == 24 * H
     assert c.rehydrate_lookback == 30 * D
-    assert c.listing_end_slack == D
     assert c.versions == ("v1", "v2")
     assert c.page_limit == 50
     assert c.max_pages == 20
@@ -171,11 +170,11 @@ def test_resolution_timeout_must_be_positive(value: str) -> None:
     _bad(resolution_timeout=value)
 
 
-def test_listing_end_slack_non_negative() -> None:
-    _bad(listing_end_slack="-PT1H")
-    assert DiscoveryConfig.model_validate({"listing_end_slack": "PT0S"}).listing_end_slack == (
-        timedelta(0)
-    )
+def test_listing_end_slack_is_no_longer_a_setting() -> None:
+    """TR18: it is the constant ``LISTING_END_SLACK``; a config naming it is refused."""
+    assert timedelta(days=1) == LISTING_END_SLACK
+    with pytest.raises(ValidationError, match="listing_end_slack"):
+        DiscoveryConfig.model_validate({"listing_end_slack": "P1D"})
 
 
 @pytest.mark.parametrize("value", [0, -1.0, float("inf")])
