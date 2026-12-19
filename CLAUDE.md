@@ -51,3 +51,7 @@ Feature work goes: **planner → (operator approves plan) → tester → impleme
 
 ## Code style
 Python 3.11+, asyncio, strict pyright, pydantic v2 models for events and config, `ruff` defaults. Prefer small pure functions; keep I/O at the edges so logic is unit-testable. Use `Decimal` for prices and sizes, not float. Use UTC-aware datetimes everywhere.
+
+Docstrings are short (operator, 2026-12-19). A module docstring holds the purpose, the invariants the code can't show, and one plan link. A function gets a docstring only when its name and types don't say what it does. Plan text, acceptance criteria and decision-id lists go in `docs/plans/`, not in source.
+
+Tests are lean and behaviour-level. Use a few tests per behaviour and parametrised tables. Don't write tests that check removed names, docstring or runbook wording, or pydantic field shapes.
