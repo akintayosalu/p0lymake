@@ -8,7 +8,7 @@ from typing import Any, get_args, get_type_hints
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from polymake.discovery.model import (
     DiscoveredOut,
@@ -22,7 +22,7 @@ from polymake.discovery.model import (
     Track,
     TransitionOut,
 )
-from polymake.events.market import LifecyclePayload, MarketInfo, OutcomeToken
+from polymake.events.market import MarketInfo, OutcomeToken
 from polymake.events.primitives import LifecycleState, ResolutionKind, Sport
 
 T0 = datetime(2026, 12, 1, 18, 0, tzinfo=UTC)
@@ -176,12 +176,6 @@ def test_transition_out_builds() -> None:
     assert out.accepting_orders is None
 
 
-def test_transition_out_fields_are_lifecycle_payload_minus_raw_plus_flag() -> None:
-    assert set(TransitionOut.model_fields) == (set(LifecyclePayload.model_fields) - {"raw"}) | {
-        "from_observation"
-    }
-
-
 def test_transition_out_requires_from_observation() -> None:
     with pytest.raises(ValidationError):
         TransitionOut.model_validate(
@@ -201,39 +195,3 @@ def test_transition_out_rejects_naive_datetime() -> None:
                 "from_observation": True,
             }
         )
-
-
-_MODELS: list[tuple[type[BaseModel], dict[str, Any]]] = [
-    (LeagueRef, {"code": "epl", "sport": Sport.SOCCER, "tag_id": 1}),
-    (MarketObservation, _obs()),
-    (Rejected, {"market_id": None, "reason": "unparseable"}),
-    (
-        Final,
-        {"kind": ResolutionKind.UNKNOWN, "winning_token_id": None, "winning_outcome": None},
-    ),
-    (Pending, {}),
-    (NotClosed, {}),
-    (Track, _track()),
-    (DiscoveryState, {"tracks": {}}),
-    (DiscoveredOut, {"info": _info(), "raw": "{}"}),
-    (
-        TransitionOut,
-        {
-            "market_id": "m1",
-            "condition_id": "0xc",
-            "to_state": LifecycleState.WATCHING,
-            "from_observation": True,
-        },
-    ),
-]
-
-
-@pytest.mark.parametrize(("cls", "data"), _MODELS, ids=[c.__name__ for c, _ in _MODELS])
-def test_frozen_and_extra_forbidden(cls: type[BaseModel], data: dict[str, Any]) -> None:
-    obj = cls.model_validate(data)
-    field = next(iter(cls.model_fields), None)
-    if field is not None:
-        with pytest.raises(ValidationError):
-            setattr(obj, field, getattr(obj, field))
-    with pytest.raises(ValidationError):
-        cls.model_validate({**data, "surprise": 1})

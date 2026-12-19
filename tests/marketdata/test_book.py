@@ -6,7 +6,6 @@ The drift machinery and the legacy level-change input were deleted in M5b (BS20)
 
 from __future__ import annotations
 
-import ast
 import json
 from collections.abc import Iterator, Sequence
 from decimal import Decimal
@@ -18,7 +17,6 @@ from pydantic import ValidationError
 
 from polymake.events import Side
 from polymake.events.book import PriceLevel, SideLevel
-from polymake.marketdata import book as book_module
 from polymake.marketdata.book import TokenBook, diff_levels
 
 D = Decimal
@@ -308,30 +306,6 @@ def test_token_books_are_independent() -> None:
     assert a.best_bid() == D("0.3")
 
 
-def test_book_module_imports_no_io_or_other_components() -> None:
-    tree = ast.parse(Path(str(book_module.__file__)).read_text())
-    names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names.update(a.name for a in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            names.add(node.module)
-    banned = (
-        "asyncio",
-        "socket",
-        "ssl",
-        "time",
-        "httpx",
-        "websockets",
-        "aiohttp",
-        "requests",
-        "os",
-    )
-    for n in names:
-        assert n.split(".")[0] not in banned, n
-        assert not n.startswith(("polymake.bus", "polymake.execution", "polymake.discovery")), n
-
-
 def test_snapshot_input_not_aliased() -> None:
     bids = lv(("0.1", "1"))
     b = TokenBook()
@@ -361,32 +335,3 @@ def test_snapshot_drops_zero_size_levels() -> None:
     assert b.best_bid() == D("0.4")
     assert b.best_ask() is None
     assert b.levels() == (((D("0.4"), D("1")),), ())
-
-
-# --- M5b deletions (BS20, acceptance criterion 13) ----------------------------------------
-
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        "DriftB" + "ackstop",
-        "check",
-        "Match",
-        "Mismatch",
-        "Crossed",
-        "Level" + "Change",
-        "_reported",
-        "_is_crossed",
-    ],
-)
-def test_deleted_names_are_gone(name: str) -> None:
-    assert not hasattr(book_module, name)
-    tree = ast.parse(Path(str(book_module.__file__)).read_text())
-    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
-    used |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
-    assert name not in used
-
-
-def test_book_all_has_no_drift_names() -> None:
-    gone = {"DriftB" + "ackstop", "check", "Match", "Mismatch", "Crossed"}
-    assert not gone & set(book_module.__all__)

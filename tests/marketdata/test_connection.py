@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import itertools
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
@@ -1075,10 +1074,3 @@ async def test_m6_single_token_resync_reply_clears_awaiting(shape: str) -> None:
         await r.vt.advance(1)
         await r.until(lambda: not r.core.is_awaiting(HEAT))
         assert backpressure_tokens(r.events) == [HEAT]
-
-
-def test_m6_reader_has_no_queue_clear() -> None:
-    """S11 criterion 8 (queue clear on overflow) is deleted."""
-    src = inspect.getsource(ShardConnection._read)  # pyright: ignore[reportPrivateUsage]
-    assert "clear(" not in src
-    assert "_queue.clear" not in src

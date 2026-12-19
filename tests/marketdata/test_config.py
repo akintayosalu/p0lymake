@@ -9,11 +9,9 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-import polymake.marketdata.config as config_module
 from polymake.marketdata.config import MarketDataConfig
 
 S = timedelta(seconds=1)
-_RAW_RETENTION_KEY = "retain_raw" + "_book_events"  # joined: E2 guard bans the literal
 
 
 def _bad(**kw: Any) -> None:
@@ -43,38 +41,6 @@ def test_m1_criterion_1_new_defaults() -> None:
     assert isinstance(c.band_width, Decimal)
     assert c.snapshot_record_interval == timedelta(minutes=10)
     assert c.both_books == "neg_risk"
-
-
-def test_criterion_1_exact_field_set_has_no_removed_or_fixed_behaviour_fields() -> None:
-    fields = set(MarketDataConfig.model_fields)
-    assert fields == {
-        "ping_interval",
-        "pong_timeout",
-        "backoff_initial",
-        "backoff_max",
-        "max_tokens_per_connection",
-        "max_connections",
-        "max_tokens_per_frame",
-        "max_frame_bytes",
-        "snapshot_timeout",
-        "max_snapshot_retries",
-        "inbound_queue_max",
-        "market_types",
-        "band_width",
-        "snapshot_record_interval",
-        "both_books",
-    }
-    for removed in (
-        "custom_feature_enabled",
-        "subscribe_states",
-        "periodic_resync_interval",
-        "drift_mismatch_deltas",
-        "drift_mismatch_window",
-        "drift_b" + "ackstop",
-        "min_resyn" + "c_interval",
-        "record_r" + "aw_frames",
-    ):
-        assert removed not in fields
 
 
 def test_criterion_1_unknown_field_rejected() -> None:
@@ -135,13 +101,6 @@ def test_criterion_5_snapshot_timeout_below_31s_rejected() -> None:
     assert MarketDataConfig.model_validate({"snapshot_timeout": "PT31S"}).snapshot_timeout == 31 * S
 
 
-def test_m5b_drift_settings_are_gone() -> None:
-    for name in ("drift_b" + "ackstop", "min_resyn" + "c_interval"):
-        assert name not in MarketDataConfig.model_fields
-        _bad(**{name: "PT1S"})
-        _bad(**{name: "PT0S"})
-
-
 @pytest.mark.parametrize("value", [list[str](), frozenset[str]()])
 def test_m1_criterion_3_empty_market_types_rejected(value: Any) -> None:
     _bad(market_types=value)
@@ -197,34 +156,6 @@ def test_criterion_8_model_validate_plain_dict_with_iso_durations() -> None:
     assert c.pong_timeout == 20 * S
 
 
-def test_m2_criterion_5_scope_and_per_market_token_choice_are_gone() -> None:
-    assert "scope" not in MarketDataConfig.model_fields
-    assert "tokens_p" + "er_market" not in MarketDataConfig.model_fields
-    _bad(scope={})
-    _bad(**{"tokens_per_" + "market": "first"})
-    _bad(scope={"top_n_p" + "er_game": 2})
-    assert not hasattr(config_module, "Scope" + "Config")
-    assert "Scope" + "Config" not in config_module.__all__
-
-
-def test_criterion_8_models_are_frozen() -> None:
-    c = MarketDataConfig()
-    with pytest.raises(ValidationError):
-        setattr(c, "ping_interval", 5 * S)  # noqa: B010
-
-
 def test_criterion_8_defaults_round_trip_through_json() -> None:
     c = MarketDataConfig()
     assert MarketDataConfig.model_validate_json(c.model_dump_json()) == c
-
-
-def test_md9_no_raw_retention_field_in_marketdata_config() -> None:
-    # MD9 is a runbook note (S13); the raw-retention setting is not market data's.
-    assert _RAW_RETENTION_KEY not in MarketDataConfig.model_fields
-
-
-def test_module_docstring_has_no_md9_sentence() -> None:
-    import polymake.marketdata.config as cfg_mod
-
-    assert _RAW_RETENTION_KEY not in (cfg_mod.__doc__ or "")
-    assert "MD9" not in (cfg_mod.__doc__ or "")

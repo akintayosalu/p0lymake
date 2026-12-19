@@ -202,58 +202,9 @@ def test_written_stats_fields() -> None:
     ]
 
 
-def test_event_store_docstring_states_band_routing() -> None:
-    doc = " ".join((EventStore.__doc__ or "").split())
-    lowered = doc.lower()
-    assert "same transaction" in lowered
-    assert "book table" in lowered
-    assert "`0`" in doc or "``0``" in doc
-    assert "ValueError" in doc
-    assert "replay" in doc
-    assert "refus" in lowered
-    assert "band" in lowered
-    assert "StoreFormatError" in doc
-    assert "unchanged" in lowered
-
-
-def _doc(obj: object) -> str:
-    return " ".join((getattr(obj, "__doc__", None) or "").split())
-
-
-def test_replay_docstring_states_band_never_replayed() -> None:
-    doc = _doc(EventStore.replay).lower()
-    assert "never" in doc
-    assert "band" in doc
-
-
-def test_append_docstring_states_band_dedup() -> None:
-    doc = _doc(EventStore.append)
-    assert "book key" in doc
-    assert "book_duplicates" in doc
-    assert "duplicate_conflicts" in doc
-
-
 def test_written_stats_record_bytes_is_required() -> None:
     kwargs: dict[str, Any] = {"events": 1, "body_chars": 2}
     with pytest.raises(TypeError):
         WrittenStats(**kwargs)
     ok = WrittenStats(events=1, body_chars=2, record_bytes=3)
     assert ok.level_rows == 0
-
-
-def test_written_stats_docstring_semantics() -> None:
-    doc = _doc(WrittenStats)
-    assert "every row" in doc
-    assert "book_event" in doc
-    assert "book_level" in doc
-    assert "body_chars" in doc
-    assert "0 for band" in doc
-    assert "level_rows" in doc
-
-
-def test_delete_book_before_docstring() -> None:
-    doc = _doc(BookStore.delete_book_before)
-    assert "naive" in doc
-    assert "ValueError" in doc
-    assert "book_event" in doc
-    assert "max_rows_per_step" in doc

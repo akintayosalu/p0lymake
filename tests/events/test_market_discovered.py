@@ -84,16 +84,6 @@ def test_type_default() -> None:
     assert _build().type == "market.discovered"
 
 
-def test_payload_is_frozen_and_forbids_extra() -> None:
-    data = _data()
-    data["payload"]["bogus"] = 1
-    with pytest.raises(ValidationError):
-        MarketDiscovered.model_validate(data)
-    e = _build()
-    with pytest.raises(ValidationError):
-        e.payload.raw = "x"  # type: ignore[misc]  # pyright: ignore[reportAttributeAccessIssue]
-
-
 def test_liquidity_str_validates_and_float_rejected() -> None:
     assert _build(liquidity="1500.25").payload.market.liquidity == Decimal("1500.25")
     with pytest.raises(ValidationError):

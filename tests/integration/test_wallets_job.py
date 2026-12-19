@@ -28,7 +28,6 @@ import httpx
 import pytest
 
 from polymake.events import (
-    DEFAULT_LEAGUE_CODES,
     Component,
     EventBase,
     MarketDiscovered,
@@ -661,9 +660,3 @@ def test_full_sends_no_start_and_backfills_after_widening(tmp_path: Path) -> Non
     closed = api.closed()
     assert len(closed) == 6 and all("start" not in r for r in closed)
     assert "next-ceo-of-nvidia" in _slugs(events(tmp_path))
-
-
-def test_committed_config_documents_store_leagues() -> None:
-    text = (REPO / "config" / "wallets.toml").read_text()
-    assert "store_leagues" in text and '"*"' in text and "--full" in text
-    assert load_config(REPO / "config" / "wallets.toml").store_leagues == DEFAULT_LEAGUE_CODES

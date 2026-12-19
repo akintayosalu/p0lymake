@@ -16,7 +16,6 @@ for ``advance``. ``FakeBus`` (tests/marketdata/fake_bus.py) records publishes.
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import contextlib
 import json
@@ -25,8 +24,7 @@ import re
 from collections import Counter
 from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass, field
-from datetime import timedelta
-from pathlib import Path
+from datetime import datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
 
@@ -48,6 +46,7 @@ from polymake.events import (
 from polymake.events.book import BandDelta, BandSnapshot
 from polymake.marketdata.config import MarketDataConfig
 from polymake.marketdata.service import MarketDataService
+from polymake.marketdata.stats import MarketDataStats
 from polymake.marketdata.universe import Universe, rehydrate_universe
 
 from ..conftest import FixedClock, t
@@ -67,7 +66,6 @@ from .ws_helpers import CAVS, HEAT, recv_data
 
 RUN_ID = UUID(int=13)
 K = FeedStatusKind
-SRC = Path(__file__).resolve().parents[2] / "src" / "polymake" / "marketdata" / "service.py"
 OPEN: list[Step] = [AwaitSend(lambda s: s != "PING")]
 """A script that waits for the opening frame, then stays silent."""
 
@@ -422,24 +420,6 @@ async def test_c11_hourly_rate_log_matches_stats_and_published_events(
 # --- 12 -----------------------------------------------------------------------------------
 
 
-def test_c12_service_imports_no_other_component() -> None:
-    assert SRC.is_file()
-    mods: list[str] = []
-    for node in ast.walk(ast.parse(SRC.read_text())):
-        if isinstance(node, ast.Import):
-            mods += [a.name for a in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            mods += [node.module or "", *(f"{node.module}.{a.name}" for a in node.names)]
-    bad = ("polymake.discovery", "polymake.store", "polymake.bus", "polymake.execution")
-    assert [x for x in mods if any(x == b or x.startswith(b + ".") for b in bad)] == []
-
-
-def test_service_source_has_no_drift_counter() -> None:
-    text = SRC.read_text()
-    assert "bbo_mi" + "smatch" not in text
-    assert "crossed_total" not in text
-
-
 # --- 13 -----------------------------------------------------------------------------------
 
 
@@ -673,12 +653,6 @@ async def test_c15_universe_reader_drains_while_own_publishes_are_blocked() -> N
         bus.gate.set()
         with contextlib.suppress(BusClosedError):
             await asyncio.wait_for(svc.stop(), 2)
-
-
-def test_m2_criterion_7_service_source_has_no_sticky_or_ranking() -> None:
-    src = SRC.read_text()
-    assert "sticky" not in src.lower()
-    assert "top_n" not in src
 
 
 # --- M7: records_book / neg_risk_of / run id wiring, rate line, docstring ---------------------
@@ -957,8 +931,6 @@ async def test_m7_c3_rate_line_has_the_band_overflow_and_mirror_counters(
             assert word in tail, (word, text)
 
 
-def test_m7_c4_service_source_has_no_md9_note_or_raw_retention_key() -> None:
-    text = SRC.read_text()
-    assert "MD9" not in text.replace("MD9b", "")  # MD9b (the rate log) stays
-    assert _RAW_KEY not in text
-    assert "Runbook note" not in text
+def test_stats_reject_a_naive_start_time() -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        MarketDataStats(started_at=datetime(2026, 12, 1))  # noqa: DTZ001

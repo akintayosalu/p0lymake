@@ -99,7 +99,13 @@ So most of the code is used. What production skips is mostly error handling, and
 - **P12: all small carry-overs, done now.** TR19 and TR20 are in PR #92; TR8, TR9, TR11, TR14, TR16 and TR18 are in progress.
 - **P9 c: no docstring diet for existing code.** The short-docstring rule is in CLAUDE.md's Code style section and applies to new code from Phase 3 on.
 - **P10 c: scaffolding only (T1, about −1,000 test lines).** Delete the tests that check removed names, runbook wording, docstring text or field shapes. There is no suite rebuild (T2), and the lean-test rule is in CLAUDE.md. T1 runs after the discovery and market-data trim batches merge, because it touches the same test files.
-- P13 applies only to T1, which runs alone. P14 (disk) is an ops decision and is still open.
+- P13 applies only to T1, which runs alone.
+- **P14 (disk): the operator will get a bigger drive later.** No retention change now.
+- **T1 done (2026-12-19):**
+  - Removed: 4 whole files (`test_removed_names.py`, `test_runbook.py`, `marketdata/test_imports.py`, which duplicated `test_architecture.py`, and `marketdata/test_stats.py`) and about 75 tests across 30 files.
+  - About 1,000 test lines gone; the suite went from 6,400 to 6,171 tests.
+  - Coverage of `src/` is unchanged at 97%, and no module is below its T0 baseline. One test was added back, for the timezone check in `MarketDataStats`.
+  - **The trim is complete.**
 
 
 | # | Pick | Options | Lean |
