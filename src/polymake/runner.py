@@ -796,7 +796,7 @@ class _Session:
         replay = self.store.replay(start=since, types=[MarketDiscovered, MarketLifecycleChanged])
         past = [se.event async for se in replay]
         state = rehydrate(past)
-        universe, _ = rehydrate_universe(past)
+        universe = rehydrate_universe(past)
         counts = (len(state.tracks), len(universe.markets), len(past))
         _log.info("rehydrate: discovery=%d marketdata=%d (events=%d)", *counts)
         _log.info("startup: feed subscription %s", _FEED_SUBSCRIPTION)

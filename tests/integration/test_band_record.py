@@ -267,8 +267,8 @@ async def play(
         stats = r.svc.stats
         events_by_type = dict(stats.events_by_type)
         resyncs = dict(stats.resyncs_by_reason)
-        mirror_ok = sum(stats.mirror_ok.values())
-        mirror_violation = sum(stats.mirror_violation.values())
+        mirror_ok = sum(c["ok"] for c in stats.mirror.values())
+        mirror_violation = sum(c["violation"] for c in stats.mirror.values())
         sent = list(r.transport.conns[0].sent)
         health = {"book_mismatch_at_seq": stats.book_mismatch_at_seq}
         dropped = dict(stats.dropped_by_reason)
@@ -631,7 +631,7 @@ def restart(tmp_path_factory: pytest.TempPathFactory) -> tuple[Result, Run]:
             ]
         finally:
             await store.close()
-        universe, _ = rehydrate_universe(past)
+        universe = rehydrate_universe(past)
         second = await play(
             path, frames, run_id=RUN2, start=t(1000), announce=False, universe=universe
         )
@@ -707,7 +707,7 @@ async def restart_same_start(path: Path) -> tuple[Result, Run]:
         ]
     finally:
         await store.close()
-    universe, _ = rehydrate_universe(past)
+    universe = rehydrate_universe(past)
     second = await play(path, frames, run_id=RUN2, start=T0, announce=False, universe=universe)
     replayed, spurs, cavs = await read_all(path)
     return Result(second, replayed, spurs, cavs), first

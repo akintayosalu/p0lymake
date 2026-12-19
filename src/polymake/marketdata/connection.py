@@ -59,7 +59,13 @@ from polymake.contracts.bus import BusClosedError
 from polymake.contracts.clock import Clock
 from polymake.events import FeedReason
 from polymake.events.base import EventBase
-from polymake.marketdata.config import MarketDataConfig
+from polymake.marketdata.config import (
+    BACKOFF_JITTER,
+    BACKOFF_MULTIPLIER,
+    BACKOFF_RESET_AFTER,
+    WS_URL,
+    MarketDataConfig,
+)
 from polymake.marketdata.frames import FrameScan, frame_book_assets, parse_frame
 from polymake.marketdata.session import Actions, SessionCore
 from polymake.marketdata.stats import MarketDataStats
@@ -226,7 +232,7 @@ class ShardConnection:
                     await self._close()
                 if end.fatal:
                     return
-                if self._clock.now() - started >= self._cfg.backoff_reset_after:
+                if self._clock.now() - started >= BACKOFF_RESET_AFTER:
                     self._k = 0
                 await self._backoff()
         except BusClosedError:
@@ -236,7 +242,7 @@ class ShardConnection:
         """Connect, backing off after each failure."""
         while True:
             try:
-                conn = await self._transport.connect(self._cfg.ws_url)
+                conn = await self._transport.connect(WS_URL)
             except Exception as exc:
                 _log.warning("shard %d: connect failed: %r", self.shard_id, exc)
                 await self._backoff()
@@ -250,10 +256,10 @@ class ShardConnection:
     async def _backoff(self) -> None:
         cfg = self._cfg
         cap = _seconds(cfg.backoff_max)
-        base = _seconds(cfg.backoff_initial) * cfg.backoff_multiplier**self._k
+        base = _seconds(cfg.backoff_initial) * BACKOFF_MULTIPLIER**self._k
         if base < cap:
             self._k += 1
-        jitter = 1 + cfg.backoff_jitter * (2 * Decimal(self._rng()) - 1)
+        jitter = 1 + BACKOFF_JITTER * (2 * Decimal(self._rng()) - 1)
         await self._sleep(float(min(cap, base) * jitter))
 
     async def _session(self, conn: WsConnection, conn_id: str) -> _End:

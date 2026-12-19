@@ -17,11 +17,15 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from polymake.events.primitives import ExactDecimal, MicroPrice
+from polymake.events.primitives import MicroPrice
 
 __all__ = [
+    "BACKOFF_JITTER",
+    "BACKOFF_MULTIPLIER",
+    "BACKOFF_RESET_AFTER",
     "MIN_PING_INTERVAL",
     "MIN_SNAPSHOT_TIMEOUT",
+    "WS_URL",
     "MarketDataConfig",
 ]
 
@@ -33,25 +37,24 @@ MIN_PING_INTERVAL = timedelta(seconds=1)
 MIN_SNAPSHOT_TIMEOUT = timedelta(seconds=31)
 """Must exceed W-FIRSTBOOK's observed 30.2 s maximum (S3 criterion 5)."""
 
+# Fixed reconnect settings (no config ever set them; phase1-trim TR18).
+WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+BACKOFF_MULTIPLIER = Decimal(2)
+BACKOFF_JITTER = Decimal("0.2")
+"""Fraction of the delay, in ``[0, 1)``."""
+BACKOFF_RESET_AFTER = timedelta(seconds=60)
+"""Stable connection time after which the backoff restarts from ``backoff_initial``."""
+
 
 class MarketDataConfig(BaseModel):
     model_config = _FROZEN
 
-    ws_url: str = Field(
-        default="wss://ws-subscriptions-clob.polymarket.com/ws/market", min_length=1
-    )
     ping_interval: timedelta = timedelta(seconds=10)
     """W-PING."""
     pong_timeout: timedelta = timedelta(seconds=30)
     """No frame at all (including ``PONG``) for this long means the connection is dead."""
     backoff_initial: timedelta = timedelta(milliseconds=500)
     backoff_max: timedelta = timedelta(seconds=30)
-    backoff_multiplier: Annotated[ExactDecimal, Field(ge=1, allow_inf_nan=False)] = Decimal(2)
-    """Decimal or str only, like every config decimal."""
-    backoff_jitter: Annotated[ExactDecimal, Field(ge=0, lt=1, allow_inf_nan=False)] = Decimal("0.2")
-    """Fraction of the delay, in ``[0, 1)``."""
-    backoff_reset_after: timedelta = timedelta(seconds=60)
-    """Stable connection time after which the backoff restarts from ``backoff_initial``."""
     max_tokens_per_connection: int = Field(default=250, ge=1)
     """MD4."""
     max_connections: int = Field(default=20, ge=1)
@@ -97,8 +100,6 @@ def _config_problems(c: MarketDataConfig) -> list[str]:
         problems.append("backoff_initial must be > 0")
     if c.backoff_initial > c.backoff_max:
         problems.append("backoff_initial must not exceed backoff_max")
-    if c.backoff_reset_after <= zero:
-        problems.append("backoff_reset_after must be > 0")
     if c.max_tokens_per_frame > c.max_tokens_per_connection:
         problems.append("max_tokens_per_frame must not exceed max_tokens_per_connection")
     if c.snapshot_timeout < MIN_SNAPSHOT_TIMEOUT:

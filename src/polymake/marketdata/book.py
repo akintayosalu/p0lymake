@@ -7,7 +7,7 @@ docs/plans/phase1-book-storage.md steps M3 and M5 (2.5, P1 to P3; BS20 deleted t
   A change sets a level to its **absolute** size and size 0 removes it (W-ABS). Before the
   first snapshot there is no base and changes are ignored.
 - ``diff_levels`` counts the (side, price) levels whose sizes differ from a snapshot, or
-  returns ``NoBase`` when the book has no base.
+  returns ``None`` when the book has no base.
 - ``restrict`` and ``band_step`` (book-storage plan 2.5, P1 to P3, step M3) give the band of a
   book and one frame's recorded changes and entered levels. Band edges are compared in integer
   micros, so they are exact whatever the decimal context.
@@ -21,15 +21,12 @@ from collections.abc import Iterable, Mapping, Sequence
 from decimal import Decimal
 from typing import NamedTuple, TypeAlias
 
-from pydantic import BaseModel, ConfigDict
-
 from polymake.events.book import PriceLevel, SideLevel
 from polymake.events.primitives import Side, to_micros
 
 __all__ = [
     "BandLevels",
     "BandStep",
-    "NoBase",
     "PriceSize",
     "TokenBook",
     "band_step",
@@ -37,16 +34,8 @@ __all__ = [
     "restrict",
 ]
 
-_FROZEN = ConfigDict(frozen=True, extra="forbid")
-
 PriceSize: TypeAlias = tuple[Decimal, Decimal]
 """One ``(price, size)`` level as returned by ``TokenBook.levels()``."""
-
-
-class NoBase(BaseModel):
-    """No snapshot has been applied yet, so there is nothing to compare."""
-
-    model_config = _FROZEN
 
 
 def _side_map(levels: Iterable[PriceLevel]) -> dict[Decimal, Decimal]:
@@ -80,20 +69,19 @@ class TokenBook:
         self._asks = _side_map(asks)
         self._based = True
 
-    def apply_side_levels(self, changes: Iterable[SideLevel]) -> NoBase | None:
+    def apply_side_levels(self, changes: Iterable[SideLevel]) -> None:
         """Set each level to its absolute size, in order; size 0 removes it (W-ABS).
 
-        Before any snapshot the changes are ignored and ``NoBase`` is returned.
+        Before any snapshot the changes are ignored.
         """
         if not self._based:
-            return NoBase()
+            return
         for change in changes:
             side = self._bids if change.side is Side.BUY else self._asks
             if change.size == 0:
                 side.pop(change.price, None)
             else:
                 side[change.price] = change.size
-        return None
 
     def best_bid(self) -> Decimal | None:
         return max(self._bids) if self._bids else None
@@ -263,13 +251,13 @@ def _diff_side(ours: Mapping[Decimal, Decimal], theirs: Mapping[Decimal, Decimal
 
 def diff_levels(
     book: TokenBook, bids: Sequence[PriceLevel], asks: Sequence[PriceLevel]
-) -> int | NoBase:
+) -> int | None:
     """Number of (side, price) levels whose sizes differ; a level missing on one side counts.
 
-    Returns ``NoBase`` when the book has no base. Size-0 levels in the input are no level.
+    Returns ``None`` when the book has no base. Size-0 levels in the input are no level.
     """
     if not book.has_base:
-        return NoBase()
+        return None
     return _diff_side(book.side_sizes(Side.BUY), _side_map(bids)) + _diff_side(
         book.side_sizes(Side.SELL), _side_map(asks)
     )

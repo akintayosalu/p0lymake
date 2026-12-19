@@ -395,7 +395,7 @@ async def test_c6_restart_rehydrates_and_reconnects_without_discovery(tmp_path: 
     frames = frames_1()[:30]
     await play(path, [attempt(frames)], one_attempt, run_id=RUN1)
     past = await replay(path, [MarketDiscovered, MarketLifecycleChanged])
-    universe, _ = rehydrate_universe(past)
+    universe = rehydrate_universe(past)
     two = await play(
         path,
         [attempt(frames)],

@@ -13,7 +13,6 @@ T0 = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 
 EXPECTED_FIELDS = {
     "started_at",
-    "frames_by_type",
     "events_by_type",
     "dropped_by_reason",
     "resyncs_by_reason",
@@ -21,8 +20,6 @@ EXPECTED_FIELDS = {
     "inbound_overflows",
     "overflow_frames_dropped",
     "overflow_trades_lost",
-    "snapshot_diff_levels",
-    "unassigned_tokens",
     "snapshot_retries_exhausted",
     "mirror",
     "book_mismatch_at_seq",
@@ -62,11 +59,9 @@ def test_counters_start_at_zero_and_maps_are_independent() -> None:
     assert a.snapshot_retries_exhausted == 0
     assert a.reconnects == 0
     assert a.inbound_overflows == 0
-    assert a.snapshot_diff_levels == 0
-    assert a.unassigned_tokens == 0
     assert a.book_mismatch_at_seq == 0
-    assert a.frames_by_type == {}
-    a.frames_by_type["book"] = 1
+    assert a.events_by_type == {}
+    a.events_by_type["book"] = 1
     a.snapshot_retries_exhausted += 1
-    assert b.frames_by_type == {}
+    assert b.events_by_type == {}
     assert b.snapshot_retries_exhausted == 0

@@ -19,7 +19,7 @@ from pydantic import ValidationError
 from polymake.events import Side
 from polymake.events.book import PriceLevel, SideLevel
 from polymake.marketdata import book as book_module
-from polymake.marketdata.book import NoBase, TokenBook, diff_levels
+from polymake.marketdata.book import TokenBook, diff_levels
 
 D = Decimal
 FIX = Path(__file__).parent.parent / "fixtures" / "clob_ws"
@@ -173,10 +173,9 @@ def test_second_snapshot_drops_levels_not_in_it() -> None:
 # --- 5: no base ---------------------------------------------------------------------------
 
 
-def test_changes_before_snapshot_return_nobase_and_keep_book_empty() -> None:
+def test_changes_before_snapshot_are_ignored_and_keep_book_empty() -> None:
     b = TokenBook()
-    r = b.apply_side_levels([chg(Side.BUY, "0.50", "30")])
-    assert isinstance(r, NoBase)
+    b.apply_side_levels([chg(Side.BUY, "0.50", "30")])
     assert b.best_bid() is None
     assert b.best_ask() is None
     assert b.levels() == ((), ())
@@ -191,8 +190,7 @@ def test_changes_before_snapshot_do_not_leak_into_later_snapshot() -> None:
 
 def test_empty_snapshot_is_a_base() -> None:
     b = snap()
-    r = b.apply_side_levels([chg(Side.BUY, "0.50", "30")])
-    assert not isinstance(r, NoBase)
+    b.apply_side_levels([chg(Side.BUY, "0.50", "30")])
     assert b.best_bid() == D("0.50")
 
 
@@ -241,7 +239,7 @@ def _snapshot_pair_diff(token: str) -> tuple[int, int]:
         if kind == "snap" and v[0] == token:
             if based:
                 diff = diff_levels(b, v[1], v[2])
-                assert isinstance(diff, int)  # the book has a base here
+                assert diff is not None  # the book has a base here
                 return diff, applied
             b.apply_snapshot(v[1], v[2])
             based = True
@@ -342,7 +340,7 @@ def test_snapshot_input_not_aliased() -> None:
     assert b.best_bid() == D("0.1")
 
 
-# --- review round: validated levels, NoBase diff, zero-size snapshot level, backstop guards ---
+# --- review round: validated levels, no-base diff, zero-size snapshot level, backstop guards ---
 
 
 def test_out_of_range_levels_cannot_be_constructed() -> None:
@@ -354,9 +352,8 @@ def test_out_of_range_levels_cannot_be_constructed() -> None:
         PriceLevel(price=D("-0.1"), size=D("1"))
 
 
-def test_diff_levels_without_base_is_nobase() -> None:
-    r = diff_levels(TokenBook(), lv(("0.1", "5")), lv(("0.9", "7")))
-    assert isinstance(r, NoBase)
+def test_diff_levels_without_base_is_none() -> None:
+    assert diff_levels(TokenBook(), lv(("0.1", "5")), lv(("0.9", "7"))) is None
 
 
 def test_snapshot_drops_zero_size_levels() -> None:
