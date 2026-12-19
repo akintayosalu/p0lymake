@@ -25,7 +25,6 @@ from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
 from polymake.events.marketdata import TickSizeChanged, TradeObserved
 from polymake.events.registry import (
     EVENT_TYPES,
-    RESERVED_EVENT_TYPES,
     UnknownEventTypeError,
     dump_event,
     event_type_of,
@@ -129,12 +128,9 @@ def test_event_types_maps_to_classes_and_is_read_only() -> None:
         EVENT_TYPES["x"] = TradeObserved  # type: ignore[index]  # pyright: ignore
 
 
-def test_feed_status_registered_and_nothing_reserved() -> None:
-    assert not RESERVED_EVENT_TYPES
-    assert isinstance(RESERVED_EVENT_TYPES, frozenset)
+def test_feed_status_registered() -> None:
     assert EVENT_TYPES["feed.status"] is FeedStatus
     assert EVENT_TYPES["book.tick_size_changed"] is TickSizeChanged
-    assert "feed.status" not in RESERVED_EVENT_TYPES
 
 
 def test_golden_event_ids_are_unique() -> None:
@@ -330,7 +326,6 @@ PUBLIC_NAMES = [
     # 2.4
     "AnyEvent",
     "EVENT_TYPES",
-    "RESERVED_EVENT_TYPES",
     "event_type_of",
     "parse_event",
     "dump_event",

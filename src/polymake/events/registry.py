@@ -28,7 +28,6 @@ from polymake.events.wallet import (
 
 __all__ = [
     "EVENT_TYPES",
-    "RESERVED_EVENT_TYPES",
     "AnyEvent",
     "UnknownEventTypeError",
     "dump_event",
@@ -84,17 +83,13 @@ EVENT_TYPES: Final[Mapping[str, type[EventBase]]] = MappingProxyType(
 )
 """Read-only map from ``type`` string to event class."""
 
-RESERVED_EVENT_TYPES: Final[frozenset[str]] = frozenset()
-"""Names held for types defined by later plans (O10). Empty since market-data S1 defined
-``feed.status``; reserved names are not parseable."""
-
 _ADAPTER: Final[TypeAdapter[AnyEvent]] = TypeAdapter(AnyEvent)
 
 
 def parse_event(data: str | bytes) -> EventBase:
     """Parse one event from JSON.
 
-    Raises ``UnknownEventTypeError`` for an unknown (or merely reserved) ``type``, and
+    Raises ``UnknownEventTypeError`` for an unknown ``type``, and
     ``ValidationError`` for a bad body or a wrong ``schema_version``.
     """
     try:

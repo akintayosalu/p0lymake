@@ -114,6 +114,16 @@ def test_micro_price_rejects_float_and_int(bad: Any) -> None:
         _PRICE.validate_python(bad)
 
 
+@pytest.mark.parametrize(
+    ("adapter", "text"), [(_PRICE, "-0"), (_PRICE, "-0.00"), (_SIZE, "-0"), (_SIZE, "-0.00")]
+)
+def test_micro_negative_zero_is_unsigned_zero(adapter: TypeAdapter[Decimal], text: str) -> None:
+    out = adapter.validate_python(text)
+    assert not out.is_signed()
+    assert out == 0
+    assert adapter.dump_json(out) == b'"0"'
+
+
 @pytest.mark.parametrize("text", ["0", "100", "0.000001", "219.217767", "250.5"])
 def test_micro_size_accepts(text: str) -> None:
     assert _SIZE.validate_python(text) == Decimal(text)

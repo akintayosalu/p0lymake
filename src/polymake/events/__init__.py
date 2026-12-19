@@ -49,7 +49,6 @@ from polymake.events.primitives import (
 )
 from polymake.events.registry import (
     EVENT_TYPES,
-    RESERVED_EVENT_TYPES,
     AnyEvent,
     UnknownEventTypeError,
     dump_event,
@@ -76,7 +75,6 @@ from polymake.events.wallet import (
 __all__ = [
     "DEFAULT_LEAGUE_CODES",
     "EVENT_TYPES",
-    "RESERVED_EVENT_TYPES",
     "AnyEvent",
     "BandDelta",
     "BandDeltaPayload",
