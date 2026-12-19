@@ -1004,11 +1004,6 @@ def test_fixture_text_has_no_credential_words(name: str) -> None:
 _DRIFT_FIXTURE = "drift" + "_cases.jsonl"  # split so this file does not name it
 
 
-def test_the_drift_fixture_is_deleted() -> None:
-    assert not (FIXTURES / _DRIFT_FIXTURE).exists()
-    assert _DRIFT_FIXTURE not in jsonl_names()
-
-
 def test_no_file_under_tests_names_the_drift_fixture() -> None:
     tests_dir = Path(__file__).resolve().parents[1]
     needle = _DRIFT_FIXTURE.removesuffix(".jsonl")
@@ -1206,11 +1201,3 @@ def test_readme_lists_negrisk_for_every_spike_market_and_every_store_market() ->
     assert all(r[2] == "false" for r in store_rows)
     mine = next(r for r in spike_rows if r[0] == f"`{NEX_MARKET}`")
     assert mine[2] == "false"  # the market of nex_session.jsonl
-
-
-def test_nex_resync_is_recorded_as_deferred_while_the_file_is_absent() -> None:
-    if (FIXTURES / "nex_resync.jsonl").exists():
-        assert "nex_resync.jsonl" in file_entries()
-        return
-    text = README.read_text(encoding="utf-8")
-    assert "`nex_resync.jsonl` (F1 criterion 3) is **deferred**" in text

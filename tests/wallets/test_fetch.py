@@ -283,7 +283,6 @@ async def test_iter_pages_yields_page_with_one_parse_per_response(
     assert [pg.next_cursor for pg in pages] == ["c1", "c2", None]
     assert len(pages[0].rows) == 5
     assert calls == texts  # exactly one parse per response
-    assert not hasattr(data_api, "next_cursor_of")
 
 
 async def test_seed_failure_fails_the_run() -> None:

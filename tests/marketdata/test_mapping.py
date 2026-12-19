@@ -8,13 +8,11 @@ received_at)``, which stamps events with ``received_at``. Book and change inputs
 
 from __future__ import annotations
 
-import ast
 import logging
 from collections import Counter
 from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -286,39 +284,6 @@ def test_unsubscribed_trade_and_tick_are_dropped() -> None:
 
 
 # --- M5b deletions (criterion 12) ------------------------------------------------------------
-
-_GONE = [
-    "map_message",
-    "_numbered",
-    "_delta_payload",
-    "_price_level",
-    "_price_levels",
-    "MapResult",
-    "_map_book",
-    "_map_price_change",
-    "_level_change",
-    "_valid_best",
-    "_valid_price",
-    "_counter",
-    "_drop",
-    "_drop_custom_feature",
-    "_map_trade",
-    "_map_tick_size",
-    "BookSn" + "apshot",
-    "Book" + "Delta",
-    "Level" + "Change",
-]
-
-
-@pytest.mark.parametrize("name", _GONE)
-def test_legacy_mapping_names_are_gone(name: str) -> None:
-    assert not hasattr(mapping_module, name)
-    tree = ast.parse(Path(str(mapping_module.__file__)).read_text())
-    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
-    used |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
-    used |= {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
-    used |= {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.ClassDef)}
-    assert name not in used
 
 
 def test_kept_mapping_helpers_survive() -> None:

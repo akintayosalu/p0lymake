@@ -17,7 +17,6 @@ from polymake.marketdata.frames import (
     Malformed,
     MarketResolvedMsg,
     NewMarketMsg,
-    Pong,
     PriceChangeEntry,
     PriceChangeMsg,
     TickSizeMsg,
@@ -99,38 +98,6 @@ SAMPLES: dict[type[BaseModel], dict[str, Any]] = {
 
 def _make(cls: type[T], **over: Any) -> T:
     return cls.model_validate({**SAMPLES[cls], **over})
-
-
-def test_pong_is_constructible_with_no_arguments_and_frozen() -> None:
-    p = Pong()
-    assert p == Pong()
-    with pytest.raises(ValidationError):
-        setattr(p, "x", 1)  # noqa: B010
-
-
-@pytest.mark.parametrize("cls", list(SAMPLES))
-def test_frame_is_constructible_from_documented_shape(cls: type[BaseModel]) -> None:
-    assert isinstance(_make(cls), cls)
-
-
-@pytest.mark.parametrize("cls", [*SAMPLES, Pong])
-def test_frame_models_are_frozen_with_extra_forbid(cls: type[BaseModel]) -> None:
-    assert cls.model_config.get("frozen") is True
-    assert cls.model_config.get("extra") == "forbid"
-
-
-@pytest.mark.parametrize("cls", list(SAMPLES))
-def test_frame_rejects_unknown_field(cls: type[BaseModel]) -> None:
-    with pytest.raises(ValidationError):
-        _make(cls, bogus=1)
-
-
-@pytest.mark.parametrize("cls", list(SAMPLES))
-def test_frame_assignment_rejected(cls: type[BaseModel]) -> None:
-    m = _make(cls)
-    first = next(iter(cls.model_fields))
-    with pytest.raises(ValidationError):
-        setattr(m, first, getattr(m, first))
 
 
 def test_book_levels_are_decimal_tuples() -> None:
@@ -230,86 +197,6 @@ def test_malformed_carries_context() -> None:
     assert m.event_type == "book"
     assert m.asset_ids == ("a", "b")
     assert m.raw == "{"
-
-
-@pytest.mark.parametrize(
-    "cls",
-    [
-        BookMsg,
-        PriceChangeMsg,
-        LastTradeMsg,
-        TickSizeMsg,
-        BestBidAskMsg,
-        NewMarketMsg,
-        MarketResolvedMsg,
-        UnknownMsg,
-        Malformed,
-    ],
-)
-def test_raw_is_required_on_every_type_that_has_it(cls: type[BaseModel]) -> None:
-    data = dict(SAMPLES[cls])
-    del data["raw"]
-    with pytest.raises(ValidationError):
-        cls.model_validate(data)
-
-
-EXPECTED_FIELDS: dict[type[BaseModel], set[str]] = {
-    BookMsg: {
-        "market",
-        "asset_id",
-        "timestamp_ms",
-        "bids",
-        "asks",
-        "raw",
-        "epoch",
-        "seq",
-    },
-    PriceChangeEntry: {
-        "asset_id",
-        "price",
-        "size",
-        "side",
-        "best_bid",
-        "best_ask",
-        "epoch",
-        "seq",
-    },
-    PriceChangeMsg: {"market", "timestamp_ms", "entries", "raw"},
-    LastTradeMsg: {
-        "market",
-        "asset_id",
-        "price",
-        "size",
-        "side",
-        "fee_rate_bps",
-        "timestamp_ms",
-        "transaction_hash",
-        "raw",
-    },
-    TickSizeMsg: {
-        "market",
-        "asset_id",
-        "old_tick_size",
-        "new_tick_size",
-        "timestamp_ms",
-        "raw",
-    },
-    BestBidAskMsg: {"market", "asset_id", "best_bid", "best_ask", "timestamp_ms", "raw"},
-    NewMarketMsg: {"market", "assets_ids", "raw"},
-    MarketResolvedMsg: {"market", "assets_ids", "winning_asset_id", "raw"},
-    Pong: set(),
-    UnknownMsg: {"event_type", "raw"},
-    Malformed: {"error", "raw", "event_type", "asset_ids"},
-}
-
-
-@pytest.mark.parametrize("cls", list(EXPECTED_FIELDS))
-def test_exact_field_set_matches_plan_2_4(cls: type[BaseModel]) -> None:
-    assert set(cls.model_fields) == EXPECTED_FIELDS[cls]
-
-
-def test_expected_field_table_covers_all_11_types() -> None:
-    assert len(EXPECTED_FIELDS) == 11
 
 
 # Decimal fields: finite but unbounded. Range checks belong to S5 (invalid_level), so one

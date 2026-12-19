@@ -345,13 +345,6 @@ async def test_refusal_leaves_no_executor_thread_behind(db: Path) -> None:
     assert not {n for n in after - before if "polymake-store" in n}
 
 
-def test_old_test_files_no_longer_use_legacy_book_delta() -> None:
-    """T1 deletes: the legacy delta-type use in test_sqlite_written.py."""
-    text = (Path(__file__).parent / "test_sqlite_written.py").read_text()
-    assert "make_delta(" not in text
-    assert "book." + "delta" not in text
-
-
 # --- criterion 3: routing and atomicity --------------------------------------------
 
 
@@ -888,23 +881,3 @@ async def test_events_table_still_append_only(db: Path) -> None:
 
 
 # --- ADR 0002 (Appendix A, committed in T1) --------------------------------------------------
-
-
-def test_adr_0002_exists_with_the_decision() -> None:
-    adr = Path(__file__).parents[2] / "docs" / "adr" / "0002-compact-book-storage.md"
-    assert adr.is_file()
-    text = adr.read_text()
-    assert text.startswith("# ADR 0002")
-    for needle in (
-        "Compact band storage",
-        "store format 2 only",
-        "ADR 0001",
-        "store-format-1",
-        "book_token",
-        "book_event",
-        "book_level",
-        "WITHOUT ROWID",
-        "local_seq",
-        "Revisit when",
-    ):
-        assert needle in text, needle

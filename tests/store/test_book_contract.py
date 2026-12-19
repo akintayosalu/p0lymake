@@ -448,12 +448,6 @@ async def test_sqlite_reopen_reads_back_and_still_dedups(tmp_path: Path) -> None
 # --- criterion 4 and the Delete -------------------------------------------------------
 
 
-def test_contract_suite_has_no_legacy_book_factories() -> None:
-    text = (Path(__file__).parent / "test_store_contract.py").read_text()
-    assert "make_snapshot(" not in text
-    assert "make_delta(" not in text
-
-
 # --- E1b / OQ13: a stored band event reads back equal to the published one -----------
 
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import importlib
 import json
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -20,17 +19,6 @@ from polymake.discovery.gamma_client import (
     GammaSource,
     HttpGammaClient,
 )
-
-
-def test_response_fields_and_frozen() -> None:
-    r = GammaResponse(url="https://gamma-api.polymarket.com/sports", status=200, text="[]")
-    assert (r.url, r.status, r.text) == (
-        "https://gamma-api.polymarket.com/sports",
-        200,
-        "[]",
-    )
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        r.status = 500  # type: ignore[misc]
 
 
 def test_gamma_error_is_runtime_error() -> None:

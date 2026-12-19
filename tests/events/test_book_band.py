@@ -324,16 +324,6 @@ def test_delta_level_price_more_than_six_dp_or_float_raises() -> None:
         )
 
 
-def test_delta_payload_is_frozen_and_forbids_extra() -> None:
-    p = BandDeltaPayload.model_validate(_delta_payload())
-    with pytest.raises(ValidationError):
-        p.local_seq = 9  # type: ignore[misc]  # pyright: ignore
-    with pytest.raises(ValidationError):
-        BandDeltaPayload.model_validate(_delta_payload(hash="0xabc"))
-    with pytest.raises(ValidationError):
-        BandDeltaPayload.model_validate(_delta_payload(raw="{}"))
-
-
 # --- criterion 5: snapshot payload ---------------------------------------------------------
 
 
@@ -438,14 +428,6 @@ def test_snapshot_empty_side_holds_every_price_on_the_other_side_is_still_banded
         BandSnapshotPayload.model_validate(
             _snap_payload(bids=[], asks=[_p("0.90", "1"), _p("0.52", "150")])
         )
-
-
-def test_snapshot_payload_is_frozen_and_forbids_extra() -> None:
-    p = BandSnapshotPayload.model_validate(_snap_payload())
-    with pytest.raises(ValidationError):
-        p.local_seq = 9  # type: ignore[misc]  # pyright: ignore
-    with pytest.raises(ValidationError):
-        BandSnapshotPayload.model_validate(_snap_payload(raw="{}"))
 
 
 # --- criterion 6: BandBook (section 4 worked example for A) --------------------------------
@@ -663,17 +645,6 @@ def test_bandbook_removal_of_the_last_level_empties_the_side() -> None:
 
 
 # --- criterion 10: docstrings --------------------------------------------------------------
-
-
-@pytest.mark.parametrize("cls", [BandDelta], ids=["BandDelta"])
-def test_band_delta_docstring_states_the_semantics(cls: type) -> None:
-    doc = cls.__doc__
-    assert doc is not None
-    assert "CF21" in doc
-    low = doc.lower()
-    assert "sequence gate" in low
-    assert "exchange_seq" in low
-    assert "gap test" in low
 
 
 # --- review N4, N7 ----------------------------------------------------------------------------

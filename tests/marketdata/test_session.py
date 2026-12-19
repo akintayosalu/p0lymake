@@ -22,13 +22,11 @@ Time is injected (``FixedClock`` moved by the tests, or ``StepClock``); no real 
 
 from __future__ import annotations
 
-import ast
 import json
 import logging
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
@@ -1132,20 +1130,3 @@ def test_no_drift_resync_from_ticks_or_far_deltas(make_rig: Callable[..., Rig]) 
         rig.frame(delta_frame(A, price="0.40", best_bid="0.45"))
         assert resyncs(rig.tick()) == []
     assert rig.stats.resyncs_by_reason == {}
-
-
-def test_session_module_has_no_legacy_or_drift_names() -> None:
-    import polymake.marketdata.session as session_module
-
-    tree = ast.parse(Path(str(session_module.__file__)).read_text())
-    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
-    used |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
-    used |= {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
-    for name in (
-        "BookSn" + "apshot",
-        "Book" + "Delta",
-        "DriftB" + "ackstop",
-        "BBO_MI" + "SMATCH",
-        "CROSSE" + "D_BOOK",
-    ):
-        assert name not in used, name

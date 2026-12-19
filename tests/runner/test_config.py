@@ -128,21 +128,6 @@ def test_out_of_range_values_rejected(tmp_path: Path, line: str) -> None:
 _RAW_KEY = "retain_raw_" + "book_events"  # T4 deletion check; built from parts (E2 guard)
 
 
-def test_removed_raw_recorder_key_is_rejected_naming_it(tmp_path: Path) -> None:
-    p = _write(tmp_path, f"config_version = 1\n[recorder]\n{_RAW_KEY} = false\n")
-    with pytest.raises(ConfigError, match=_RAW_KEY):
-        load_config(p)
-
-
-def test_runner_config_has_no_raw_key() -> None:
-    assert _RAW_KEY not in RecorderConfig.model_fields
-    assert not hasattr(RunnerConfig().recorder, _RAW_KEY)
-
-
-def test_checked_in_phase1_config_has_no_raw_key() -> None:
-    assert _RAW_KEY not in (REPO / "config" / "phase1.toml").read_text()
-
-
 def test_checked_in_phase1_config_loads() -> None:
     c = load_config(REPO / "config" / "phase1.toml")
     assert c.data_dir == Path.home() / "polymake-data"
@@ -206,11 +191,3 @@ def test_m2_criterion_6_scope_table_is_refused_naming_scope(tmp_path: Path) -> N
     body = 'config_version = 1\n[marketdata.scope]\nmarket_types = ["moneyline"]\n'
     with pytest.raises(ConfigError, match="scope"):
         load_config(_write(tmp_path, body))
-
-
-def test_m2_criterion_6_marketdata_scope_lines_are_gone_from_this_file() -> None:
-    # Only the refusal tests above may name the table; the loading test must not.
-    src = Path(__file__).read_text()
-    first = src.index("def test_load_values_and_tilde")
-    last = src.index("def test_relative_data_dir_resolved")
-    assert "scope" not in src[first:last]

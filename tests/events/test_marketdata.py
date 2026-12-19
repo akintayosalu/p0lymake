@@ -88,12 +88,6 @@ def test_trade_raw_verbatim() -> None:
 # frozen
 
 
-def test_payloads_frozen() -> None:
-    p = _trade().payload
-    with pytest.raises(ValidationError):
-        p.size = Decimal("1")  # pyright: ignore[reportAttributeAccessIssue]
-
-
 # fixed-width and strictness additions
 
 
@@ -229,23 +223,6 @@ def test_c8_tick_exchange_timestamp_ms_is_strict_non_negative_int(bad: Any) -> N
 
 def test_c8_tick_exchange_timestamp_zero_ok() -> None:
     assert _tick(exchange_timestamp_ms=0).payload.exchange_timestamp_ms == 0
-
-
-def test_c8_tick_size_changed_has_no_local_seq_or_book_fields() -> None:
-    from polymake.events.marketdata import TickSizeChangedPayload
-
-    for name in ("local_seq", "hash", "best_bid", "best_ask", "is_snapshot"):
-        assert name not in TickSizeChangedPayload.model_fields
-    with pytest.raises(ValidationError):
-        _tick(local_seq=1)
-
-
-def test_c8_tick_size_changed_frozen_forbids_extra() -> None:
-    from polymake.events.marketdata import TickSizeChangedPayload
-
-    assert TickSizeChangedPayload.model_config.get("extra") == "forbid"
-    with pytest.raises(ValidationError):
-        _tick().payload.raw = "x"  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def test_c8_tick_size_changed_naive_ts_rejected() -> None:

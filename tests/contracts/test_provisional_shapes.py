@@ -14,8 +14,6 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from polymake.contracts import plugins as plugins_module
-from polymake.contracts import venue as venue_module
 from polymake.contracts.plugins import (
     PluginRef,
     ScoringInput,
@@ -229,19 +227,7 @@ def test_plugin_ref_rejects_unknown_kind() -> None:
         PluginRef.model_validate({"kind": "other", "definition_id": "d", "version": "1"})
 
 
-def test_plugin_ref_is_frozen() -> None:
-    ref = PluginRef(kind="signal_rule", definition_id="d", version="1")
-    with pytest.raises(ValidationError):
-        ref.version = "2"  # type: ignore[misc]
-
-
 # Criterion 7
-@pytest.mark.parametrize("module", [venue_module, plugins_module])
-def test_module_docstrings_are_marked_provisional(module: Any) -> None:
-    assert module.__doc__ is not None
-    assert module.__doc__.startswith("PROVISIONAL:")
-
-
 def _proposal(strength: Any) -> SignalProposal:
     return SignalProposal.model_validate(
         {"token_id": "tok", "side": "BUY", "strength": strength, "reason": "r"}

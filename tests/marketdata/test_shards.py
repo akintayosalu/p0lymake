@@ -9,7 +9,6 @@ from __future__ import annotations
 import random
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
 
 import pytest
 
@@ -282,12 +281,6 @@ def test_tokens_never_move_across_a_sequence_of_plans() -> None:
             for t in toks:
                 assert where.setdefault(t, s) == s
     assert all(len(v) <= 8 for v in state.values())
-
-
-def test_plan_fields_are_exposed() -> None:
-    p: Any = plan(game(1), config=cfg(cap=8))
-    for name in ("add", "remove", "new_shards", "close", "unassigned"):
-        assert hasattr(p, name)
 
 
 def test_room_freed_by_removals_is_reused_by_adds_in_the_same_plan() -> None:

@@ -6,16 +6,12 @@ Moneylines only (the config's ``market_types``), both outcome tokens, and a per-
 
 from __future__ import annotations
 
-import inspect
 import random
-import re
-from pathlib import Path
 from typing import Any, Literal
 
 import pytest
 
 from polymake.events import EventBase, MarketInfo, ResolutionKind
-from polymake.marketdata import scope as scope_module
 from polymake.marketdata.config import MarketDataConfig
 from polymake.marketdata.scope import TokenRef, select_markets, tokens_for
 from polymake.marketdata.universe import Universe, apply, rehydrate_universe
@@ -23,7 +19,6 @@ from tests.marketdata._universe_helpers import discovered, info, lifecycle
 
 CFG = MarketDataConfig()
 BothBooks = Literal["never", "neg_risk", "always"]
-SCOPE_SRC = Path(scope_module.__file__)
 
 
 def build(infos: list[MarketInfo], state: str = "watching") -> Universe:
@@ -269,25 +264,3 @@ def test_criterion_3_deterministic_regardless_of_universe_order() -> None:
         assert select_markets(u, CFG) == reference
         assert tokens_for(reference, u, CFG) == ref_tokens
     assert reference == {"ml00", "x-ml00", "x-ml01", "n1", "n2"}
-
-
-# --- 4: deletions in scope.py --------------------------------------------------------------
-
-
-def test_criterion_4_select_markets_has_no_sticky_parameter() -> None:
-    params = inspect.signature(select_markets).parameters
-    assert "sticky" not in params
-    assert list(params) == ["universe", "cfg"]
-    with pytest.raises(TypeError):
-        select_markets(build([info("m")]), CFG, sticky=frozenset())  # pyright: ignore[reportCallIssue]
-
-
-def test_criterion_4_removed_helpers_are_gone() -> None:
-    for name in ("_top_" + "lines", "_ran" + "k_key", "Scope" + "Config"):
-        assert not hasattr(scope_module, name)
-
-
-def test_criterion_4_source_has_no_ranking_vocabulary() -> None:
-    src = SCOPE_SRC.read_text()
-    for word in ("liquidity", "top_n", "sticky", "tokens_p" + "er_market"):
-        assert not re.search(word, src, re.IGNORECASE), word

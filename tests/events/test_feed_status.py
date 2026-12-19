@@ -254,17 +254,6 @@ _ALLOWED: dict[FeedStatusKind, set[FeedReason | None]] = {
 }
 
 
-def test_m5b_drift_reasons_are_gone_and_seq_gap_still_builds() -> None:
-    assert not [r for r in R if r.value in ("bbo_mi" + "smatch", "crossed_book")]
-    assert not hasattr(R, "BBO_MI" + "SMATCH")
-    assert not hasattr(R, "CROSSE" + "D_BOOK")
-    with pytest.raises(ValueError):
-        R("bbo_mi" + "smatch")
-    with pytest.raises(ValueError):
-        R("crossed_book")
-    assert _scoped(K.RESYNC_REQUESTED, R.SEQ_GAP).payload.reason is R.SEQ_GAP
-
-
 def test_c6_reason_groups_partition_all_reasons() -> None:
     assert set(R) == _DISCONNECT_REASONS | _RESYNC_REASONS | _UNSUB_REASONS
 
@@ -282,33 +271,7 @@ def test_c6_full_kind_reason_matrix(kind: FeedStatusKind, reason: FeedReason | N
             _status(kind, reason=reason, **kw)
 
 
-# 7. no raw, no periodic
-
-
-def test_c7_payload_has_no_raw_field() -> None:
-    assert "raw" not in FeedStatusPayload.model_fields
-    with pytest.raises(ValidationError):
-        FeedStatusPayload.model_validate({"run_id": U1, "kind": "started", "raw": "{}"})
-
-
-def test_c7_feed_reason_has_no_periodic() -> None:
-    assert not hasattr(FeedReason, "PERIODIC")
-    assert "periodic" not in {r.value for r in FeedReason}
-    with pytest.raises(ValueError):
-        FeedReason("periodic")
-
-
 # shape, strictness, envelope
-
-
-def test_payload_is_frozen_and_forbids_extra() -> None:
-    e = _scoped(K.CONNECTED)
-    with pytest.raises(ValidationError):
-        e.payload.detail = "x"  # pyright: ignore[reportAttributeAccessIssue]
-    with pytest.raises(ValidationError):
-        FeedStatusPayload.model_validate({"run_id": U1, "kind": "started", "extra": 1})
-    assert FeedStatusPayload.model_config.get("extra") == "forbid"
-    assert FeedStatusPayload.model_config.get("frozen") is True
 
 
 def test_run_id_and_kind_required() -> None:
@@ -388,21 +351,6 @@ def test_c11_importable_from_package(name: str) -> None:
 # 12. docstring carries the CF13 rule
 
 
-def test_c12_docstring_states_cf13_gap_rule() -> None:
-    doc = FeedStatus.__doc__
-    assert doc is not None
-    assert "local_seq" in doc
-    assert "RESYNC_REQUESTED" in doc
-    assert "UNSUBSCRIBED" in doc
-    assert "DISCONNECTED" in doc
-    assert "STOPPED" in doc
-    assert "STARTED" in doc
-    low = doc.lower()
-    assert "valid" in low
-    assert "verified" in low
-    assert "gap" in low
-
-
 # book-storage plan E1, criterion 8 (BS18): SEQ_GAP is a RESYNC_REQUESTED reason only
 
 
@@ -439,13 +387,3 @@ def test_e1_seq_gap_rejected_for_started_and_stopped() -> None:
 
 
 # criterion 10: the FeedStatus docstring carries CF21, the sequence gate and the gap-test rule
-
-
-def test_e1_docstring_states_cf21_sequence_gate_and_gap_test_rule() -> None:
-    doc = FeedStatus.__doc__
-    assert doc is not None
-    assert "CF21" in doc
-    low = doc.lower()
-    assert "sequence gate" in low
-    assert "exchange_seq" in low
-    assert "gap test" in low

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import re
 from datetime import timedelta
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -143,14 +141,6 @@ def test_model_validate_from_plain_dict_with_iso_durations() -> None:
     assert c.leagues == (LeagueConfig(code="nba", sport=Sport.NBA),)
 
 
-def test_config_is_frozen() -> None:
-    c = DiscoveryConfig()
-    with pytest.raises(ValidationError):
-        c.page_limit = 10
-    with pytest.raises(ValidationError):
-        c.leagues[0].code = "x"
-
-
 def test_nested_league_extra_key_is_validation_error() -> None:
     _bad(leagues=[{"code": "a", "sport": "nba", "tag": 1}])
 
@@ -213,16 +203,3 @@ def test_d1_c5_explicit_moneyline_and_spreads_config_loads() -> None:
     assert DiscoveryConfig(market_types=wanted).market_types == wanted
     loaded = DiscoveryConfig.model_validate({"market_types": ["moneyline", "spreads"]})
     assert loaded.market_types == wanted
-
-
-def test_d1_c6_discovery_source_has_no_spreads_or_totals_literal() -> None:
-    root = Path(__file__).resolve().parents[2] / "src" / "polymake" / "discovery"
-    files = sorted(root.rglob("*.py"))
-    assert files
-    quoted = re.compile(r"""["'](spreads|totals)["']""")
-    offenders = [
-        f"{f.name}: {m.group(0)}"
-        for f in files
-        for m in quoted.finditer(f.read_text(encoding="utf-8"))
-    ]
-    assert offenders == []

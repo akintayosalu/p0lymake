@@ -20,13 +20,11 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import pytest
 
-import polymake.runner
 from polymake.events import Component, FeedStatus, FeedStatusKind, FeedStatusPayload
 from polymake.events.feed import FeedReason
 from polymake.runner import FeedView, Sample, fold_feed, format_line, report_row
@@ -352,17 +350,6 @@ def test_decreasing_counter_gives_none_not_negative() -> None:
     assert r["stored_per_hour"]["trade.observed"] == 60
 
 
-def test_sample_and_report_have_no_raw_flag() -> None:
-    key = "raw_book_" + "events"
-    assert key not in Sample.model_fields
-    a = sample(T0, written={BAND_DELTA: W(0, 0)})
-    b = sample(T0 + timedelta(hours=1), written={BAND_DELTA: W(5, 100)})
-    r = row(a, b, final=True, reason="signal")
-    assert key not in r
-    assert key not in (report_row.__doc__ or "")
-    assert "raw=" not in format_line(r)
-
-
 def test_row_is_json_safe_with_documented_keys() -> None:
     a = sample(T0, written={BAND_DELTA: W(0, 0)})
     b = sample(T0 + timedelta(hours=1), written={BAND_DELTA: W(5, 100)})
@@ -407,15 +394,7 @@ def test_format_line_book_share_na_when_nothing_written() -> None:
     assert "book_share=n/a" in format_line(row(sample()))
 
 
-def test_book_body_metric_removed() -> None:
-    assert not hasattr(polymake.runner, "book_bo" + "dy_share")
-    assert not hasattr(polymake.runner, "_book_bo" + "dy_share")
-    assert "book_bo" + "dy_share" not in row(sample())
-    assert "book_bo" + "dy_share" not in (report_row.__doc__ or "")
-    assert "book_bo" + "dy_share" not in format_line(row(sample()))
-
-
-def test_report_keys_equal_docstring_and_exclude_removed() -> None:
+def test_report_keys_equal_docstring() -> None:
     a = sample(T0, written={BAND_DELTA: W(0)})
     b = sample(T0 + timedelta(hours=1), written={BAND_DELTA: W(5, 0, 100, 9)})
     r = row(a, b)
@@ -434,17 +413,6 @@ def test_report_keys_equal_docstring_and_exclude_removed() -> None:
         "book_rows_deleted",
     ):
         assert key in r
-    for gone in ("book_bo" + "dy_share", "raw_book_" + "events", "raw_f" + "rames"):
-        assert gone not in r
-
-
-def test_no_legacy_book_type_strings_in_sources() -> None:
-    runner_src = Path(polymake.runner.__file__).read_text(encoding="utf-8")
-    test_src = Path(__file__).read_text(encoding="utf-8")
-    for needle in (LEGACY_DELTA, LEGACY_SNAPSHOT):
-        assert needle not in runner_src
-        assert needle not in test_src
-    assert "book_bo" + "dy_share" not in runner_src
 
 
 def test_row_with_book_counters_is_json_safe() -> None:

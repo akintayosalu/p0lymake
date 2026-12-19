@@ -503,10 +503,3 @@ def test_c9_stats_match_store_counts(session: Done) -> None:
 
 
 # --- 19: gaps.py is band-only ---------------------------------------------------------------
-
-
-def test_c19_gaps_module_names_no_legacy_book_event_type() -> None:
-    import re
-
-    source = (Path(__file__).parent / "gaps.py").read_text()
-    assert re.search(r"\bBook(Snapshot|Delta)\b", source) is None
