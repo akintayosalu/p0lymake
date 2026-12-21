@@ -7,7 +7,7 @@ docs/plans/phase1-book-storage.md section 2.1 (BS4, F12).
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Annotated, Any
 
@@ -27,6 +27,7 @@ __all__ = [
     "Size",
     "Sport",
     "UtcDatetime",
+    "exact_div",
     "from_micros",
     "to_micros",
     "utc_now",
@@ -117,6 +118,17 @@ Size = Annotated[Decimal, _DecimalInput, Field(ge=0, allow_inf_nan=False), _Unsi
 
 PositiveSize = Annotated[Decimal, _DecimalInput, Field(gt=0, allow_inf_nan=False)]
 """Exact size, finite, ``> 0``. Decimal or str input only (O9)."""
+
+
+_DIV = Context(prec=28)
+
+
+def exact_div(numerator: Decimal, denominator: Decimal) -> Decimal:
+    """``numerator / denominator`` at 28 significant digits, whatever the thread's context.
+
+    Only the division is pinned; callers compute their sums in the ambient context.
+    """
+    return _DIV.divide(numerator, denominator)
 
 
 # --- micros (book-storage plan 2.1) --------------------------------------------

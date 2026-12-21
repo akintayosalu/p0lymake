@@ -1,9 +1,10 @@
-"""PROVISIONAL: smart-money plugin contracts; ``SignalRule`` is finalised in Phase 3.
+"""Smart-money plugin contracts: wallet scorers, signal rules and strategies.
 
-``WalletScorer`` and ``ScoringInput`` are final (docs/plans/phase2-wallets.md section 2.2).
-``SignalRule`` and ``SignalProposal`` are still provisional (docs/plans/phase1-foundation.md
-section 2.5). Scorers and rules are selected by a versioned ``PluginRef`` in config, never
-hard-coded into the pipeline (hard rule 6).
+Plugins are picked by a versioned ``PluginRef`` in config, never hard-coded into the
+pipeline (hard rule 6). Rules see orders in ``seen_at`` order and may keep state from
+what they were passed, never more.
+
+Plan: docs/plans/phase3-signals.md section 2.4.
 """
 
 from __future__ import annotations
@@ -16,19 +17,31 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
 
-from polymake.events.marketdata import TradeObserved
+from polymake.events.market import MarketContext
+from polymake.events.order import ExitPlan
 from polymake.events.primitives import ExactDecimal, Side
+from polymake.events.signal import SetRef, SmartFlowSignalPayload, WalletTradeSeenPayload
 from polymake.events.wallet import TokenClose, WalletPosition, WalletScore, WalletTrade
 
-__all__ = ["PluginRef", "ScoringInput", "SignalProposal", "SignalRule", "WalletScorer"]
+__all__ = [
+    "EntryOrder",
+    "PluginRef",
+    "RuleSkip",
+    "ScoringInput",
+    "SignalProposal",
+    "SignalRule",
+    "SmartTrade",
+    "Strategy",
+    "WalletScorer",
+]
 
 
 class PluginRef(BaseModel):
-    """Versioned reference to a scorer or rule definition."""
+    """Versioned reference to a scorer, rule or strategy definition."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    kind: Literal["wallet_scorer", "signal_rule"]
+    kind: Literal["wallet_scorer", "signal_rule", "strategy"]
     definition_id: str
     version: str
 
@@ -73,6 +86,22 @@ class SignalProposal(BaseModel):
     reason: str
 
 
+@dataclass(frozen=True)
+class SmartTrade:
+    """A smart wallet's order as a rule sees it; ``market`` is as known at ``seen_at``."""
+
+    order: WalletTradeSeenPayload
+    set_ref: SetRef
+    score: Decimal
+    rank: int
+    market: MarketContext
+
+
+@dataclass(frozen=True)
+class RuleSkip:
+    reason: str
+
+
 class SignalRule(Protocol):
     @property
     def definition_id(self) -> str: ...
@@ -80,14 +109,27 @@ class SignalRule(Protocol):
     @property
     def version(self) -> str: ...
 
-    def evaluate(
-        self,
-        trade: TradeObserved,
-        wallet_scores: Mapping[str, Decimal],
-        *,
-        now: datetime,
-    ) -> Sequence[SignalProposal]:
-        """Propose signals for ``trade``; ``now`` is an aware UTC datetime."""
+    def evaluate(self, trade: SmartTrade) -> SignalProposal | RuleSkip:
+        """Called in ``seen_at`` order; may keep state from earlier calls."""
         ...
 
     def reset(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class EntryOrder:
+    size: Decimal
+    limit_price: Decimal
+    exit_plan: ExitPlan
+
+
+class Strategy(Protocol):
+    @property
+    def definition_id(self) -> str: ...
+
+    @property
+    def version(self) -> str: ...
+
+    def entry(
+        self, signal: SmartFlowSignalPayload, market: MarketContext
+    ) -> EntryOrder | RuleSkip: ...

@@ -6,12 +6,14 @@ BS19; P1 to P5, BR1 to BR4, CF21) with the worked example in section 4.
 Market data publishes only these book events: a ``BandSnapshot`` holds the depth
 within ``band_width`` of each side's best price, and a ``BandDelta`` holds the
 recorded changes plus the levels that entered the band. ``BandBook`` is the one
-shared definition of how they replay.
+shared definition of how they replay. ``book_at`` and ``complement`` give a token's book
+as known strictly before a time (plan docs/plans/phase3-signals.md section 2.3).
 """
 
 from __future__ import annotations
 
-from datetime import datetime
+from collections.abc import Iterable
+from datetime import datetime, timedelta
 from decimal import Decimal
 from itertools import pairwise
 from typing import Final, Literal, Self
@@ -20,6 +22,7 @@ from uuid import NAMESPACE_DNS, UUID, uuid5
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from polymake.events.base import EventBase
+from polymake.events.feed import FeedName, FeedStatus, FeedStatusKind
 from polymake.events.primitives import (
     Component,
     MicroPrice,
@@ -30,7 +33,9 @@ from polymake.events.primitives import (
 )
 
 __all__ = [
+    "BAND_LOOKBACK",
     "BAND_NS",
+    "BREAKING_KINDS",
     "BandBook",
     "BandDelta",
     "BandDeltaPayload",
@@ -40,6 +45,8 @@ __all__ = [
     "PriceLevel",
     "SideLevel",
     "band_event_id",
+    "book_at",
+    "complement",
 ]
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
@@ -393,3 +400,83 @@ class BandBook:
         self._asks = {}
         self._width = 0
         self._run_id = None
+
+
+# --- book as known at a time (CF21) -------------------------------------------
+
+BAND_LOOKBACK = timedelta(hours=2)
+"""Only band events and feed statuses in ``[at - 2 h, at)`` are folded: a quiet book can
+go long without a snapshot."""
+BREAKING_KINDS: frozenset[FeedStatusKind] = frozenset(
+    {
+        FeedStatusKind.RESYNC_REQUESTED,
+        FeedStatusKind.UNSUBSCRIBED,
+        FeedStatusKind.DISCONNECTED,
+        FeedStatusKind.STOPPED,
+        FeedStatusKind.STARTED,
+    }
+)
+"""Feed status kinds that end a token's CF21-valid interval when they name the token
+(``STARTED`` and ``STOPPED`` name no tokens and end every token's interval)."""
+
+
+def _breaks(status: FeedStatus, token_id: str) -> bool:
+    p = status.payload
+    if p.feed is not FeedName.CLOB_MARKET or p.kind not in BREAKING_KINDS:
+        return False
+    return not p.token_ids or token_id in p.token_ids
+
+
+def book_at(
+    band_events: Iterable[BandEvent],
+    *,
+    at: datetime,
+    feed_events: Iterable[FeedStatus],
+) -> BandBook | None:
+    """One token's band book as known strictly before ``at``, honouring CF21.
+
+    Band events and feed statuses in ``[at - 2 h, at)`` are merged by ``ts`` (statuses
+    first on a tie, band events otherwise in the given store order). Every snapshot seeds
+    a fresh book. The book is discarded until the next snapshot on a ``local_seq`` break
+    within a run, a band event of another run, or a breaking feed status naming the token
+    (or all tokens). The token is the first band event's; other tokens are ignored.
+    ``None`` without a valid base.
+    """
+    start = at - BAND_LOOKBACK
+    band = [e for e in band_events if start <= e.ts < at]
+    if not band:
+        return None
+    token_id = band[0].payload.token_id
+    timeline: list[tuple[datetime, int, int, BandEvent | FeedStatus]] = [
+        (s.ts, 0, i, s)
+        for i, s in enumerate(feed_events)
+        if start <= s.ts < at and _breaks(s, token_id)
+    ]
+    timeline += [(e.ts, 1, i, e) for i, e in enumerate(band) if e.payload.token_id == token_id]
+    timeline.sort(key=lambda row: row[:3])
+
+    book: BandBook | None = None
+    last: tuple[UUID, int] | None = None  # (run_id, local_seq) of the previous band event
+    for _, _, _, e in timeline:
+        if isinstance(e, FeedStatus):
+            book = None
+            continue
+        p = e.payload
+        if last is not None and (p.run_id != last[0] or p.local_seq != last[1] + 1):
+            book = None
+        last = (p.run_id, p.local_seq)
+        if isinstance(e, BandSnapshot):
+            book = BandBook()
+        if book is not None:
+            book.apply(e)
+    if book is None or not book.has_base:
+        return None
+    return book
+
+
+def complement(book: BandBook) -> tuple[tuple[PriceLevel, ...], tuple[PriceLevel, ...]]:
+    """``(bids, asks)`` of the other outcome of a binary market: price ``1 - p``, sides
+    swapped, best last as in ``BandBook``."""
+    bids = tuple(PriceLevel(price=1 - lv.price, size=lv.size) for lv in book.asks())
+    asks = tuple(PriceLevel(price=1 - lv.price, size=lv.size) for lv in book.bids())
+    return bids, asks
