@@ -67,3 +67,11 @@ book array, `session_nba_ml.jsonl`) with `epoch` (string UUID) and `seq` (int) a
 `price_changes[]` entry. One counter per market is shared by both tokens (a change and its mirror carry the same `seq`), and
 subscribe-reply books carry neither key. The shape comes from `docs/polymarket/clob-ws-book-storage-rq.md` (F11, NEX sequencing
 page). These tests switch to F1's frames before I1.
+
+## events/golden/wallet.trade_seen.json, signal.smart_flow.json, strategy.order_intent.json, execution.order_filled.json, execution.order_rejected.json (phase 3 plan C1)
+Synthetic, built with `dump_event` (same canonical format, trailing newline). The two fills are copies of the
+`wallet.trades_fetched.json` row with price and size overridden (`1000 @ 0.46`, `1000 @ 0.48`); `ts = seen_at` is the
+trade's `at` plus 170 s. `event_id = UUID(int=0x20..0x24)` in that file order, each chained to the previous by
+`causation_id` (the fill and the rejection both point at the intent). Values follow the rules: the signal is
+`follow@1` (`strength = size × vwap = 2000 × 0.47 = 940.00`), the intent is `fixed@1` (limit 0.50, size 200.00,
+`exit_at` = kickoff 04:00 − 2 min), and the fill's `requested_size` is the intent's size.

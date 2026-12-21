@@ -2,6 +2,10 @@
 
 Plan: docs/plans/phase1-foundation.md section 2.3 (decisions O6, O11) and
 docs/plans/phase1-discovery.md section 2.1 (decisions OD8, OD9).
+
+``MarketIndex`` is an incremental fold: a query answers with only the events applied so
+far, so applying events in ``ts`` order gives no lookahead (docs/plans/phase3-signals.md
+section 2.3).
 """
 
 from __future__ import annotations
@@ -21,8 +25,10 @@ from polymake.events.primitives import (
 
 __all__ = [
     "LifecyclePayload",
+    "MarketContext",
     "MarketDiscovered",
     "MarketDiscoveredPayload",
+    "MarketIndex",
     "MarketInfo",
     "MarketLifecycleChanged",
     "OutcomeToken",
@@ -150,3 +156,69 @@ class MarketLifecycleChanged(EventBase):
     type: Literal["market.lifecycle_changed"] = "market.lifecycle_changed"
     schema_version: Literal[1] = 1
     payload: LifecyclePayload
+
+
+# --- market context as known so far --------------------------------------------
+
+
+class MarketContext(BaseModel):
+    model_config = _FROZEN
+
+    condition_id: str
+    token_ids: tuple[str, ...]
+    kickoff_at: UtcDatetime | None
+    sport: Sport
+    league: str | None
+    market_type: str | None
+    """``MarketInfo.sports_market_type``, verbatim."""
+
+
+class MarketIndex:
+    """Market contexts and resolutions from discovery events, as applied so far.
+
+    Kickoffs follow ``kickoffs_from``: a discovery sets the start, and a lifecycle event
+    moves it only if it changes the start and the market is already discovered; an
+    unknown start gives ``kickoff_at is None``.
+    """
+
+    def __init__(self) -> None:
+        self._contexts: dict[str, MarketContext] = {}
+        self._token_cid: dict[str, str] = {}
+        self._outcomes: dict[str, str] = {}
+
+    def apply(self, event: EventBase) -> None:
+        if isinstance(event, MarketDiscovered):
+            m = event.payload.market
+            ctx = MarketContext(
+                condition_id=m.condition_id,
+                token_ids=tuple(o.token_id for o in m.outcomes),
+                kickoff_at=m.game_start_at,
+                sport=m.sport,
+                league=m.league,
+                market_type=m.sports_market_type,
+            )
+            self._contexts[m.condition_id] = ctx
+            self._token_cid.update(dict.fromkeys(ctx.token_ids, m.condition_id))
+        elif isinstance(event, MarketLifecycleChanged):
+            p = event.payload
+            ctx = self._contexts.get(p.condition_id)
+            moved = p.new_game_start_at is not None or p.previous_game_start_at is not None
+            if moved and ctx is not None:
+                self._contexts[p.condition_id] = ctx.model_copy(
+                    update={"kickoff_at": p.new_game_start_at}
+                )
+            if p.resolution_kind is ResolutionKind.NORMAL and p.winning_token_id is not None:
+                self._outcomes[p.condition_id] = f"won:{p.winning_token_id}"
+            elif p.resolution_kind is ResolutionKind.FIFTY_FIFTY:
+                self._outcomes[p.condition_id] = "half"
+
+    def context(self, condition_id: str) -> MarketContext | None:
+        return self._contexts.get(condition_id)
+
+    def token(self, token_id: str) -> MarketContext | None:
+        cid = self._token_cid.get(token_id)
+        return None if cid is None else self._contexts.get(cid)
+
+    def outcome(self, condition_id: str) -> str | None:
+        """``"won:<token_id>"``, ``"half"``, or ``None`` (unresolved or unknown result)."""
+        return self._outcomes.get(condition_id)

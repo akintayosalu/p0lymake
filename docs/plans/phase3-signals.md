@@ -94,7 +94,7 @@ class OrderIntentPayload(BaseModel):
     purpose: Literal["entry", "exit"]
     strategy_id: str; strategy_version: str
     token_id: str; condition_id: str; side: Side
-    size: PositiveSize                          # shares, 2 dp
+    size: PositiveSize                          # shares; 2 dp on entry; exit = filled size
     limit_price: Price
     exit_plan: ExitPlan | None                  # required iff purpose == "entry"
     closes: UUID | None                         # entry intent's event_id; required iff "exit"
@@ -114,7 +114,7 @@ class OrderFilled(EventBase): ...               # "execution.order_filled", v1
 
 class OrderRejectedPayload(BaseModel):
     intent_id: UUID; venue: str; token_id: str
-    reason: Literal["no_book", "no_liquidity"]
+    reason: Literal["no_book", "no_liquidity", "retention"]
 
 class OrderRejected(EventBase): ...             # "execution.order_rejected", v1
 ```
@@ -153,14 +153,17 @@ class Strategy(Protocol):
     def entry(self, signal: SmartFlowSignalPayload, market: MarketContext) -> EntryOrder | RuleSkip: ...
 
 # venue.py: still provisional for Phases 4/5; additions only
-class Fill(BaseModel): price: Price; size: PositiveSize
-OrderAck.fills: tuple[Fill, ...] = ();  OrderAck.reason: str | None = None
+Fill = FillLevel                                 # alias of events.order.FillLevel
+OrderAck.fills: tuple[Fill, ...] = ();  OrderAck.reason: str | None = None   # rejection reason
+OrderAck.quote_source: Literal["own_book", "sibling_book"] | None = None      # for OrderFilled
 
 @dataclass(frozen=True)
 class Quote: bids: tuple[PriceLevel, ...]; asks: tuple[PriceLevel, ...]   # best last
              source: Literal["own_book", "sibling_book"]
+@dataclass(frozen=True)
+class NoQuote: reason: Literal["no_book", "retention"]
 class QuoteSource(Protocol):
-    async def quote(self, token_id: str, at: datetime) -> Quote | None: ...
+    async def quote(self, token_id: str, at: datetime) -> Quote | NoQuote: ...
 
 # handler.py: new
 class EventHandler(Protocol):
@@ -189,7 +192,7 @@ Acceptance:
 2. `WalletTradeSeenPayload` raises for no fills, for fills that differ in token, side or `tx_hash`, and for `seen_at < max(at)`. Fills `100 @ 0.40` and `300 @ 0.44` give `size == 400` and `vwap == Decimal("0.43")`.
 3. `group_fills` on rows A and B (same tx, token and side) and C (another tx) gives `[(A, B), (C,)]`. Two rows with `tx_hash == ""` group only when token, side and `at` all match.
 4. An entry intent without `exit_plan`, or an exit intent without `closes` (or with an `exit_plan`), raises. A float price raises.
-5. `OrderFilledPayload` raises if the level sizes sum above `requested_size`. Levels `0.49×100, 0.50×150` give `avg_price == Decimal("0.494")`.
+5. `OrderFilledPayload` raises if the level sizes sum above `requested_size`. Levels `0.49×100, 0.50×150` give `avg_price == Decimal("0.496")`.
 
 ### C2. events: `MarketIndex`, `book_at`, `complement` (pure)
 Files: `events/market.py`, `events/book.py`, `tests/events/test_market_index.py`, `tests/events/test_book_at.py`.
@@ -268,7 +271,7 @@ Acceptance:
 ### T1. strategy: `fixed@1` and the strategy engine
 Files: `strategy/fixed.py`, `strategy/engine.py`, `strategy/__init__.py` (registry), `tests/strategy/test_fixed.py`.
 Behaviour:
-- `fixed@1` (PD6): `limit = min(vwap + 0.03, 0.99)`, `size = floor_2dp(100 / limit)`, `exit_at = K − 2 min`.
+- `fixed@1` (PD6): `limit = min(vwap + 0.03, 0.99)`, `size = floor_2dp(100 / limit)`, `exit_at = K − 2 min`. `vwap + 0.03` is rounded half-up to the 0.01 tick before the 0.99 cap.
 - `StrategyEngine(ref)` accepts signals, market events, `OrderFilled` and `OrderRejected`.
   - One open or pending position per token: a further signal counts as `held`.
   - On an entry fill it emits the exit intent: SELL `filled_size`, `limit 0`, `ts = max(exit_at, fill ts)`, `closes` = the entry intent's id.
@@ -283,16 +286,16 @@ Acceptance:
 ### E1. execution: simulated venue, recorded quotes, OMS
 Files: `execution/venues/simulated.py`, `execution/oms.py`, `tests/execution/test_simulated.py`.
 Behaviour:
-- `quote_from(own_band, sibling_band, *, at, feed_events, recorder_alive_at) -> Quote | None` is pure. It uses `book_at` of the own token, else the `complement` of the sibling's book. It returns `None` if `recorder_alive_at` is missing or before `at − 5 min` (the `LIVENESS_WINDOW` rule of P2 C6).
+- `quote_from(own_band, sibling_band, *, at, feed_events, recorder_alive_at) -> Quote | NoQuote` is pure. It uses `book_at` of the own token, else the `complement` of the sibling's book. It returns `NoQuote("no_book")` if there is no book or `recorder_alive_at` is missing or before `at − 5 min` (the `LIVENESS_WINDOW` rule of P2 C6).
 - `SimulatedVenue(quotes, clock)`: `name "simulated"`, `mode PAPER`.
   - BUY walks the asks best first while `price ≤ limit`, up to `size`; SELL walks the bids while `price ≥ limit`.
-  - Partial fills are allowed. With no quote the ack is rejected with `no_book`; with nothing within the limit, `no_liquidity`. Nothing rests.
-- `Oms(venue)` accepts `OrderIntent` and calls `place_order`. It emits `OrderFilled` or `OrderRejected` with the intent's `ts` and `causation_id`. **It raises at construction if `venue.mode` is not `PAPER`** (rule 1 in this phase).
+  - Partial fills are allowed. With a `NoQuote` the ack is rejected with its reason (`no_book` or `retention`); with nothing within the limit, `no_liquidity`. Nothing rests. A fill ack carries `quote_source`.
+- `Oms(venue)` accepts `OrderIntent` and calls `place_order`. It emits `OrderFilled` (its `quote_source` from the ack) or `OrderRejected` (its reason from the ack) with the intent's `ts` and `causation_id`. **It raises at construction if `venue.mode` is not `PAPER`** (rule 1 in this phase).
 
 Acceptance:
 1. Asks `0.49×100, 0.50×300`, BUY 250 with limit 0.50: fills `0.49×100, 0.50×150`. With limit 0.49: a partial fill of 100. With limit 0.48: `no_liquidity`. No quote: `no_book`.
 2. SELL 150 into bids `0.47×100, 0.46×100` with limit 0: fills `0.47×100, 0.46×50`.
-3. `quote_from` with no own band and a sibling at bid 0.51 / ask 0.53 gives best ask 0.49 and `source="sibling_book"`. With `recorder_alive_at = at − 6m` it gives `None`.
+3. `quote_from` with no own band and a sibling at bid 0.51 / ask 0.53 gives best ask 0.49 and `source="sibling_book"`. With `recorder_alive_at = at − 6m` it gives `NoQuote("no_book")`.
 4. The `Oms` with a fake LIVE-mode venue raises. With the simulated venue, `OrderFilled` has `causation_id` = the intent id and `requested_size` = the intent's size.
 
 ### B1. backtest: replay driver (pure apart from the handlers)
@@ -342,7 +345,7 @@ Behaviour:
 - **`RecordedQuoteSource`:**
   - reads `read_book` for the token and its binary sibling over `[t−2h, t)`
   - takes the feed statuses in that window and the liveness evidence (P2-S11d pattern), then calls `quote_from`
-  - for `t < now − 29 d` it reads nothing and counts `retention`
+  - for `t < now − 29 d` it reads nothing and returns `NoQuote("retention")`
 - **Runs:** one per delay × following, each with a fresh engine, strategy, venue, OMS and `SimClock`. Print the report and the funnel, and write the CSV ledger if asked.
 - **Exit codes:** 0 ok, 1 on failure, 2 for a config error (no store is opened). The command reads no environment.
 
@@ -424,7 +427,7 @@ Acceptance (`tmp_path` stores built in the test):
 | PD2 | Fill model | **a** cross at seen_at by walking the recorded band asks up to the limit (exit: walk the bids); the sibling's complement when the own book is missing · **b** last trade plus a modelled spread | **a** |
 | PD3 | Exits reported | **a** kickoff only · **b** resolution only · **c** both from the same entry | **c**: kickoff exit at `K − 2 min` into the bids (D1), plus hold to resolution |
 | PD4 | Wallet subsets (followings) | all `sports_pnl@1` · top 20 by `sports_pnl@1` score (mostly snipers) · top 20 by robust profit (`sports_pnl@2`, W1) · `pre_kickoff@1` (empty today) | **all four** (the last reports 0 until it has wallets) |
-| PD5 | `follow@1` thresholds | BUY; moneyline; `seen_at ≤ K − 10 min`; order notional ≥ $100; vwap 0.10 to 0.90; skip if the wallet already bought another outcome of the market; once per wallet and market | **as listed**. A stricter variant (for example ≥ $1,000) is a cheap `follow@2` later |
+| PD5 | `follow@1` thresholds | BUY; moneyline; `seen_at ≤ K − 10 min`; order notional ≥ $100; vwap 0.10 to 0.90; skip if the wallet already bought another outcome of the market; once per wallet and market | Draft recommendation: as listed. **Picked: two versions, $25 and $1,000 (see 7.1).** |
 | PD6 | `fixed@1` | $100 per entry; limit = smart vwap + 3¢ (cap 0.99); one position per token; exit lead 2 min | **as listed** |
 | PD7 | Delay grid | 0 (oracle) / 60 / 170 / 300 s, optionally + 600 | **0 / 60 / 170 / 300** |
 | PD8 | Fee models | gross · intl θ 0.05 · US API θ 0.0695 · US with 70% rebate θ 0.02085 (to 2026-12-31); taker on both kickoff legs | **report all four; headline US 0.0695** (the rebate is temporary) |
