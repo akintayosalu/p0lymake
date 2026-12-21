@@ -11,4 +11,5 @@ Start from https://docs.polymarket.com (International: public data, close-only f
 - `lifecycle-and-ws-sequencing.md`: market lifecycle and WS ordering.
 - `sports-kickoff-resting-orders.md`: kickoff behaviour for resting orders.
 - `polymarket-us-api.md`: Polymarket US execution API.
+- `phase3-signals-backtest.md`: Phase 3 live wallet polling, backtest price sources (prices-history), fees (Intl and US), on-chain attribution options.
 - `data-api-wallets.md`: Data API v2 (trades, positions, activity, leaderboard, resolutions), rate limits, and the NEX wallet-join problem.
