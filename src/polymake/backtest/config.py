@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from polymake.events.primitives import UtcDatetime
 
-__all__ = ["BacktestConfig", "FollowingConfig", "Ref"]
+__all__ = ["BacktestConfig", "FollowingConfig", "Ref", "check_followings"]
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
 
@@ -38,6 +38,15 @@ class FollowingConfig(BaseModel):
     set: Ref
     """The scorer whose sets are followed, re-scored at each UTC midnight (PD11)."""
     max_rank: Annotated[int, Field(ge=1, strict=True)] | None = None
+
+
+def check_followings(followings: tuple[FollowingConfig, ...]) -> tuple[FollowingConfig, ...]:
+    """Refuse a repeated name or a repeated (rule, set, max_rank)."""
+    if len({f.name for f in followings}) != len(followings):
+        raise ValueError("duplicate following name")
+    if len({(f.rule, f.set, f.max_rank) for f in followings}) != len(followings):
+        raise ValueError("duplicate following (same rule, set and max_rank)")
+    return followings
 
 
 class BacktestConfig(BaseModel):
@@ -64,6 +73,8 @@ class BacktestConfig(BaseModel):
     def _absolute_path(cls, v: Path | None) -> Path | None:
         return None if v is None else v.expanduser().absolute()
 
+    _followings = field_validator("followings")(check_followings)
+
     @field_validator("delays")
     @classmethod
     def _unique_delays(cls, v: tuple[int, ...]) -> tuple[int, ...]:
@@ -73,12 +84,6 @@ class BacktestConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> Self:
-        names = [f.name for f in self.followings]
-        if len(set(names)) != len(names):
-            raise ValueError("duplicate following name")
-        keys = [(f.rule, f.set, f.max_rank) for f in self.followings]
-        if len(set(keys)) != len(keys):
-            raise ValueError("duplicate following (same rule, set and max_rank)")
         if self.start is not None and self.end is not None and self.start >= self.end:
             raise ValueError("start must be before end")
         return self

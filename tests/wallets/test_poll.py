@@ -122,6 +122,7 @@ async def test_one_wallets_error_does_not_stop_the_others(
     assert len(events) == len(group_fills(_trade(r) for r in _P1))
     assert {e.payload.wallet for e in events} == {W}
     assert poller.failed == 1
+    assert poller.polled == {W}
 
 
 async def test_poll_that_hits_the_page_cap_is_counted_truncated() -> None:
@@ -136,3 +137,17 @@ async def test_poll_that_hits_the_page_cap_is_counted_truncated() -> None:
     await poller.poll_once([W])
     assert poller.truncated == 1
     await client.aclose()
+
+
+async def test_same_fills_give_the_same_event_ids_whenever_they_are_polled(
+    api: tuple[_Api, TradePoller],
+) -> None:
+    fake, poller = api
+    first = await poller.poll_once([W])
+    later = FixedClock(NOW + timedelta(hours=1))
+    client = HttpDataApiClient(transport=httpx.MockTransport(fake), sleep=_no_sleep, clock=later)
+    second = await TradePoller(client, clock=later, start=START).poll_once([W])
+    await client.aclose()
+    assert [e.event_id for e in second] == [e.event_id for e in first]
+    assert len({e.event_id for e in first}) == len(first)
+    assert {e.payload.seen_at for e in second} == {NOW + timedelta(hours=1)}

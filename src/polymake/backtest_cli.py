@@ -28,6 +28,7 @@ from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from time import monotonic
 
+from polymake._cli import ConfigError, SystemClock, configure_stderr_logging, load_model
 from polymake.backtest.config import BacktestConfig, Ref
 from polymake.backtest.replay import SimClock, orders_seen, run
 from polymake.backtest.report import (
@@ -65,15 +66,7 @@ from polymake.wallets.config import WalletsConfig
 from polymake.wallets.history import History, fold
 from polymake.wallets.score import score_all
 from polymake.wallets.scorers import REGISTRY as SCORERS
-from polymake.wallets_cli import (
-    MAX_BOOK_AGE,
-    ConfigError,
-    SystemClock,
-    bands_before,
-    configure_logging,
-    latest_event_before,
-    load_model,
-)
+from polymake.wallets_cli import MAX_BOOK_AGE, bands_before, latest_event_before
 from polymake.wallets_cli import load_config as load_wallets_config
 
 __all__ = ["Job", "RecordedQuoteSource", "load_job", "main", "smart_sets"]
@@ -349,7 +342,7 @@ def main(argv: Sequence[str] | None = None, *, clock: Clock | None = None) -> in
     except ConfigError as e:
         print(f"polymake-backtest: {e}", file=sys.stderr)
         return 2
-    teardown = configure_logging()
+    teardown = configure_stderr_logging()
     try:
         return asyncio.run(_backtest(job, clock=SystemClock() if clock is None else clock))
     except Exception:

@@ -19,17 +19,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import fcntl
 import json
 import logging
 import os
 import shutil
-import signal
 import sqlite3
 import sys
 import time
 import tomllib
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
@@ -40,6 +38,13 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from polymake._cli import (
+    SystemClock,
+    release_lock,
+    run_until_signalled,
+    take_lock,
+    validation_problems,
+)
 from polymake.bus import InProcessBus
 from polymake.contracts.bus import BackpressurePolicy, Subscription
 from polymake.contracts.clock import Clock
@@ -197,11 +202,7 @@ def load_config(path: Path | None) -> RunnerConfig:
     try:
         return RunnerConfig.model_validate(data)
     except ValidationError as e:
-        problems = "; ".join(
-            f"{'.'.join(str(part) for part in err['loc']) or '<root>'}: {err['msg']}"
-            for err in e.errors()
-        )
-        raise ConfigError(f"{path}: {problems}") from e
+        raise ConfigError(f"{path}: {validation_problems(e)}") from e
 
 
 # --------------------------------------------------------------------------- RN2 logging
@@ -607,13 +608,6 @@ _LOCK_FILE = "polymake.lock"
 _FEED_SUBSCRIPTION = "runner.feed"
 
 
-class SystemClock:
-    """Wall-clock UTC. Safe from any thread (the store reads it on its worker thread)."""
-
-    def now(self) -> datetime:
-        return datetime.now(UTC)
-
-
 @dataclass(frozen=True, kw_only=True)
 class SessionDeps:
     """What ``run_session`` needs from outside (RN4a). The caller owns and closes ``gamma``."""
@@ -638,7 +632,7 @@ async def run_session(cfg: RunnerConfig, deps: SessionDeps) -> int:
     """
     lock_path = cfg.data_dir / _LOCK_FILE
     _log.info("startup: lock %s", lock_path)
-    fd = _take_lock(lock_path)
+    fd = take_lock(lock_path, _log)
     if fd is None:
         return 2
     try:
@@ -646,38 +640,7 @@ async def run_session(cfg: RunnerConfig, deps: SessionDeps) -> int:
         return 2 if prepared is None else await _Session(cfg, deps, *prepared).run()
     finally:
         _log.info("shutdown: lock released")
-        _release_lock(fd)
-
-
-def _take_lock(path: Path) -> int | None:
-    """``flock`` the lock file and write our pid into it; None (fd closed) on any failure."""
-    fd = -1
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            holder = os.read(fd, 32).decode("ascii", "replace").strip() or "unknown"
-            _log.error("refusing to start: %s is held by pid %s", path, holder)
-        else:
-            os.ftruncate(fd, 0)
-            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-            return fd
-    except OSError as e:
-        _log.error("refusing to start: cannot take the lock %s: %s", path, e)
-    if fd >= 0:
-        os.close(fd)
-    return None
-
-
-def _release_lock(fd: int) -> None:
-    """Empty the lock file (no stale pid), unlock and close."""
-    try:
-        os.ftruncate(fd, 0)
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+        release_lock(fd)
 
 
 def _low_disk(cfg: RunnerConfig, free: int) -> str | None:
@@ -1052,9 +1015,6 @@ class _Session:
 
 # --------------------------------------------------------------------------- RN5 entry point
 
-_SIGNALS = (signal.SIGINT, signal.SIGTERM)
-_FORCED_EXIT = 130
-
 
 def main(argv: Sequence[str] | None = None) -> int:
     """The ``polymake`` command (RN5). Exit codes: 0, 1, 2 as ``run_session``; 130 forced."""
@@ -1093,40 +1053,19 @@ async def _run(cfg: RunnerConfig, run_id: UUID) -> int:
     The first signal sets ``stop``; a second cancels the session (its ``finally`` still closes
     the store) and gives 130 (RN11). The previous handlers are restored afterwards.
     """
-    loop = asyncio.get_running_loop()
-    stop = asyncio.Event()
     async with HttpGammaClient(cfg.discovery) as gamma:
-        deps = SessionDeps(
-            run_id=run_id,
-            clock=SystemClock(),
-            gamma=gamma,
-            ws=WebsocketsTransport(cfg.marketdata),
-            stop=stop,
-        )
-        session = asyncio.create_task(run_session(cfg, deps), name="session")
-        forced = False
 
-        def on_signal(sig: signal.Signals) -> None:
-            nonlocal forced
-            if not stop.is_set():
-                _log.warning("%s: stopping (send it again to force the exit)", sig.name)
-                stop.set()
-            elif not forced:
-                _log.warning("%s again: forcing the exit; the store is still closed", sig.name)
-                forced = True
-                session.cancel()
+        def session(stop: asyncio.Event) -> Coroutine[Any, Any, int]:
+            deps = SessionDeps(
+                run_id=run_id,
+                clock=SystemClock(),
+                gamma=gamma,
+                ws=WebsocketsTransport(cfg.marketdata),
+                stop=stop,
+            )
+            return run_session(cfg, deps)
 
-        previous = {s: signal.getsignal(s) for s in _SIGNALS}
-        for s in _SIGNALS:
-            loop.add_signal_handler(s, on_signal, s)
-        try:
-            await asyncio.wait({session})
-        finally:
-            for s, handler in previous.items():
-                loop.remove_signal_handler(s)
-                if handler is not None:
-                    signal.signal(s, handler)
-        return _FORCED_EXIT if forced else session.result()
+        return await run_until_signalled(session, _log)
 
 
 if __name__ == "__main__":
