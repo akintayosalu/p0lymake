@@ -32,6 +32,7 @@ from pydantic import ValidationError
 
 from polymake.contracts.clock import Clock
 from polymake.events.base import EventBase
+from polymake.events.book import BAND_LOOKBACK
 from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
 from polymake.events.primitives import Component, utc_now
@@ -46,7 +47,6 @@ from polymake.events.wallet import (
 )
 from polymake.store.sqlite import SqliteEventStore
 from polymake.wallets.closes import (
-    BAND_LOOKBACK,
     LIVENESS_WINDOW,
     Kickoff,
     kickoffs_from,

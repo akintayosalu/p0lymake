@@ -1,6 +1,7 @@
-"""``sports_pnl@1``: profitable sports bettors by net ROI (plan phase2-wallets, S8, OP3, OP4).
+"""``sports_pnl``: profitable sports bettors (plan phase2-wallets S8; phase3-signals W1).
 
-Thresholds are pinned here for version "1" (OP6); changing one means a new version.
+Thresholds are pinned here for every version (OP6); changing one means a new version.
+@1 scores by net ROI and @2 by robust PnL; both select the same wallets.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from polymake.wallets.history import known_at
 from polymake.wallets.parse import league_of
 from polymake.wallets.scorers.common import MarketMakerRule, cost, is_market_maker, net_pnl
 
-__all__ = ["SportsPnlV1"]
+__all__ = ["SportsPnlV1", "SportsPnlV2"]
 
 LEAGUES = frozenset({"nba", "nfl", "epl", "lal", "bun", "sea", "fl1", "ucl"})
 LOOKBACK = timedelta(days=180)
@@ -23,11 +24,12 @@ MARKET_MAKER = MarketMakerRule(Decimal("0.5"), Decimal(100), 5)
 MIN_MARKETS = 30
 MIN_ROI = Decimal("0.05")
 MIN_ROBUST_PNL = Decimal(1000)
-_QUANTUM = Decimal("0.0001")
 
 
 class SportsPnlV1:
     """Selects wallets with >= 30 markets, ROI >= 5% and PnL minus the best market >= $1,000."""
+
+    _VERSION = "1"
 
     @property
     def definition_id(self) -> str:
@@ -35,7 +37,10 @@ class SportsPnlV1:
 
     @property
     def version(self) -> str:
-        return "1"
+        return self._VERSION
+
+    def _score(self, roi: Decimal, robust: Decimal) -> Decimal:
+        return roi.quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
 
     def score(self, data: ScoringInput, *, as_of: datetime) -> Sequence[WalletScore]:
         since = as_of - LOOKBACK
@@ -44,14 +49,26 @@ class SportsPnlV1:
             scored = [
                 p for p in rows if league_of(p.event_slug) in LEAGUES and known_at(p) >= since
             ]
-            result = _score_wallet(wallet, scored)
+            result = _select(scored)
             if result is not None:
-                selected.append(result)
+                n, roi, robust = result
+                score = self._score(roi, robust)
+                selected.append(WalletScore(wallet=wallet, score=score, n_markets=n, capped=False))
         selected.sort(key=lambda s: (-s.score, s.wallet))
         return selected
 
 
-def _score_wallet(wallet: str, rows: Sequence[WalletPosition]) -> WalletScore | None:
+class SportsPnlV2(SportsPnlV1):
+    """@1's selection, scored by robust PnL (total minus the single best market)."""
+
+    _VERSION = "2"
+
+    def _score(self, roi: Decimal, robust: Decimal) -> Decimal:
+        return robust.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+
+
+def _select(rows: Sequence[WalletPosition]) -> tuple[int, Decimal, Decimal] | None:
+    """``(n_markets, roi, robust)`` of a selected wallet, else ``None``."""
     pnl_by_market: dict[str, Decimal] = {}
     cost_by_market: dict[str, Decimal] = {}
     for p in rows:
@@ -68,5 +85,4 @@ def _score_wallet(wallet: str, rows: Sequence[WalletPosition]) -> WalletScore | 
     robust = pnl - max(pnl_by_market.values())
     if roi < MIN_ROI or robust < MIN_ROBUST_PNL or is_market_maker(rows, MARKET_MAKER):
         return None
-    score = roi.quantize(_QUANTUM, rounding=ROUND_HALF_EVEN)
-    return WalletScore(wallet=wallet, score=score, n_markets=n, capped=False)
+    return n, roi, robust

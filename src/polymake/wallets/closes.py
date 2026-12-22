@@ -11,18 +11,15 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Literal
-from uuid import UUID
 
 from polymake.events.base import EventBase
-from polymake.events.book import BandBook, BandEvent, BandSnapshot
-from polymake.events.feed import FeedName, FeedStatus, FeedStatusKind
+from polymake.events.book import BandEvent, book_at
+from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
 from polymake.events.wallet import TokenClose, WalletTrade
 from polymake.wallets.history import History
 
 __all__ = [
-    "BAND_LOOKBACK",
-    "BREAKING_KINDS",
     "LIVENESS_WINDOW",
     "RESOLVE_DELAY",
     "TRADE_WINDOW",
@@ -36,20 +33,6 @@ __all__ = [
 
 _Source = Literal["band_mid", "band_sibling", "data_api_trade", "none"]
 
-BAND_LOOKBACK = timedelta(hours=2)
-"""Band events and feed statuses in ``[K - 2 h, K)`` are folded (C6): a quiet book can go
-long without a snapshot (BS7 snapshots only after a book message)."""
-BREAKING_KINDS: frozenset[FeedStatusKind] = frozenset(
-    {
-        FeedStatusKind.RESYNC_REQUESTED,
-        FeedStatusKind.UNSUBSCRIBED,
-        FeedStatusKind.DISCONNECTED,
-        FeedStatusKind.STOPPED,
-        FeedStatusKind.STARTED,
-    }
-)
-"""Feed status kinds that end a token's CF21-valid interval when they name the token
-(``STARTED`` and ``STOPPED`` name no tokens and end every token's interval)."""
 LIVENESS_WINDOW = timedelta(minutes=5)
 """Band sources count only if the recording run wrote some event in ``[K - 5 min, K)``: an
 outage that writes no status (crash, kill, sleep) must not leave a stale mid."""
@@ -91,58 +74,16 @@ def kickoffs_from(events: Iterable[EventBase]) -> dict[str, Kickoff]:
     }
 
 
-def _breaks(status: FeedStatus, token_id: str) -> bool:
-    """Does this CLOB feed status end ``token_id``'s valid interval (CF21)?"""
-    p = status.payload
-    if p.feed is not FeedName.CLOB_MARKET or p.kind not in BREAKING_KINDS:
-        return False
-    return not p.token_ids or token_id in p.token_ids
-
-
 def band_mid(
     band_events: Iterable[BandEvent],
     *,
     kickoff: datetime,
     feed_events: Iterable[FeedStatus],
 ) -> Decimal | None:
-    """Mid of one token's band book at ``kickoff``, honouring CF21 (plan S11 close step 1, C6).
-
-    Band events and feed statuses in ``[kickoff - 2 h, kickoff)`` are merged by ``ts``
-    (statuses first on a tie, band events otherwise in the given store order). Every
-    snapshot seeds a fresh book, so the result comes from the latest snapshot and the
-    deltas after it. The book is discarded until the next snapshot on a ``local_seq``
-    break within a run, a band event of another run, or a breaking feed status naming the
-    token (or all tokens). The token is the first band event's; events of other tokens are
-    ignored. ``None`` without a valid base or without both a best bid and a best ask.
-    """
-    start = kickoff - BAND_LOOKBACK
-    band = [e for e in band_events if start <= e.ts < kickoff]
-    if not band:
-        return None
-    token_id = band[0].payload.token_id
-    timeline: list[tuple[datetime, int, int, BandEvent | FeedStatus]] = [
-        (s.ts, 0, i, s)
-        for i, s in enumerate(feed_events)
-        if start <= s.ts < kickoff and _breaks(s, token_id)
-    ]
-    timeline += [(e.ts, 1, i, e) for i, e in enumerate(band) if e.payload.token_id == token_id]
-    timeline.sort(key=lambda row: row[:3])
-
-    book: BandBook | None = None
-    last: tuple[UUID, int] | None = None  # (run_id, local_seq) of the previous band event
-    for _, _, _, e in timeline:
-        if isinstance(e, FeedStatus):
-            book = None
-            continue
-        p = e.payload
-        if last is not None and (p.run_id != last[0] or p.local_seq != last[1] + 1):
-            book = None
-        last = (p.run_id, p.local_seq)
-        if isinstance(e, BandSnapshot):
-            book = BandBook()
-        if book is not None:
-            book.apply(e)
-    if book is None or not book.has_base:
+    """Mid of ``book_at(kickoff)`` (plan S11 close step 1, C6); ``None`` unless both a best
+    bid and a best ask exist."""
+    book = book_at(band_events, at=kickoff, feed_events=feed_events)
+    if book is None:
         return None
     bid, ask = book.best_bid(), book.best_ask()
     if bid is None or ask is None:

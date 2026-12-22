@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 
 from polymake.contracts.plugins import PluginRef, WalletScorer
 from polymake.wallets.scorers.pre_kickoff import PreKickoffV1
-from polymake.wallets.scorers.sports_pnl import SportsPnlV1
+from polymake.wallets.scorers.sports_pnl import SportsPnlV1, SportsPnlV2
 
 __all__ = ["REGISTRY", "UnknownScorerError", "resolve"]
 
@@ -17,6 +17,7 @@ class UnknownScorerError(LookupError):
 
 REGISTRY: Mapping[tuple[str, str], Callable[[], WalletScorer]] = {
     ("sports_pnl", "1"): SportsPnlV1,
+    ("sports_pnl", "2"): SportsPnlV2,
     ("pre_kickoff", "1"): PreKickoffV1,
 }
 

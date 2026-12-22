@@ -66,8 +66,11 @@ def lost(i: int, *, pnl: int, cost: int, run: PositionRun = "REDEEMABLE") -> Wal
     )
 
 
-def run_scorer(**wallets: list[WalletPosition]) -> dict[str, tuple[Decimal, int, bool]]:
-    scorer = resolve(PluginRef(kind="wallet_scorer", definition_id="sports_pnl", version="1"))
+def run_scorer(
+    version: str = "1", /, **wallets: list[WalletPosition]
+) -> dict[str, tuple[Decimal, int, bool]]:
+    ref = PluginRef(kind="wallet_scorer", definition_id="sports_pnl", version=version)
+    scorer = resolve(ref)
     data = ScoringInput(positions={w: rows for w, rows in wallets.items()}, trades={}, closes={})
     return {s.wallet: (s.score, s.n_markets, s.capped) for s in scorer.score(data, as_of=AS_OF)}
 
@@ -198,3 +201,43 @@ def test_equal_scores_order_by_wallet_and_output_is_deterministic() -> None:
     # Higher score first, whatever the wallet order.
     ranked = run_scorer(**{W1: winners(30), W2: winners(30, pnl=200)})
     assert list(ranked) == [W2, W1]
+
+
+# --- sports_pnl@2: same selection, score = robust PnL (plan phase3-signals, W1) ---------
+
+_S8_CASES: dict[str, list[WalletPosition]] = {
+    "1-selected": winners(30),
+    "2-29-markets": winners(29),
+    "3-one-big-win": [pos(0, pnl=5000)] + [pos(i, pnl=-50) for i in range(1, 30)],
+    "4-out-of-scope": [*winners(29), *_other_side("fifwc")],
+    "4-stale": [*winners(30), *_other_side("stale")],
+    "5-both-sides": [*winners(29), pos(29, pnl=60, cost=500), pos(29, pnl=40, cost=500, side=1)],
+    "6-closed-fee": [*winners(29), pos(29, pnl=100, fees=2)],
+    "6-unredeemed-losers": winners(30) + [lost(100 + i, pnl=-300, cost=300) for i in range(10)],
+    "7-two-sided-16": winners(30) + [pos(i, side=1, pnl=0, size="0.01") for i in range(16)],
+    "7-two-sided-15": winners(30) + [pos(i, side=1, pnl=0, size="0.01") for i in range(15)],
+    "8-spread-5": _small_large(16, 5),
+    "8-spread-3": _small_large(16, 3),
+    "8-median-large": _small_large(14, 5),
+}
+
+
+@pytest.mark.parametrize("rows", list(_S8_CASES.values()), ids=list(_S8_CASES))
+def test_v2_selects_exactly_what_v1_selects(rows: list[WalletPosition]) -> None:
+    assert set(run_scorer("2", **{W1: rows})) == set(run_scorer("1", **{W1: rows}))
+
+
+def test_v2_score_is_robust_pnl_to_the_cent() -> None:
+    # 30 markets at +100: total 3000 minus the best market 100.
+    assert run_scorer("2", **{W1: winners(30)})[W1] == (D("2900.00"), 30, False)
+
+
+def test_v2_ranks_higher_robust_pnl_first_even_with_lower_roi() -> None:
+    wallets = {W1: winners(30, pnl=200), W2: winners(100)}  # ROI 0.2 / 5800 vs 0.1 / 9900
+    assert list(run_scorer("1", **wallets)) == [W1, W2]
+    assert list(run_scorer("2", **wallets)) == [W2, W1]
+
+
+def test_registry_resolves_v2() -> None:
+    scorer = resolve(PluginRef(kind="wallet_scorer", definition_id="sports_pnl", version="2"))
+    assert (scorer.definition_id, scorer.version) == ("sports_pnl", "2")
