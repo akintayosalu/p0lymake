@@ -29,6 +29,12 @@ kind = "wallet_scorer"
 definition_id = "sports_pnl"
 version = "1"
 
+# The shadow watcher's top-20 sports_pnl@2 followings (config/signals.toml) need this set.
+[[scorers]]
+kind = "wallet_scorer"
+definition_id = "sports_pnl"
+version = "2"
+
 [[scorers]]
 kind = "wallet_scorer"
 definition_id = "pre_kickoff"

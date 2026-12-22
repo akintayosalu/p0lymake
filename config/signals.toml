@@ -1,0 +1,61 @@
+# Phase 3 live shadow signals (docs/plans/phase3-signals.md, L2; docs/runbook-signals.md).
+# No credentials belong here: the public Data API needs none. Places no orders.
+# Run: polymake-signals shadow --config config/signals-local.toml (an untracked copy).
+config_version = 1
+
+# The wallets job's config; its store_path is the wallets store, read here read-only.
+wallets_config = "config/wallets-local.toml"
+# The recorder's live store, read-only (market events, re-read every 10 min).
+recording_store_path = "~/polymake-data/events.sqlite"
+# This command's own store. The wallets store, a recording store or any events.sqlite is refused.
+store_path = "~/polymake-data/signals.sqlite"
+
+# How far back a wallet's first poll starts (ISO 8601 duration).
+start_lookback = "PT15M"
+
+# The backtest's 8 followings (config/backtest.toml, same names): follow@1 ($25+) and
+# follow@2 ($1,000+) x 4 wallet subsets. A set needs a stored set: every scorer named here must
+# be in the wallets config's [[scorers]] (sports_pnl@2 too), with `score` run daily.
+[[followings]]
+name = "follow1-pnl1-all"
+rule = { definition_id = "follow", version = "1" }
+set = { definition_id = "sports_pnl", version = "1" }
+
+[[followings]]
+name = "follow1-pnl1-top20"
+rule = { definition_id = "follow", version = "1" }
+set = { definition_id = "sports_pnl", version = "1" }
+max_rank = 20
+
+[[followings]]
+name = "follow1-pnl2-top20"
+rule = { definition_id = "follow", version = "1" }
+set = { definition_id = "sports_pnl", version = "2" }
+max_rank = 20
+
+[[followings]]
+name = "follow1-prek1-all"
+rule = { definition_id = "follow", version = "1" }
+set = { definition_id = "pre_kickoff", version = "1" }
+
+[[followings]]
+name = "follow2-pnl1-all"
+rule = { definition_id = "follow", version = "2" }
+set = { definition_id = "sports_pnl", version = "1" }
+
+[[followings]]
+name = "follow2-pnl1-top20"
+rule = { definition_id = "follow", version = "2" }
+set = { definition_id = "sports_pnl", version = "1" }
+max_rank = 20
+
+[[followings]]
+name = "follow2-pnl2-top20"
+rule = { definition_id = "follow", version = "2" }
+set = { definition_id = "sports_pnl", version = "2" }
+max_rank = 20
+
+[[followings]]
+name = "follow2-prek1-all"
+rule = { definition_id = "follow", version = "2" }
+set = { definition_id = "pre_kickoff", version = "1" }

@@ -5,7 +5,8 @@ newest ``at`` seen for the wallet, or the caller's ``start`` before any row). Th
 covers same-second ties and late-indexed rows; rows are deduped on the S1 trade key, and
 keys older than the next ``start`` are forgotten. Only new fills are grouped into orders,
 so a fill indexed after its order was emitted becomes its own order event (rare).
-Every league is kept; pacing and retries are the source's.
+Every league is kept; pacing and retries are the source's. An order's ``event_id`` is derived
+from the wallet and its fills' S1 keys only, so any poller seeing the same fills gives the same id.
 
 Plan: docs/plans/phase3-signals.md step L1. API facts: docs/polymarket/phase3-signals-backtest.md.
 """
@@ -16,6 +17,7 @@ import asyncio
 import logging
 from collections.abc import Iterable
 from datetime import datetime, timedelta
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from polymake.contracts import Clock
 from polymake.events.primitives import Component
@@ -25,13 +27,23 @@ from polymake.wallets.data_api import DataApiError, DataApiSource, iter_pages
 from polymake.wallets.history import TradeKey, trade_key
 from polymake.wallets.parse import DataApiParseError, parse_trade
 
-__all__ = ["OVERLAP", "TradePoller"]
+__all__ = ["OVERLAP", "TradePoller", "order_id"]
 
 logger = logging.getLogger(__name__)
 
 OVERLAP = timedelta(seconds=600)
 _LIMIT = 100
 _MAX_PAGES = 10
+_ID_NAMESPACE = uuid5(NAMESPACE_URL, "polymake.wallets.poll.WalletTradeSeen")
+
+
+def order_id(wallet: str, fills: Iterable[WalletTrade]) -> UUID:
+    """``uuid5`` of the wallet and the sorted S1 keys of ``fills``; no poll time."""
+    keys = sorted(
+        f"{tx}|{token}|{side.value}|{price.normalize():f}|{size.normalize():f}|{at.isoformat()}"
+        for tx, token, side, price, size, at in map(trade_key, fills)
+    )
+    return uuid5(_ID_NAMESPACE, "\n".join([wallet.lower(), *keys]))
 
 
 class TradePoller:
@@ -39,7 +51,7 @@ class TradePoller:
 
     ``failed`` counts wallet polls lost to a Data API error; ``bad_rows`` counts rows
     skipped as unparsable; ``truncated`` counts polls that hit the page cap with rows left.
-    All are cumulative.
+    All are cumulative. ``polled`` holds the wallets with at least one successful poll.
     """
 
     def __init__(self, source: DataApiSource, *, clock: Clock, start: datetime) -> None:
@@ -51,6 +63,7 @@ class TradePoller:
         self.failed = 0
         self.bad_rows = 0
         self.truncated = 0
+        self.polled: set[str] = set()
 
     async def poll_once(self, wallets: Iterable[str]) -> list[WalletTradeSeen]:
         """One request run per wallet; new orders in ``(seen_at, at)`` order."""
@@ -93,6 +106,7 @@ class TradePoller:
             # Rows come newest first, so the oldest rows past the cap are never fetched.
             self.truncated += 1
             logger.warning("wallet %s: poll hit %d pages; older rows dropped", wallet, pages)
+        self.polled.add(wallet)
         now = self._clock.now()
         seen = self._seen.setdefault(wallet, set())
         new = [t for k, t in got.items() if k not in seen]
@@ -109,4 +123,6 @@ class TradePoller:
         # A local clock behind the venue's must not fail validation (seen_at >= at).
         seen_at = max(now, *(f.at for f in fills))
         payload = WalletTradeSeenPayload(wallet=wallet, fills=fills, seen_at=seen_at)
-        return WalletTradeSeen(ts=seen_at, source=Component.WALLETS, payload=payload)
+        return WalletTradeSeen(
+            event_id=order_id(wallet, fills), ts=seen_at, source=Component.WALLETS, payload=payload
+        )

@@ -20,22 +20,19 @@ import argparse
 import asyncio
 import logging
 import sys
-import time
-import tomllib
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
-from pydantic import BaseModel, ValidationError
-
+from polymake._cli import ConfigError, SystemClock, configure_stderr_logging, load_model
 from polymake.contracts.clock import Clock
 from polymake.events.base import EventBase
 from polymake.events.book import BAND_LOOKBACK, BandEvent
 from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
-from polymake.events.primitives import Component, utc_now
+from polymake.events.primitives import Component
 from polymake.events.wallet import (
     ClosesResolved,
     ClosesResolvedPayload,
@@ -64,7 +61,6 @@ __all__ = [
     "ConfigError",
     "SystemClock",
     "bands_before",
-    "configure_logging",
     "latest_event_before",
     "load_config",
     "load_model",
@@ -73,7 +69,6 @@ __all__ = [
 
 _log = logging.getLogger(__name__)
 
-_CONFIG_VERSION = 1
 _RECORDER_DB = "events.sqlite"
 """The recorder's store file name (``runner._DB_FILE``); never a wallets store (OP1)."""
 _TOP = 20
@@ -83,42 +78,8 @@ _TRADES_FLOOR_SLACK = timedelta(days=1)
 MAX_BOOK_AGE = timedelta(days=29)
 """Books older than ``now`` minus this are never read: the recorder's 30-day book retention may
 delete band rows during the read. Such kickoffs are resolved from trades only (sources 3 or 4)."""
-_NOISY_LOGGERS = ("httpx", "httpcore")
 
 Sleep = Callable[[float], Awaitable[None]]
-_M = TypeVar("_M", bound=BaseModel)
-
-
-class ConfigError(ValueError):
-    """The wallets config could not be loaded. The message names the file and the field."""
-
-
-class SystemClock:
-    def now(self) -> datetime:
-        return utc_now()
-
-
-def load_model(path: Path, model: type[_M]) -> _M:
-    """Load a TOML file into ``model``. ``config_version`` is optional; if set it must be int 1.
-    Every problem raises ``ConfigError`` naming the file and the field."""
-    try:
-        with path.open("rb") as f:
-            data = tomllib.load(f)
-    except OSError as e:
-        raise ConfigError(f"{path}: cannot read config: {e}") from e
-    except tomllib.TOMLDecodeError as e:
-        raise ConfigError(f"{path}: not valid TOML: {e}") from e
-    version = data.pop("config_version", _CONFIG_VERSION)
-    if type(version) is not int or version != _CONFIG_VERSION:
-        raise ConfigError(f"{path}: config_version must be {_CONFIG_VERSION}, got {version!r}")
-    try:
-        return model.model_validate(data)
-    except ValidationError as e:
-        problems = "; ".join(
-            f"{'.'.join(str(part) for part in err['loc']) or '<root>'}: {err['msg']}"
-            for err in e.errors()
-        )
-        raise ConfigError(f"{path}: {problems}") from e
 
 
 def load_config(path: Path) -> WalletsConfig:
@@ -426,26 +387,6 @@ async def _run(
         await store.close()
 
 
-def configure_logging() -> Callable[[], None]:
-    """INFO and up to stderr, UTC timestamps; returns the teardown."""
-    handler = logging.StreamHandler(sys.stderr)
-    formatter = logging.Formatter("%(asctime)sZ %(levelname)s %(name)s: %(message)s")
-    formatter.converter = time.gmtime
-    handler.setFormatter(formatter)
-    root = logging.getLogger()
-    old_level = root.level
-    root.addHandler(handler)
-    root.setLevel(logging.INFO)
-    for name in _NOISY_LOGGERS:
-        logging.getLogger(name).setLevel(logging.WARNING)
-
-    def teardown() -> None:
-        root.removeHandler(handler)
-        root.setLevel(old_level)
-
-    return teardown
-
-
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -466,7 +407,7 @@ def main(
     except OSError as e:
         print(f"polymake-wallets: cannot create {cfg.store_path.parent}: {e}", file=sys.stderr)
         return 2
-    teardown = configure_logging()
+    teardown = configure_stderr_logging()
     try:
         return asyncio.run(
             _run(
