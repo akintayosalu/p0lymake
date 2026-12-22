@@ -26,13 +26,13 @@ from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from polymake.contracts.clock import Clock
 from polymake.events.base import EventBase
-from polymake.events.book import BAND_LOOKBACK
+from polymake.events.book import BAND_LOOKBACK, BandEvent
 from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
 from polymake.events.primitives import Component, utc_now
@@ -59,7 +59,17 @@ from polymake.wallets.fetch import FetchReport, run_fetch, run_fetch_trades
 from polymake.wallets.history import History, fold
 from polymake.wallets.score import score_all
 
-__all__ = ["ConfigError", "load_config", "main"]
+__all__ = [
+    "MAX_BOOK_AGE",
+    "ConfigError",
+    "SystemClock",
+    "bands_before",
+    "configure_logging",
+    "latest_event_before",
+    "load_config",
+    "load_model",
+    "main",
+]
 
 _log = logging.getLogger(__name__)
 
@@ -70,29 +80,27 @@ _TOP = 20
 _TOP_DROPPED = 5
 _TRADES_FLOOR_SLACK = timedelta(days=1)
 """Trades are fetched from the earliest known kickoff minus this (S11a ``floor``)."""
-_MAX_CLOSE_AGE = timedelta(days=29)
-"""Kickoffs older than ``now`` minus this are resolved from trades only (sources 3 or 4), with
-no book read: the recorder's 30-day book retention may delete band rows during the read."""
+MAX_BOOK_AGE = timedelta(days=29)
+"""Books older than ``now`` minus this are never read: the recorder's 30-day book retention may
+delete band rows during the read. Such kickoffs are resolved from trades only (sources 3 or 4)."""
 _NOISY_LOGGERS = ("httpx", "httpcore")
 
 Sleep = Callable[[float], Awaitable[None]]
+_M = TypeVar("_M", bound=BaseModel)
 
 
 class ConfigError(ValueError):
     """The wallets config could not be loaded. The message names the file and the field."""
 
 
-class _SystemClock:
+class SystemClock:
     def now(self) -> datetime:
         return utc_now()
 
 
-def load_config(path: Path) -> WalletsConfig:
-    """Load a TOML ``WalletsConfig``. ``config_version`` is optional; if set it must be int 1.
-
-    A ``store_path`` that resolves to ``recording_store_path`` or to a file named
-    ``events.sqlite`` (the recorder's store) is refused (OP1).
-    """
+def load_model(path: Path, model: type[_M]) -> _M:
+    """Load a TOML file into ``model``. ``config_version`` is optional; if set it must be int 1.
+    Every problem raises ``ConfigError`` naming the file and the field."""
     try:
         with path.open("rb") as f:
             data = tomllib.load(f)
@@ -104,13 +112,22 @@ def load_config(path: Path) -> WalletsConfig:
     if type(version) is not int or version != _CONFIG_VERSION:
         raise ConfigError(f"{path}: config_version must be {_CONFIG_VERSION}, got {version!r}")
     try:
-        cfg = WalletsConfig.model_validate(data)
+        return model.model_validate(data)
     except ValidationError as e:
         problems = "; ".join(
             f"{'.'.join(str(part) for part in err['loc']) or '<root>'}: {err['msg']}"
             for err in e.errors()
         )
         raise ConfigError(f"{path}: {problems}") from e
+
+
+def load_config(path: Path) -> WalletsConfig:
+    """Load a TOML ``WalletsConfig`` (see ``load_model``).
+
+    A ``store_path`` that resolves to ``recording_store_path`` or to a file named
+    ``events.sqlite`` (the recorder's store) is refused (OP1).
+    """
+    cfg = load_model(path, WalletsConfig)
     store = cfg.store_path.resolve()
     recording = None if cfg.recording_store_path is None else cfg.recording_store_path.resolve()
     if store == recording or store.name == _RECORDER_DB:
@@ -193,9 +210,41 @@ async def _feed_and_alive(
         async for se in rec.replay(types=[FeedStatus], start=k - BAND_LOOKBACK, end=k)
         if isinstance(se.event, FeedStatus)
     ]
-    # Only "alive within LIVENESS_WINDOW before K" matters, so earlier events are not read.
-    recent = [se.event.ts async for se in rec.replay(start=k - LIVENESS_WINDOW, end=k)]
-    return feed, max(recent, default=None)
+    return feed, await latest_event_before(rec, k)
+
+
+async def latest_event_before(rec: SqliteEventStore, at: datetime) -> datetime | None:
+    """The latest events-table ``ts`` in ``[at - 5 min, at)``, the liveness window: only
+    "alive just before ``at``" matters, so earlier events are not read."""
+    recent = [se.event.ts async for se in rec.replay(start=at - LIVENESS_WINDOW, end=at)]
+    return max(recent, default=None)
+
+
+async def bands_before(
+    rec: SqliteEventStore,
+    token_id: str,
+    token_ids: Sequence[str],
+    at: datetime,
+    *,
+    latest_event: datetime | None,
+) -> tuple[list[BandEvent], list[BandEvent], datetime | None]:
+    """The token's and its binary sibling's band events in ``[at - 2 h, at)``, and the
+    recorder's liveness: the latest of ``latest_event`` and those band events' ``ts``.
+
+    ``token_ids`` are the market's tokens; with other than one sibling the sibling band is
+    empty. Liveness sees events-table rows plus these two tokens' band rows only (other
+    tokens' band rows are not read): it can miss proof of life, never invent it.
+    """
+    start = at - BAND_LOOKBACK
+    own = [e async for e in rec.read_book(token_id, start=start, end=at)]
+    siblings = [t for t in token_ids if t != token_id]
+    sibling = (
+        [e async for e in rec.read_book(siblings[0], start=start, end=at)]
+        if len(siblings) == 1
+        else []
+    )
+    alive = [e.ts for e in (*own, *sibling)] + ([] if latest_event is None else [latest_event])
+    return own, sibling, max(alive, default=None)
 
 
 async def _resolve_closes(
@@ -214,7 +263,7 @@ async def _resolve_closes(
         kickoff = kick_of[tok]
         k = kickoff.kickoff_at
         trades = by_token.get(tok, [])
-        if k < now - _MAX_CLOSE_AGE:
+        if k < now - MAX_BOOK_AGE:
             # Books may be mid-deletion by retention: read none, so only trades can count.
             closes.append(
                 resolve_close(
@@ -230,17 +279,10 @@ async def _resolve_closes(
             continue
         if k not in per_kickoff:
             per_kickoff[k] = await _feed_and_alive(rec, k)
-        feed, alive = per_kickoff[k]
-        own = [e async for e in rec.read_book(tok, start=k - BAND_LOOKBACK, end=k)]
-        siblings = [t for t in kickoff.token_ids if t != tok]
-        sibling = (
-            [e async for e in rec.read_book(siblings[0], start=k - BAND_LOOKBACK, end=k)]
-            if len(siblings) == 1
-            else []
+        feed, latest = per_kickoff[k]
+        own, sibling, alive = await bands_before(
+            rec, tok, kickoff.token_ids, k, latest_event=latest
         )
-        # Liveness sees events-table rows plus this token's and its sibling's band rows only
-        # (other tokens' band rows are not read): it can miss proof of life, never invent it.
-        alive_ts = [e.ts for e in (*own, *sibling)] + ([] if alive is None else [alive])
         closes.append(
             resolve_close(
                 tok,
@@ -249,7 +291,7 @@ async def _resolve_closes(
                 sibling_band=sibling,
                 trades=trades,
                 feed_events=feed,
-                recorder_alive_at=max(alive_ts, default=None),
+                recorder_alive_at=alive,
             )
         )
     return closes
@@ -384,7 +426,7 @@ async def _run(
         await store.close()
 
 
-def _configure_logging() -> Callable[[], None]:
+def configure_logging() -> Callable[[], None]:
     """INFO and up to stderr, UTC timestamps; returns the teardown."""
     handler = logging.StreamHandler(sys.stderr)
     formatter = logging.Formatter("%(asctime)sZ %(levelname)s %(name)s: %(message)s")
@@ -424,7 +466,7 @@ def main(
     except OSError as e:
         print(f"polymake-wallets: cannot create {cfg.store_path.parent}: {e}", file=sys.stderr)
         return 2
-    teardown = _configure_logging()
+    teardown = configure_logging()
     try:
         return asyncio.run(
             _run(
@@ -432,7 +474,7 @@ def main(
                 cfg,
                 transport=transport,
                 sleep=asyncio.sleep if sleep is None else sleep,
-                clock=_SystemClock() if clock is None else clock,
+                clock=SystemClock() if clock is None else clock,
             )
         )
     except Exception:

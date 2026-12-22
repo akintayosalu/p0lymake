@@ -1,0 +1,84 @@
+"""Backtest job configuration: stores, window, delays, followings and the strategy.
+
+Refs are plain ``definition_id`` / ``version`` pairs; that each names a registered rule,
+scorer or strategy is checked by the composition root, which may import the registries
+(hard rule 4). No environment variables are read and there are no credential fields.
+
+Plan: docs/plans/phase3-signals.md step B3.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated, Self
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from polymake.events.primitives import UtcDatetime
+
+__all__ = ["BacktestConfig", "FollowingConfig", "Ref"]
+
+_FROZEN = ConfigDict(frozen=True, extra="forbid")
+
+
+class Ref(BaseModel):
+    model_config = _FROZEN
+
+    definition_id: str = Field(min_length=1)
+    version: str = Field(min_length=1)
+
+
+class FollowingConfig(BaseModel):
+    """One signal rule run against one smart-wallet set (PD4)."""
+
+    model_config = _FROZEN
+
+    name: str = Field(min_length=1)
+    rule: Ref
+    set: Ref
+    """The scorer whose sets are followed, re-scored at each UTC midnight (PD11)."""
+    max_rank: Annotated[int, Field(ge=1, strict=True)] | None = None
+
+
+class BacktestConfig(BaseModel):
+    model_config = _FROZEN
+
+    wallets_config: Path
+    """The wallets job's config; the backtest reads its ``store_path``, read-only."""
+    recording_store_path: Path
+    start: UtcDatetime | None = None
+    """Default: the recording store's first event."""
+    end: UtcDatetime | None = None
+    """Exclusive. Default: the recording store's last event."""
+    delays: tuple[Annotated[int, Field(ge=0, strict=True)], ...] = Field(
+        default=(0, 60, 170, 300), min_length=1
+    )
+    """Seconds between a smart trade and the moment we see it (PD7)."""
+    followings: tuple[FollowingConfig, ...] = Field(min_length=1)
+    strategy: Ref
+    csv: Path | None = None
+    """Where to write the ledger; unset writes none."""
+
+    @field_validator("wallets_config", "recording_store_path", "csv")
+    @classmethod
+    def _absolute_path(cls, v: Path | None) -> Path | None:
+        return None if v is None else v.expanduser().absolute()
+
+    @field_validator("delays")
+    @classmethod
+    def _unique_delays(cls, v: tuple[int, ...]) -> tuple[int, ...]:
+        if len(set(v)) != len(v):
+            raise ValueError("duplicate delay")
+        return v
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        names = [f.name for f in self.followings]
+        if len(set(names)) != len(names):
+            raise ValueError("duplicate following name")
+        keys = [(f.rule, f.set, f.max_rank) for f in self.followings]
+        if len(set(keys)) != len(keys):
+            raise ValueError("duplicate following (same rule, set and max_rank)")
+        if self.start is not None and self.end is not None and self.start >= self.end:
+            raise ValueError("start must be before end")
+        return self
