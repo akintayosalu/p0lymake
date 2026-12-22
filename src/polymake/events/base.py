@@ -6,13 +6,13 @@ Plan: docs/plans/phase1-foundation.md section 2.2 (decision O5).
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from polymake.events.primitives import Component, UtcDatetime
 
-__all__ = ["EventBase"]
+__all__ = ["EventBase", "child_id"]
 
 if TYPE_CHECKING:
     from typing import TypeVar
@@ -56,3 +56,9 @@ class EventBase(BaseModel):
         type = _declared_as(str)
         schema_version = _declared_as(int)
         payload = _declared_as(BaseModel)
+
+
+def child_id(parent: UUID, tag: str) -> UUID:
+    """Deterministic ``event_id`` for an event derived from ``parent``, so a replay of the
+    same inputs gives the same ids."""
+    return uuid5(parent, tag)
