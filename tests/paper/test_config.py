@@ -57,6 +57,8 @@ def test_override_replaces_only_the_keys_it_sets(tmp_path: Path) -> None:
         ({"kill_file": "/tmp/KILL"}, "inside"),
         ({"kill_file": "../KILL"}, "inside"),
         ({"tick_seconds": 0}, "greater than or equal"),
+        ({"marketdata": {"both_books": "neg_risk"}}, "both_books must be"),
+        ({"discovery": {"market_types": ["moneyline", "totals"]}}, "lacks discovered types"),
     ],
 )
 def test_invalid_config_is_refused(tmp_path: Path, extra: dict[str, Any], match: str) -> None:
@@ -74,3 +76,8 @@ def test_invalid_config_is_refused(tmp_path: Path, extra: dict[str, Any], match:
 )
 def test_fee_model(tmp_path: Path, extra: dict[str, Any], expected: FeeModel) -> None:
     assert fee_model(config(tmp_path, **extra)) == expected
+
+
+def test_a_marketdata_table_keeps_both_books(tmp_path: Path) -> None:
+    cfg = config(tmp_path, marketdata={"ping_interval": "PT20S"})
+    assert (cfg.marketdata.both_books, cfg.marketdata.ping_interval.seconds) == ("always", 20)

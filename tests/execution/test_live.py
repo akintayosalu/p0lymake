@@ -44,6 +44,23 @@ def resync(ts: datetime, token_id: str) -> FeedStatus:
     )
 
 
+def status(
+    ts: datetime, kind: FeedStatusKind, reason: FeedReason | None = None, token_id: str = "tokA"
+) -> FeedStatus:
+    scoped = kind not in (FeedStatusKind.STARTED, FeedStatusKind.STOPPED)
+    return FeedStatus(
+        ts=ts,
+        source=Component.MARKETDATA,
+        payload=FeedStatusPayload(
+            run_id=RUN1,
+            kind=kind,
+            connection_id="s1.c1" if scoped else None,
+            token_ids=(token_id,) if scoped else (),
+            reason=reason,
+        ),
+    )
+
+
 def best(quote: Quote | NoQuote) -> tuple[str, Decimal, Decimal] | str:
     if isinstance(quote, NoQuote):
         return quote.reason
@@ -119,3 +136,26 @@ async def test_expected_token_without_a_snapshot_times_out_once(
     assert best(await src.quote("tokA", AT)) == expected
     async with asyncio.timeout(0.01):  # no second wait
         assert best(await src.quote("tokA", AT)) == expected
+
+
+K = FeedStatusKind
+CONNECTED = status(AT - 5 * MIN, K.CONNECTED)
+QUIET = AT + 60 * MIN  # an hour with no market-data event at all
+
+
+@pytest.mark.parametrize(
+    ("events", "expected"),
+    [
+        ([CONNECTED, SNAP], OWN),  # connected and quiet: still quotes
+        ([status(AT - 5 * MIN, K.SUBSCRIBED), SNAP], OWN),
+        # the connection closed (naming another token, so tokA's book itself stays valid)
+        ([CONNECTED, SNAP, status(AT, K.DISCONNECTED, FeedReason.ERROR, "tokZ")], "no_book"),
+        ([SNAP], "no_book"),  # never connected: the newest-event rule
+    ],
+)
+async def test_an_open_connection_keeps_a_quiet_book_alive(
+    events: list[EventBase], expected: tuple[str, Decimal, Decimal] | str
+) -> None:
+    src = LiveQuoteSource(FixedClock(QUIET))
+    await feed(src, *events)
+    assert best(await src.quote("tokA", QUIET)) == expected

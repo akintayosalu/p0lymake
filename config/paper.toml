@@ -1,12 +1,15 @@
 # Paper trading config (docs/plans/phase4-paper.md, step P1). Paper only: no real orders.
 # No credentials belong here. Set local paths in an untracked copy of this file.
+# Run:    polymake-paper run --config config/paper.toml   (runbook: docs/runbook-paper.md)
 # Status: polymake-paper status --config config/paper.toml
 config_version = 1
 
 # The wallets job's config (its store holds the smart sets).
 wallets_config = "config/wallets.toml"
 
-# This command's own store, on the USB drive, apart from the recording.
+# This command's own store, on the USB drive, apart from the recording. `run` refuses to start
+# if its folder is missing (it never creates it), and refuses the wallets store or any
+# events.sqlite. The lock file (paper.sqlite.lock) and the KILL file live in the same folder.
 store_path = "/Volumes/poly/polymake-paper/paper.sqlite"
 
 # While this file exists in the store's folder, new entries are blocked and every open
@@ -21,6 +24,14 @@ fee = "us"
 
 # Seconds between watcher ticks.
 tick_seconds = 10
+
+# Optional [discovery] and [marketdata] tables take the recorder's keys (DiscoveryConfig and
+# MarketDataConfig); the defaults are the recorder's, except that market data records both
+# outcomes' books (both_books = "always", also the default inside a
+# [marketdata] table; any other value is refused). Market data only subscribes markets
+# this command trades. Durations are ISO 8601 strings, e.g. poll_interval = "PT1H".
+# [discovery]
+# poll_interval = "PT1H"
 
 # Defaults for every following's portfolio. Quote decimals as strings ("0.03"); floats are
 # refused. Limits are fractions of equity, daily_loss of the bankroll (PD5).

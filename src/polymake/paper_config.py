@@ -3,6 +3,8 @@
 Every following is its own paper portfolio. ``portfolio`` holds the defaults for all of them;
 a ``[portfolios.<name>]`` table overrides only the keys it sets. Money and fractions are
 TOML strings or integers, never floats. No credentials, nothing read from the environment.
+``marketdata.both_books`` must be ``"always"``: the first-book wait expects a snapshot for
+every outcome of a subscribed market.
 
 Plan: docs/plans/phase4-paper.md step P1.
 """
@@ -12,12 +14,14 @@ from __future__ import annotations
 from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Self, cast
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 from polymake._cli import ConfigError, load_model
 from polymake.backtest.config import FollowingConfig, Ref, check_followings
+from polymake.discovery.config import DiscoveryConfig
+from polymake.marketdata.config import MarketDataConfig
 from polymake.risk.config import PortfolioRisk, RiskLimits
 from polymake.signals.rules import REGISTRY as RULES
 from polymake.strategy import REGISTRY as STRATEGIES
@@ -91,6 +95,9 @@ class PaperConfig(BaseModel):
     tick_seconds: Annotated[int, Field(ge=1, strict=True)] = 10
     kill_file: str = Field(default="KILL", min_length=1)
     """Relative to the store's folder; while it exists, the kill switch is on."""
+    discovery: DiscoveryConfig = DiscoveryConfig()
+    marketdata: MarketDataConfig = MarketDataConfig(both_books="always")
+    """Only the markets the paper trader trades are subscribed."""
 
     @field_validator("wallets_config", "store_path")
     @classmethod
@@ -98,6 +105,15 @@ class PaperConfig(BaseModel):
         return v.expanduser().absolute()
 
     _followings = field_validator("followings")(check_followings)
+
+    @field_validator("marketdata", mode="before")
+    @classmethod
+    def _both_books_default(cls, v: object) -> object:
+        """A ``[marketdata]`` table need not restate ``both_books``."""
+        if not isinstance(v, Mapping):
+            return v
+        table = cast("Mapping[str, Any]", v)
+        return table if "both_books" in table else {**table, "both_books": "always"}
 
     @field_validator("kill_file")
     @classmethod
@@ -111,6 +127,15 @@ class PaperConfig(BaseModel):
         unknown = sorted(set(self.portfolios) - {f.name for f in self.followings})
         if unknown:
             raise ValueError(f"portfolios for unknown followings: {', '.join(unknown)}")
+        return self
+
+    @model_validator(mode="after")
+    def _books_for_every_traded_market(self) -> Self:
+        if self.marketdata.both_books != "always":
+            raise ValueError('marketdata.both_books must be "always"')
+        missing = sorted(self.discovery.market_types - self.marketdata.market_types)
+        if missing:
+            raise ValueError(f"marketdata.market_types lacks discovered types: {missing}")
         return self
 
     @property
