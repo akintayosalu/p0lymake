@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 
 from polymake.contracts.plugins import PluginRef, Strategy
-from polymake.strategy.fixed import FixedV1
+from polymake.strategy.fixed import FixedV1, FixedV2
 
 __all__ = ["REGISTRY", "UnknownStrategyError", "resolve"]
 
@@ -16,6 +16,7 @@ class UnknownStrategyError(LookupError):
 
 REGISTRY: Mapping[tuple[str, str], Callable[[], Strategy]] = {
     ("fixed", "1"): FixedV1,
+    ("fixed", "2"): FixedV2,
 }
 
 
