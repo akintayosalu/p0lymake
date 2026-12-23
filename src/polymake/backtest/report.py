@@ -5,13 +5,19 @@ replay, never by a handler. Every smart order lands in exactly one funnel bucket
 stage whose parts miss its total shows the gap as ``unaccounted`` rather than hiding it.
 Money stays ``Decimal``; floats appear only inside the bootstrap's random draws.
 
-Plan: docs/plans/phase3-signals.md step B2.
+A position's ``kickoff`` exit is its first exit order, unless that comes after the
+scheduled ``exit_at``: watchers send no order without a book and retry later, so a
+scheduled exit that found none is reported with the status the venue would have given
+(``RunResult.unsent_exits``) and later retries are ignored, as in the Phase 3 flow.
+
+Plans: docs/plans/phase3-signals.md step B2, docs/plans/phase4-paper.md step B1.
 """
 
 from __future__ import annotations
 
 import csv
 import random
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -22,9 +28,11 @@ from typing import Literal, TextIO
 from uuid import UUID
 
 from polymake.events.base import EventBase
+from polymake.events.clock import Tick
 from polymake.events.market import MarketIndex
 from polymake.events.order import FillLevel, OrderFilled, OrderIntent, OrderRejected
 from polymake.events.primitives import exact_div
+from polymake.events.risk import RiskDecision
 from polymake.events.signal import SmartFlowSignal
 
 __all__ = [
@@ -41,19 +49,21 @@ __all__ = [
     "RunCounts",
     "RunResult",
     "SummaryRow",
+    "UnsentExit",
     "cluster_bootstrap",
     "format_report",
     "funnel",
     "ledger",
     "position_return",
     "summarise",
+    "unsent_exits",
     "write_ledger_csv",
 ]
 
 FeeModelName = Literal["gross", "intl", "us", "us_rebate"]
 ExitKind = Literal["kickoff", "resolution"]
 ExitStatus = Literal["filled", "partial", "no_book", "no_liquidity", "retention", "missing"]
-"""``missing``: the run ended before the exit's result."""
+"""``missing``: no exit result (the run ended or the market resolved first)."""
 Resolution = Literal["won", "lost", "half"]
 
 EXITS: tuple[ExitKind, ...] = ("kickoff", "resolution")
@@ -63,6 +73,18 @@ BOOTSTRAP_SEED = 20261220
 THIN_MARKETS = 30
 HEADLINE_FEE_MODEL: FeeModelName = "us"
 REJECT_REASONS = ("no_book", "no_liquidity", "retention")
+_VERDICTS = ("approved", "resized", "blocked")
+_WATCHER_KEYS = (
+    "exit_at",
+    "take_profit",
+    "stop_loss",
+    "kill",
+    "exit_retry",
+    "no_quote",
+    "quote_stale",
+    "settled",
+    "unresolved",
+)
 _PAYOUT: Mapping[Resolution, Decimal] = {
     "won": Decimal(1),
     "lost": Decimal(0),
@@ -104,6 +126,9 @@ class RunCounts:
     strategy: Mapping[str, int]
     """The strategy's counter, as it is (its ``intent`` key is checked against the entry
     intents in the events)."""
+    risk: Mapping[str, int] | None = None
+    """The risk gate's counter (its verdicts are checked against the decisions)."""
+    watchers: Mapping[str, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -114,6 +139,8 @@ class RunResult:
     delay_s: int
     events: Sequence[EventBase]
     counts: RunCounts
+    unsent_exits: Mapping[UUID, ExitStatus] = field(default_factory=dict[UUID, ExitStatus])
+    """Status of each ``unsent_exits`` entry at its scheduled time, by entry intent id."""
 
 
 # --- ledger -----------------------------------------------------------------------
@@ -164,27 +191,82 @@ def _resolution(outcome: str | None, token_id: str) -> Resolution | None:
     return "won" if outcome == f"won:{token_id}" else "lost"
 
 
-def ledger(run: RunResult, markets: MarketIndex) -> list[LedgerRow]:
-    """One row per entry fill, in event order; ``markets`` is the final market state."""
-    signals = {e.event_id: e for e in run.events if isinstance(e, SmartFlowSignal)}
-    intents = {e.event_id: e for e in run.events if isinstance(e, OrderIntent)}
-    results: dict[UUID, OrderFilled | OrderRejected] = {
-        e.payload.intent_id: e for e in run.events if isinstance(e, OrderFilled | OrderRejected)
-    }
-    exit_of = {i.payload.closes: i for i in intents.values() if i.payload.purpose == "exit"}
-    rows: list[LedgerRow] = []
-    for fill in run.events:
+@dataclass(frozen=True)
+class UnsentExit:
+    entry_intent_id: UUID
+    token_id: str
+    at: datetime
+
+
+@dataclass(frozen=True)
+class _Entry:
+    intent: OrderIntent
+    fill: OrderFilled
+    first_exit: OrderIntent | None
+    ticks: Sequence[datetime]
+    """Every tick time in the run, ascending."""
+
+    @property
+    def scheduled(self) -> datetime | None:
+        """The first tick at or after the exit time (and the entry fill): when the watcher
+        first could send the exit. Without such a tick, the exit time itself."""
+        plan = self.intent.payload.exit_plan
+        if plan is None or plan.exit_at is None:
+            return None
+        due = max(plan.exit_at, self.fill.ts)
+        i = bisect_left(self.ticks, due)
+        return self.ticks[i] if i < len(self.ticks) else due
+
+    @property
+    def unsent(self) -> bool:
+        """The scheduled exit never became an order (a later one, if any, is a retry)."""
+        due = self.scheduled
+        return due is not None and (self.first_exit is None or self.first_exit.ts > due)
+
+
+def _entries(events: Sequence[EventBase]) -> list[_Entry]:
+    """Every entry fill, in event order, with the first exit intent that closes it."""
+    intents = {e.event_id: e for e in events if isinstance(e, OrderIntent)}
+    ticks = sorted({e.ts for e in events if isinstance(e, Tick)})
+    first_exit: dict[UUID, OrderIntent] = {}
+    for i in intents.values():
+        if i.payload.purpose == "exit" and i.payload.closes is not None:
+            first_exit.setdefault(i.payload.closes, i)
+    out: list[_Entry] = []
+    for fill in events:
         if not isinstance(fill, OrderFilled):
             continue
         intent = intents.get(fill.payload.intent_id)
         if intent is None:
             raise ValueError(f"fill {fill.event_id} has no intent in the run")
-        if intent.payload.purpose != "entry":
-            continue
+        if intent.payload.purpose == "entry":
+            out.append(_Entry(intent, fill, first_exit.get(intent.event_id), ticks))
+    return out
+
+
+def unsent_exits(events: Sequence[EventBase]) -> list[UnsentExit]:
+    """Scheduled exits that never became an order; the caller looks up each one's status."""
+    out: list[UnsentExit] = []
+    for e in _entries(events):
+        due = e.scheduled
+        if e.unsent and due is not None:
+            out.append(UnsentExit(e.intent.event_id, e.intent.payload.token_id, due))
+    return out
+
+
+def ledger(run: RunResult, markets: MarketIndex) -> list[LedgerRow]:
+    """One row per entry fill, in event order; ``markets`` is the final market state."""
+    signals = {e.event_id: e for e in run.events if isinstance(e, SmartFlowSignal)}
+    results: dict[UUID, OrderFilled | OrderRejected] = {
+        e.payload.intent_id: e for e in run.events if isinstance(e, OrderFilled | OrderRejected)
+    }
+    rows: list[LedgerRow] = []
+    for entry in _entries(run.events):
+        intent = entry.intent
         signal = signals.get(intent.causation_id) if intent.causation_id else None
         if signal is None:
             raise ValueError(f"entry intent {intent.event_id} has no signal in the run")
-        rows.append(_row(run, markets, signal, fill, exit_of.get(intent.event_id), results))
+        rows.append(_row(run, markets, signal, entry, results))
     return rows
 
 
@@ -192,25 +274,31 @@ def _row(
     run: RunResult,
     markets: MarketIndex,
     signal: SmartFlowSignal,
-    fill: OrderFilled,
-    exit_intent: OrderIntent | None,
+    entry: _Entry,
     results: Mapping[UUID, OrderFilled | OrderRejected],
 ) -> LedgerRow:
     s = signal.payload
-    result = None if exit_intent is None else results.get(exit_intent.event_id)
+    fill = entry.fill
     status: ExitStatus = "missing"
+    exit_at: datetime | None = None
     exit_levels: tuple[FillLevel, ...] = ()
     remainder_price: Decimal | None = None
-    if isinstance(result, OrderRejected):
-        status = result.payload.reason
-    elif isinstance(result, OrderFilled):
-        exit_levels = result.payload.levels
-        status = "filled"
-        if result.payload.filled_size < fill.payload.filled_size:
-            status = "partial"
-            best_bid = max(lv.price for lv in exit_levels)
-            remainder_price = max(best_bid - EXIT_HAIRCUT, Decimal(0))
-    exit_at = None if result is None else result.ts
+    if entry.unsent:
+        status = run.unsent_exits.get(entry.intent.event_id, "missing")
+        exit_at = entry.scheduled
+    else:
+        exit_intent = entry.first_exit
+        result = None if exit_intent is None else results.get(exit_intent.event_id)
+        if isinstance(result, OrderRejected):
+            status = result.payload.reason
+        elif isinstance(result, OrderFilled):
+            exit_levels = result.payload.levels
+            status = "filled"
+            if result.payload.filled_size < fill.payload.filled_size:
+                status = "partial"
+                best_bid = max(lv.price for lv in exit_levels)
+                remainder_price = max(best_bid - EXIT_HAIRCUT, Decimal(0))
+        exit_at = None if result is None else result.ts
     ctx = markets.context(s.condition_id)
     kickoff = None if ctx is None else ctx.kickoff_at
     return LedgerRow(
@@ -370,6 +458,7 @@ class Funnel:
     following: str
     delay_s: int
     stages: tuple[FunnelStage, ...]
+    watchers: tuple[tuple[str, int], ...] | None = None
 
 
 def _checked(counts: Mapping[str, int], key: str, expected: int) -> dict[str, int]:
@@ -381,7 +470,8 @@ def _checked(counts: Mapping[str, int], key: str, expected: int) -> dict[str, in
 
 
 def funnel(run: RunResult) -> Funnel:
-    """orders seen -> engine dispositions + signals -> strategy skips + intents -> results."""
+    """orders seen -> engine dispositions + signals -> strategy skips + intents -> results,
+    then the risk verdicts on those intents (when the run had a risk gate)."""
     n_signals = sum(1 for e in run.events if isinstance(e, SmartFlowSignal))
     entries = {
         e.event_id
@@ -396,9 +486,18 @@ def funnel(run: RunResult) -> Funnel:
         for e in run.events
         if isinstance(e, OrderRejected) and e.payload.intent_id in entries
     )
+    decisions = [e.payload for e in run.events if isinstance(e, RiskDecision)]
+    verdicts = Counter(d.verdict for d in decisions if d.intent_id in entries)
+    blocked = Counter(
+        "blocked:" + "+".join(d.reasons)
+        for d in decisions
+        if d.intent_id in entries and d.verdict == "blocked"
+    )
     c = run.counts
     engine = _checked(c.engine, "signal", n_signals)
     strategy = _checked(c.strategy, "intent", len(entries))
+    if c.risk is not None and sum(c.risk.get(v, 0) for v in _VERDICTS) != len(decisions):
+        raise ValueError(f"risk counter {dict(c.risk)} but the events hold {len(decisions)}")
     stages = (
         FunnelStage(
             "orders_seen", c.orders_seen, (*sorted(engine.items()), ("signals", n_signals))
@@ -407,10 +506,21 @@ def funnel(run: RunResult) -> Funnel:
         FunnelStage(
             "intents",
             len(entries),
-            (("filled", filled), *((r, rejected[r]) for r in REJECT_REASONS)),
+            (
+                ("filled", filled),
+                *((r, rejected[r]) for r in REJECT_REASONS),
+                ("blocked", verdicts["blocked"]),
+            ),
         ),
     )
-    return Funnel(run.following, run.delay_s, stages)
+    if decisions:
+        risk = (("approved", verdicts["approved"]), ("resized", verdicts["resized"]))
+        stages += (FunnelStage("risk", len(entries), (*risk, *sorted(blocked.items()))),)
+    watchers = None
+    if c.watchers is not None:
+        extra = sorted(k for k in c.watchers if k not in _WATCHER_KEYS)
+        watchers = tuple((k, c.watchers.get(k, 0)) for k in (*_WATCHER_KEYS, *extra))
+    return Funnel(run.following, run.delay_s, stages, watchers)
 
 
 # --- output -----------------------------------------------------------------------
@@ -543,4 +653,12 @@ def format_report(summary: Sequence[SummaryRow], funnels: Sequence[Funnel]) -> s
         "  ".join(c.ljust(w) for c, w in zip(row, widths, strict=True)).rstrip() for row in table
     ]
     lines += ["", "Funnel:", *(_funnel_line(f) for f in funnels)]
+    watched = [f for f in funnels if f.watchers is not None]
+    if watched:
+        lines += ["", "Watchers:", *(_watchers_line(f) for f in watched)]
     return "\n".join(lines) + "\n"
+
+
+def _watchers_line(f: Funnel) -> str:
+    counts = ", ".join(f"{name} {n}" for name, n in f.watchers or ())
+    return f"{f.following} {f.delay_s}s: {counts}"

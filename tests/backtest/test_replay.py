@@ -1,4 +1,4 @@
-"""B1: replay driver (docs/plans/phase3-signals.md, step B1)."""
+"""Replay driver and synthetic ticks (phase3-signals B1, phase4-paper B1)."""
 
 from __future__ import annotations
 
@@ -8,12 +8,12 @@ from decimal import Decimal
 
 import pytest
 
-from polymake.backtest.replay import SimClock, TimeTravelError, orders_seen, run
+from polymake.backtest.replay import SimClock, TimeTravelError, orders_seen, run, ticks
 from polymake.events.base import EventBase
 from polymake.events.primitives import Component, Side
 from polymake.events.signal import WalletTradeSeen, WalletTradeSeenPayload
 from polymake.events.wallet import WalletTrade
-from tests.conftest import T0, make_trade
+from tests.conftest import T0, make_discovered, make_lifecycle, make_trade
 
 W = "0x" + "a" * 40
 W2 = "0x" + "b" * 40
@@ -143,3 +143,42 @@ async def test_run_rejects_output_dated_before_its_cause() -> None:
 
     with pytest.raises(TimeTravelError):
         await run([_seen(T0)], [handler], clock=clock)
+
+
+# ---------------------------------------------------------------- ticks
+
+M = 60 * S
+K = T0  # make_discovered's kickoff
+
+
+def _moved(to: datetime) -> EventBase:
+    return make_lifecycle(
+        2,
+        from_state="watching",
+        to_state="watching",
+        previous_game_start_at=K,
+        new_game_start_at=to,
+    )
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "markets", "expected"),
+    [
+        # every minute in [start, end), plus K - 2m outside the grid
+        (K - 4 * M - 30 * S, K - 2 * M, [make_discovered()], [-270, -210, -150, -120]),
+        # a kickoff tick on the grid is not repeated; one after end is kept
+        (K - 3 * M, K, [make_discovered()], [-180, -120, -60]),
+        (K - 5 * M, K - 4 * M, [make_discovered()], [-300, -120]),
+        # before start: dropped; a moved kickoff gets its own tick
+        (K, K + 1 * M, [make_discovered(), _moved(K + 30 * M)], [0, 28 * 60]),
+    ],
+)
+def test_ticks_on_the_grid_and_before_every_kickoff(
+    start: datetime, end: datetime, markets: list[EventBase], expected: list[int]
+) -> None:
+    out = ticks(markets, start=start, end=end, every=M)
+    assert [int((t.ts - K).total_seconds()) for t in out] == expected
+    assert all(t.source is Component.BACKTEST for t in out)
+    again = ticks(markets, start=start, end=end, every=M)
+    assert [t.event_id for t in again] == [t.event_id for t in out]
+    assert len({t.event_id for t in out}) == len(out)

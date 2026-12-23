@@ -1,10 +1,15 @@
-"""The ``polymake-backtest`` command: a one-shot composition root (plan phase3-signals, B3).
+"""The ``polymake-backtest`` command: a one-shot composition root (plans phase3-signals B3,
+phase4-paper B1).
 
-Each smart wallet's orders are seen ``delay`` seconds late and replayed through the signal
-engine, the strategy, the OMS and the simulated venue, once per delay and following; the
-report and the funnel are printed and the ledger optionally written to a CSV file. The
+Each smart wallet's orders are seen ``delay`` seconds late and replayed through the paper
+flow (signal engine, strategy, risk gate, gated OMS over the simulated venue, watchers driven
+by synthetic ticks), once per delay and following, each following with its own portfolio;
+the report and the funnel are printed and the ledger optionally written to a CSV file. The
 default window end is the earlier of the recording's last event and the last wallets fetch:
-wallet trades after that fetch are not in the store.
+wallet trades after that fetch are not in the store. Without a ``[risk]`` table the limits
+never bind (a portfolio that loses its whole bankroll still stops: limits scale with
+equity), so ``fixed@1`` results match the Phase 3 flow. The kill switch is always off and the
+OMS charges no fees (the report applies its own fee models).
 
 Both stores are opened read-only and nothing is written to either. Smart sets are scored
 in memory at each UTC midnight, on the wallets history cut there (PD11). Fills see only
@@ -25,19 +30,23 @@ from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
+from decimal import Decimal
 from pathlib import Path
 from time import monotonic
+from uuid import UUID
 
 from polymake._cli import ConfigError, SystemClock, configure_stderr_logging, load_model
-from polymake.backtest.config import BacktestConfig, Ref
-from polymake.backtest.replay import SimClock, orders_seen, run
+from polymake.backtest.config import BacktestConfig, BacktestRisk, Ref
+from polymake.backtest.replay import SimClock, orders_seen, run, ticks
 from polymake.backtest.report import (
+    ExitStatus,
     RunCounts,
     RunResult,
     format_report,
     funnel,
     ledger,
     summarise,
+    unsent_exits,
     write_ledger_csv,
 )
 from polymake.contracts.clock import Clock
@@ -57,6 +66,8 @@ from polymake.events.wallet import (
 )
 from polymake.execution.oms import Oms
 from polymake.execution.venues.simulated import SimulatedVenue, quote_from
+from polymake.risk.config import PortfolioRisk, RiskLimits
+from polymake.risk.gate import RiskGate
 from polymake.signals.engine import Following, SignalEngine
 from polymake.signals.rules import REGISTRY as RULES
 from polymake.store.sqlite import SqliteEventStore
@@ -68,14 +79,28 @@ from polymake.wallets.score import score_all
 from polymake.wallets.scorers import REGISTRY as SCORERS
 from polymake.wallets_cli import MAX_BOOK_AGE, bands_before, latest_event_before
 from polymake.wallets_cli import load_config as load_wallets_config
+from polymake.watchers.engine import WatcherEngine
 
-__all__ = ["Job", "RecordedQuoteSource", "load_job", "main", "smart_sets"]
+__all__ = [
+    "LIMITS_OFF",
+    "Job",
+    "RecordedQuoteSource",
+    "load_job",
+    "main",
+    "portfolio_risk",
+    "smart_sets",
+]
 
 _log = logging.getLogger(__name__)
 
 _DAY = timedelta(days=1)
 _LAST_EVENT_PROBES = (timedelta(hours=1), _DAY, None)
 """Look-backs from ``now`` tried in turn for the store's last event (``None``: everything)."""
+_UNBOUND = Decimal(10**6)
+LIMITS_OFF = RiskLimits(
+    per_market=_UNBOUND, per_sport=_UNBOUND, total=_UNBOUND, max_open=10**9, daily_loss=Decimal(1)
+)
+"""Without a ``[risk]`` table (``daily_loss`` 0 would block every entry)."""
 
 
 @dataclass(frozen=True)
@@ -86,6 +111,8 @@ class Job:
     """``(name, following)`` in config order."""
     scorers: tuple[PluginRef, ...]
     strategy: PluginRef
+    risk: PortfolioRisk
+    """Every following's portfolio: its bankroll feeds both the strategy and the gate."""
 
 
 def load_job(path: Path) -> Job:
@@ -119,7 +146,14 @@ def load_job(path: Path) -> Job:
     keys = dict.fromkeys(f.set_key for _, f in followings)
     scorers = tuple(PluginRef(kind="wallet_scorer", definition_id=d, version=v) for d, v in keys)
     strategy = PluginRef(kind="strategy", **cfg.strategy.model_dump())
-    return Job(cfg, wallets, followings, scorers, strategy)
+    return Job(cfg, wallets, followings, scorers, strategy, portfolio_risk(cfg.risk))
+
+
+def portfolio_risk(table: BacktestRisk | None) -> PortfolioRisk:
+    if table is None:
+        return PortfolioRisk(limits=LIMITS_OFF)
+    limits = table.model_dump(exclude={"bankroll"}, exclude_none=True)
+    return PortfolioRisk(bankroll=table.bankroll, limits=RiskLimits.model_validate(limits))
 
 
 def _label(ref: Ref) -> str:
@@ -227,6 +261,18 @@ def _default_end(rec_last: datetime | None, last_fetch: datetime | None) -> date
     return min(bounds, default=None)
 
 
+def _off() -> bool:
+    return False
+
+
+def _exit_status(quote: Quote | NoQuote) -> ExitStatus:
+    """What the venue would have answered a sell at any price (``missing``: it would have
+    filled, so the watcher held the position for another reason, e.g. a resolution)."""
+    if isinstance(quote, NoQuote):
+        return quote.reason
+    return "missing" if quote.bids else "no_liquidity"
+
+
 async def _one_run(
     name: str,
     following: Following,
@@ -239,15 +285,38 @@ async def _one_run(
     start: datetime,
 ) -> RunResult:
     engine = SignalEngine([following])
-    strategy = StrategyEngine(job.strategy)
-    clock = SimClock(start)
-    oms = Oms(SimulatedVenue(quotes, clock))
-    events = await run([*inputs, *orders], [engine, strategy, oms], clock=clock)
-    counts = RunCounts(
-        orders_seen=len(orders), engine=engine.counts[following], strategy=strategy.counts
+    strategy = StrategyEngine(
+        job.strategy, bankrolls={name: job.risk.bankroll}, schedule_exits=False
     )
-    _log.info("%s %ds: %d orders, %s", name, delay_s, len(orders), dict(engine.counts[following]))
-    return RunResult(following=name, delay_s=delay_s, events=events, counts=counts)
+    gate = RiskGate({name: job.risk}, default=job.risk, kill_switch=_off)
+    clock = SimClock(start)
+    oms = Oms(SimulatedVenue(quotes, clock), gated=True)
+    watchers = WatcherEngine(quotes, kill_switch=_off)
+    handlers = [engine, strategy, gate, oms, watchers]
+    events = await run([*inputs, *orders], handlers, clock=clock)
+    unsent: dict[UUID, ExitStatus] = {
+        u.entry_intent_id: _exit_status(await quotes.quote(u.token_id, u.at))
+        for u in unsent_exits(events)
+    }
+    counts = RunCounts(
+        orders_seen=len(orders),
+        engine=engine.counts[following],
+        strategy=strategy.counts,
+        risk=gate.counts,
+        watchers=watchers.counts,
+    )
+    _log.info(
+        "%s %ds: %d orders, %s, risk %s, watchers %s",
+        name,
+        delay_s,
+        len(orders),
+        dict(engine.counts[following]),
+        dict(gate.counts),
+        dict(watchers.counts),
+    )
+    return RunResult(
+        following=name, delay_s=delay_s, events=events, counts=counts, unsent_exits=unsent
+    )
 
 
 async def _backtest(job: Job, *, clock: Clock) -> int:
@@ -294,7 +363,9 @@ async def _backtest(job: Job, *, clock: Clock) -> int:
         for e in market_events:
             markets.apply(e)
         quotes = RecordedQuoteSource(rec, markets, feed, now=now)
-        inputs: list[EventBase] = [*sets, *market_events]
+        every = timedelta(seconds=job.cfg.tick_seconds)
+        clock_ticks = ticks(market_events, start=start, end=end, every=every)
+        inputs: list[EventBase] = [*sets, *market_events, *clock_ticks]
         results: list[RunResult] = []
         for delay_s in job.cfg.delays:
             delay = timedelta(seconds=delay_s)
