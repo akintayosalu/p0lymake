@@ -57,10 +57,10 @@ def test_status_prints_the_restored_portfolio(
     [
         (["status"], "config", 1, "no paper store"),
         (["status"], "bad", 2, "config_version"),
-        (["run"], "config", 2, "run is not implemented yet"),
+        (["run"], "bad", 2, "config_version"),
     ],
 )
-def test_status_and_run_failures(
+def test_config_and_store_failures(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     argv: list[str],

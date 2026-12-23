@@ -11,6 +11,12 @@ The first-book wait only works if market-data events reach ``handle`` from their
 not through the same serial dispatcher whose handler is awaiting ``quote``: otherwise the
 snapshot cannot arrive during the wait and every first quote times out to ``no_book``.
 
+Liveness differs from the backtest in one way: while a market-feed connection of this process
+is open (``CONNECTED`` or ``SUBSCRIBED`` seen, no ``DISCONNECTED`` and no ``STARTED`` or
+``STOPPED`` since), the feed counts as alive at ``clock.now()``, so a quiet book still quotes.
+Otherwise the newest market-data event is the liveness mark, as in the backtest. Token-level
+breaks (resync, unsubscribe) still void that token's book through ``book_at``.
+
 Plan: docs/plans/phase4-paper.md step E1 (PD1 b).
 """
 
@@ -27,7 +33,7 @@ from polymake.contracts.clock import Clock
 from polymake.contracts.venue import NoQuote, Quote
 from polymake.events.base import EventBase
 from polymake.events.book import BAND_LOOKBACK, BREAKING_KINDS, BandDelta, BandEvent, BandSnapshot
-from polymake.events.feed import FeedName, FeedStatus
+from polymake.events.feed import FeedName, FeedStatus, FeedStatusKind
 from polymake.events.market import MarketDiscovered
 from polymake.events.marketdata import TradeObserved
 from polymake.execution.venues.simulated import quote_from
@@ -54,6 +60,8 @@ class LiveQuoteSource:
         self._siblings: dict[str, str] = {}
         self._latest: datetime | None = None
         self._awaiting: dict[str, _Awaiting] = {}
+        self._open: set[str] = set()
+        """Market-feed connection ids open now."""
 
     @property
     def accepts(self) -> tuple[type[EventBase], ...]:
@@ -69,8 +77,10 @@ class LiveQuoteSource:
             self._add_band(event)
         elif isinstance(event, FeedStatus):
             p = event.payload
-            if p.feed is FeedName.CLOB_MARKET and p.kind in BREAKING_KINDS:
-                self._feed.append(event)
+            if p.feed is FeedName.CLOB_MARKET:
+                self._track(event)
+                if p.kind in BREAKING_KINDS:
+                    self._feed.append(event)
         elif not isinstance(event, TradeObserved):
             return ()
         if self._latest is None or event.ts > self._latest:
@@ -89,13 +99,28 @@ class LiveQuoteSource:
         if token_id in self._awaiting:
             at = await self._first_snapshot(token_id, at)
         sibling = self._siblings.get(token_id)
+        alive = self._latest
+        if self._open:
+            now = self._clock.now()
+            alive = now if alive is None else max(alive, now)
         return quote_from(
             self._bands.get(token_id, ()),
             self._bands.get(sibling, ()) if sibling is not None else (),
             at=at,
             feed_events=self._feed,
-            recorder_alive_at=self._latest,
+            recorder_alive_at=alive,
         )
+
+    def _track(self, status: FeedStatus) -> None:
+        p = status.payload
+        if p.kind in (FeedStatusKind.STARTED, FeedStatusKind.STOPPED):
+            self._open.clear()
+        elif p.connection_id is None:
+            return
+        elif p.kind in (FeedStatusKind.CONNECTED, FeedStatusKind.SUBSCRIBED):
+            self._open.add(p.connection_id)
+        elif p.kind is FeedStatusKind.DISCONNECTED:
+            self._open.discard(p.connection_id)
 
     def _add_band(self, event: BandEvent) -> None:
         token_id = event.payload.token_id

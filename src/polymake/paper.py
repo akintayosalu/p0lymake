@@ -27,7 +27,7 @@ from polymake.contracts.handler import EventHandler
 from polymake.contracts.plugins import PluginRef
 from polymake.contracts.venue import NoQuote, QuoteSource
 from polymake.events.base import EventBase
-from polymake.events.order import ExitPlan, OrderFilled, OrderIntent
+from polymake.events.order import ExitPlan, FillLevel, OrderFilled, OrderIntent
 from polymake.events.position import PositionSettled
 from polymake.events.primitives import Sport
 from polymake.execution.fees import INTL_TAKER, US_TAKER, FeeModel
@@ -85,9 +85,12 @@ class PaperEngine:
         oms: Oms,
         watchers: WatcherEngine,
         kill_switch: Callable[[], bool],
+        fee: FeeModel | None = None,
     ) -> None:
         self.settings = dict(settings)
         """Portfolio (following) name to its settings, in config order."""
+        self.fee = fee
+        """The taker fee model, also used to estimate what selling now would cost."""
         self.signals = signals
         self.strategy = strategy
         self.risk = risk
@@ -184,6 +187,7 @@ def build(
         oms=Oms(SimulatedVenue(quotes, clock), fees=fee_model(cfg), gated=True),
         watchers=WatcherEngine(quotes, kill_switch=kill_switch),
         kill_switch=kill_switch,
+        fee=fee_model(cfg),
     )
 
 
@@ -202,6 +206,13 @@ class PositionStatus:
     exit_plan: ExitPlan
     mark: Decimal | None
     """Best bid; ``None`` when unknown, and the position is then valued at cost."""
+    sell_fee: Decimal
+    """Taker fee to sell every share at the mark now (0 without a mark)."""
+
+    @property
+    def if_sold_now(self) -> Decimal:
+        """Unrealized P&L less the fee to sell at the mark now."""
+        return self.unrealized - self.sell_fee
 
     @property
     def unrealized(self) -> Decimal:
@@ -233,6 +244,10 @@ class PortfolioStatus:
     def unrealized(self) -> Decimal:
         return sum((p.unrealized for p in self.positions), _ZERO)
 
+    @property
+    def if_sold_now(self) -> Decimal:
+        return sum((p.if_sold_now for p in self.positions), _ZERO)
+
 
 @dataclass(frozen=True)
 class PaperStatus:
@@ -258,6 +273,12 @@ async def fetch_marks(engine: PaperEngine, at: datetime, quotes: QuoteSource) ->
     return out
 
 
+def _sell_fee(fee: FeeModel | None, shares: Decimal, mark: Decimal | None) -> Decimal:
+    if fee is None or mark is None or shares <= 0:
+        return _ZERO
+    return fee.fee((FillLevel(price=mark, size=shares),))
+
+
 def status(engine: PaperEngine, marks: Mapping[str, Decimal] | None = None) -> PaperStatus:
     """Per-portfolio state; ``marks`` (best bid by token) values open positions, else cost."""
     marks = marks or {}
@@ -276,6 +297,7 @@ def status(engine: PaperEngine, marks: Mapping[str, Decimal] | None = None) -> P
                 opened_at=p.opened_at,
                 exit_plan=p.exit_plan,
                 mark=marks.get(p.token_id),
+                sell_fee=_sell_fee(engine.fee, p.shares, marks.get(p.token_id)),
             )
             for p in sorted(book.positions.values(), key=lambda p: (p.opened_at, p.token_id))
         )
@@ -336,7 +358,8 @@ def format_status(st: PaperStatus) -> str:
             "",
             f"== {p.name}",
             f"bankroll {_usd(p.bankroll)}  equity {_usd(p.equity)}  "
-            f"realized {_usd(p.realized)}  unrealized {_usd(p.unrealized)}  "
+            f"realized {_usd(p.realized)}  unrealized {_usd(p.unrealized)} "
+            f"(if sold now {_usd(p.if_sold_now)})  "
             f"fees {_usd(p.fees_paid)}",
             f"exposure {_usd(p.exposure)} / {_usd(p.exposure_limit)}  "
             f"open {p.open_count} / {p.max_open}",
@@ -349,13 +372,14 @@ def format_status(st: PaperStatus) -> str:
         if p.positions:
             lines.append(
                 f"  {'token':<16} {'sport':<7} {'shares':>10} {'cost':>9} {'mark':>6} "
-                f"{'unreal':>8}  {'opened':<17} exit"
+                f"{'unreal':>8} {'if sold':>8}  {'opened':<17} exit"
             )
         for pos in p.positions:
             mark = "-" if pos.mark is None else f"{pos.mark:.3f}"
             lines.append(
                 f"  {pos.token_id[:16]:<16} {pos.sport or '-':<7} {pos.shares:>10.2f} "
-                f"{_usd(pos.cost):>9} {mark:>6} {_usd(pos.unrealized):>8}  "
+                f"{_usd(pos.cost):>9} {mark:>6} {_usd(pos.unrealized):>8} "
+                f"{_usd(pos.if_sold_now):>8}  "
                 f"{pos.opened_at:%Y-%m-%d %H:%M}Z {_plan(pos.exit_plan)}"
             )
         lines += [f"  anomaly: {a}" for a in p.anomalies]

@@ -148,8 +148,10 @@ async def test_status_text(tmp_path: Path) -> None:
     for line in (
         "kill switch: off",
         "== f1",
-        # unrealized 3.04 = 232.55 x 0.45 - 97.67 cost - 3.94 entry fee
-        "bankroll 10,000.00  equity 10,000.00  realized 0.00  unrealized 3.04  fees 3.94",
+        # unrealized 3.04 = 232.55 x 0.45 - 97.67 cost - 3.94 entry fee;
+        # if sold now -0.96 = 3.04 - 4.00 US fee to sell 232.55 at 0.45
+        "bankroll 10,000.00  equity 10,000.00  realized 0.00  unrealized 3.04 "
+        "(if sold now -0.96)  fees 3.94",
         "exposure 97.67 / 5,000.00  open 1 / 25",
         "  soccer: 97.67 / 2,500.00",
         "risk: approved=1",
