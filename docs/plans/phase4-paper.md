@@ -87,7 +87,7 @@ p × (1−p)` rounded to the cent, theta 0.0695 by default and configurable). Ne
 `LiveQuoteSource`: folds `BandSnapshot`/`BandDelta`/`FeedStatus` events into books with the
 shared `book_at` rules (so paper and backtest read books the same way) and, for a token that
 was just subscribed, waits up to 10 s for its first snapshot before answering `no_book`.
-Orders respect `orderMinSize` (5) and the market's tick size from discovery.
+(`orderMinSize` and tick sizes: Phase 5, see 3.1.)
 
 **B1 backtest parity (PD11).** Replay adds `RiskGate`, `WatcherEngine` and synthetic `Tick`s.
 The report gains a risk funnel (approved, resized, blocked by reason) and uses the fills'
@@ -103,6 +103,24 @@ from that store; lock file; hourly status line (equity, open positions, risk usa
 `status`: a table of open positions with their marks and unrealized P&L, plus realized P&L by
 day and following. Config `config/paper.toml`, runbook `docs/runbook-paper.md`. Paper only:
 the OMS refuses a live venue, and nothing reads `POLYMAKE_LIVE`.
+
+### 3.1 Batch 2 outcomes (R1, S1, W1, E1; cross-track review 2026-12-23)
+- **S1**: a portfolio holds a token for the whole run (freed only by a rejection or a blocked
+  decision), so there is no re-entry after a take-profit; this keeps `fixed@1` backtest results
+  unchanged.
+- **W1**: every exit (kill, `exit_at`, take-profit, stop-loss) first needs a book; `NoQuote` is
+  counted and retried, so no orders are sent at the kickoff clear or while waiting for the
+  result. No exit is sent once a market has resolved; a position whose exit is in flight at
+  resolution is settled for what the exit leaves.
+- **E1**: `orderMinSize` (5) and per-market tick sizes are **not** enforced: the paper venue
+  fills any size and our limits sit on the 0.01 grid, valid on 0.01 and 0.001 markets. Moved to
+  Phase 5 (live venue). `LiveQuoteSource` must be fed from its own task (see its docstring).
+- **For B1**: wire `StrategyEngine(schedule_exits=False)` with the watchers (never both owning
+  `exit_at`); "limits off" means large limits (`daily_loss=0` blocks every entry).
+- **For P1**: a **restore mode**: rebuilding from the store must not re-decide stored intents
+  (the gate must apply stored `RiskDecision`s) or re-place orders (gated OMS replays stored
+  fills); one bankroll value per portfolio feeds both `StrategyEngine` and `RiskGate`; feed
+  `LiveQuoteSource` outside the handler dispatcher.
 
 ## 4. Risks and open questions
 - **USB drive**: the paper store lives on the external drive, which unmounted twice during
