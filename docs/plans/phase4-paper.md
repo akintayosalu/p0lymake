@@ -121,6 +121,12 @@ the OMS refuses a live venue, and nothing reads `POLYMAKE_LIVE`.
   (the gate must apply stored `RiskDecision`s) or re-place orders (gated OMS replays stored
   fills); one bankroll value per portfolio feeds both `StrategyEngine` and `RiskGate`; feed
   `LiveQuoteSource` outside the handler dispatcher.
+- **P1a outcomes, for P1b** (review 2026-12-23): append each dispatch's input and outputs in
+  one `append_many`; a dispatch that raises stops the run (restart restores from the store);
+  restore reads the store in write (`seq`) order; subscribe a token through a `QuoteSource`
+  wrapper on its first quote (waits up to 10 s, blocking the serial dispatcher); dispatch and
+  store smart sets as `SmartWalletSet` events; drop re-polled wallet trades whose id is already
+  stored before dispatch; the hourly line reuses `status()` / `format_status` with `fetch_marks`.
 
 ## 4. Risks and open questions
 - **USB drive**: the paper store lives on the external drive, which unmounted twice during

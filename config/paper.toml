@@ -1,0 +1,57 @@
+# Paper trading config (docs/plans/phase4-paper.md, step P1). Paper only: no real orders.
+# No credentials belong here. Set local paths in an untracked copy of this file.
+# Status: polymake-paper status --config config/paper.toml
+config_version = 1
+
+# The wallets job's config (its store holds the smart sets).
+wallets_config = "config/wallets.toml"
+
+# This command's own store, on the USB drive, apart from the recording.
+store_path = "/Volumes/poly/polymake-paper/paper.sqlite"
+
+# While this file exists in the store's folder, new entries are blocked and every open
+# position is sold (PD6, PD7).
+kill_file = "KILL"
+
+strategy = { definition_id = "fixed", version = "2" }
+
+# Taker fee charged on paper fills (PD8): "us" (theta 0.0695, cents) or "intl".
+fee = "us"
+# fee_theta = "0.0695"
+
+# Seconds between watcher ticks.
+tick_seconds = 10
+
+# Defaults for every following's portfolio. Quote decimals as strings ("0.03"); floats are
+# refused. Limits are fractions of equity, daily_loss of the bankroll (PD5).
+[portfolio]
+bankroll = 10000
+per_market = "0.03"
+per_sport = "0.25"
+total = "0.50"
+max_open = 25
+daily_loss = "0.05"
+# Off by default (PD4): cents above / below the entry limit.
+# take_profit_cents = 10
+# stop_loss_cents = 10
+
+# Per-following overrides; only the keys set here replace the defaults above.
+# [portfolios.follow2-pnl1-all]
+# bankroll = 5000
+
+# Followings (PD2): each is its own paper portfolio.
+[[followings]]
+name = "follow1-pnl1-all"
+rule = { definition_id = "follow", version = "1" }
+set = { definition_id = "sports_pnl", version = "1" }
+
+[[followings]]
+name = "follow1-pnl2-top20"
+rule = { definition_id = "follow", version = "1" }
+set = { definition_id = "sports_pnl", version = "2" }
+max_rank = 20
+
+[[followings]]
+name = "follow2-pnl1-all"
+rule = { definition_id = "follow", version = "2" }
+set = { definition_id = "sports_pnl", version = "1" }

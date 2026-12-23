@@ -91,6 +91,10 @@ class StrategyEngine:
             return self._on_signal(event)
         if isinstance(event, OrderIntent):
             self.portfolio(event.payload.portfolio)
+            if event.payload.purpose == "entry":
+                # hold what any entry claims (a stored one on restore), whatever we would decide now
+                self._held.add((event.payload.portfolio, event.payload.token_id))
+                self._pending.setdefault(event.event_id, event)
         for book in self._portfolios.values():
             book.apply(event)
         if isinstance(event, MarketDiscovered | MarketLifecycleChanged):

@@ -8,11 +8,16 @@ pending notional (approved size x limit price) until their fill or rejection, wh
 any fill. A portfolio without its own limits uses ``default``. Pure apart from the
 injected ``kill_switch``.
 
+While ``restoring`` (rebuilding from a store), an intent is recorded but not decided and a
+stored ``RiskDecision`` is adopted as the fact; otherwise a ``RiskDecision`` (its own echo)
+is ignored.
+
 Plan: docs/plans/phase4-paper.md step R1.
 """
 
 from __future__ import annotations
 
+import logging
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -21,7 +26,7 @@ from uuid import UUID
 
 from polymake.events.base import EventBase, child_id
 from polymake.events.market import MarketDiscovered
-from polymake.events.order import OrderFilled, OrderIntent, OrderRejected
+from polymake.events.order import OrderFilled, OrderIntent, OrderIntentPayload, OrderRejected
 from polymake.events.portfolio import Portfolio
 from polymake.events.position import PositionSettled
 from polymake.events.primitives import Component, Sport
@@ -29,6 +34,8 @@ from polymake.events.risk import RiskDecision, RiskDecisionPayload, RiskReason, 
 from polymake.risk.config import PortfolioRisk, RiskLimits
 
 __all__ = ["RiskGate"]
+
+_log = logging.getLogger(__name__)
 
 _CENT = Decimal("0.01")
 _ZERO = Decimal(0)
@@ -63,23 +70,40 @@ class RiskGate:
         self._markets: dict[str, MarketDiscovered] = {}
         self._owner: dict[UUID, str] = {}
         self._pending: dict[UUID, _Pending] = {}
+        self._undecided: dict[UUID, OrderIntentPayload] = {}
+        """Intents recorded while restoring, until their stored decision."""
+        self.restoring = False
         self.counts: Counter[str] = Counter()
         """Decisions by verdict, plus one count per reason given."""
 
     @property
     def accepts(self) -> tuple[type[EventBase], ...]:
-        return (OrderIntent, OrderFilled, OrderRejected, PositionSettled, MarketDiscovered)
+        return (
+            OrderIntent,
+            RiskDecision,
+            OrderFilled,
+            OrderRejected,
+            PositionSettled,
+            MarketDiscovered,
+        )
 
     async def handle(self, event: EventBase) -> Sequence[EventBase]:
         if isinstance(event, OrderIntent):
+            if self.restoring:
+                self._record(event)
+                return ()
             return [self._on_intent(event)]
-        if isinstance(event, MarketDiscovered):
+        if isinstance(event, RiskDecision):
+            if self.restoring:
+                self._adopt(event)
+        elif isinstance(event, MarketDiscovered):
             self._markets[event.payload.market.condition_id] = event
             for book in self._books.values():
                 book.apply(event)
         elif isinstance(event, OrderFilled | OrderRejected):
             intent_id = event.payload.intent_id
             self._pending.pop(intent_id, None)
+            self._undecided.pop(intent_id, None)
             name = self._owner.pop(intent_id, None)
             if name is not None:
                 self._books[name].apply(event)
@@ -97,6 +121,26 @@ class RiskGate:
                 book.apply(market)
             self._books[name] = book
         return book
+
+    def _record(self, intent: OrderIntent) -> None:
+        self._book(intent.payload.portfolio).apply(intent)
+        self._owner[intent.event_id] = intent.payload.portfolio
+        self._undecided[intent.event_id] = intent.payload
+
+    def _adopt(self, decision: RiskDecision) -> None:
+        d = decision.payload
+        self._book(d.portfolio).apply(decision)
+        intent = self._undecided.pop(d.intent_id, None)
+        if intent is None:
+            _log.warning("stored risk decision for an unknown intent %s", d.intent_id)
+        elif d.verdict == "blocked":
+            self._owner.pop(d.intent_id, None)
+        elif intent.purpose == "entry":
+            self._pending[d.intent_id] = _Pending(
+                d.portfolio, intent.condition_id, d.approved_size * intent.limit_price
+            )
+        self.counts[d.verdict] += 1
+        self.counts.update(d.reasons)
 
     def _sport(self, condition_id: str) -> Sport | None:
         market = self._markets.get(condition_id)
