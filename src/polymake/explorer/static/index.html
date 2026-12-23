@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>p0lymaker explorer</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e4e3df;
+    --accent: #2f5fd0; --won: #1f8a4c; --lost: #c23b31; --pend: #8a8a84; --hover: #f0efe9;
+    --sel: #e8eefc; --chip: #efeee9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151514; --panel: #1d1d1c; --ink: #ecebe6; --muted: #9b9a94; --line: #2f2f2d;
+      --accent: #7ea2ff; --won: #4cc285; --lost: #f0736a; --pend: #8f8e88; --hover: #262624;
+      --sel: #233052; --chip: #2a2a28;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+         background: var(--bg); color: var(--ink); }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 12px 18px 4px; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 650; }
+  header .status { color: var(--muted); font-size: 12px; }
+  header button { margin-left: auto; }
+  .filters { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: end; padding: 8px 18px 12px;
+             border-bottom: 1px solid var(--line); }
+  .filters label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
+  .filters .pair { display: flex; gap: 4px; align-items: center; color: var(--ink); }
+  input, select, button { font: inherit; color: var(--ink); background: var(--panel);
+                          border: 1px solid var(--line); border-radius: 6px; padding: 4px 7px; }
+  input[type=number] { width: 64px; }
+  button { cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .tabs { display: flex; gap: 2px; padding: 10px 18px 0; }
+  .tabs button { border: none; border-radius: 6px 6px 0 0; background: transparent; color: var(--muted);
+                 padding: 6px 14px; font-weight: 600; }
+  .tabs button.on { background: var(--panel); color: var(--ink); }
+  main { display: grid; grid-template-columns: minmax(380px, 40%) 1fr; gap: 12px; padding: 0 18px 18px;
+         height: calc(100vh - 168px); }
+  .pane { background: var(--panel); border: 1px solid var(--line); border-radius: 0 8px 8px 8px;
+          overflow: auto; min-height: 0; }
+  .pane.detail { border-radius: 8px; padding: 14px 16px; }
+  .subbar { display: flex; gap: 10px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--line);
+            position: sticky; top: 0; background: var(--panel); z-index: 2; flex-wrap: wrap; }
+  .subbar .count { color: var(--muted); margin-left: auto; font-size: 12px; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: 5px 8px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--line); }
+  th { position: sticky; top: 0; background: var(--panel); font-weight: 600; font-size: 11px; color: var(--muted);
+       cursor: pointer; user-select: none; z-index: 1; }
+  .subbar + table th { top: 41px; }
+  th.num, td.num { text-align: right; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: var(--hover); }
+  tbody tr.sel { background: var(--sel); }
+  td.title { max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+  .won { color: var(--won); } .lost { color: var(--lost); } .pending, .muted { color: var(--muted); }
+  .chip { display: inline-block; padding: 0 7px; border-radius: 10px; background: var(--chip); font-size: 11px; }
+  .chip.won { background: color-mix(in srgb, var(--won) 16%, transparent); }
+  .chip.lost { background: color-mix(in srgb, var(--lost) 16%, transparent); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: underline; }
+  h2 { font-size: 15px; margin: 0 0 4px; } h3 { font-size: 12px; margin: 18px 0 6px; color: var(--muted);
+       text-transform: uppercase; letter-spacing: .04em; }
+  .tiles { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 4px; }
+  .tile { border: 1px solid var(--line); border-radius: 8px; padding: 7px 11px; min-width: 96px; }
+  .tile .k { font-size: 11px; color: var(--muted); } .tile .v { font-size: 16px; font-weight: 600; }
+  .bar { display: flex; height: 8px; width: 140px; border-radius: 4px; overflow: hidden; background: var(--chip); }
+  .bar span { display: block; height: 100%; }
+  tr.fills { cursor: default; }
+  .fills td { font-size: 12px; color: var(--muted); background: var(--bg); }
+  .empty { color: var(--muted); padding: 24px; text-align: center; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 10px; }
+  .err { color: var(--lost); padding: 10px 18px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>p0lymaker · smart-wallet explorer</h1>
+  <span class="status" id="status">loading…</span>
+  <button id="reload" title="Re-read the wallets and recording stores">Reload data</button>
+</header>
+<div class="filters">
+  <label>Wallet set <select id="scorer"></select></label>
+  <label>Scored as of <input type="date" id="as_of"></label>
+  <label>Ranks <span class="pair"><input type="number" id="rank_from" min="1" value="1">–<input type="number" id="rank_to" min="1" value="50"></span></label>
+  <label>Include <select id="scope"><option value="set">ranked wallets only</option><option value="all">ranked + every other stored wallet</option></select></label>
+  <label>Trades from <input type="date" id="start"></label>
+  <label>to (inclusive) <input type="date" id="end"></label>
+  <button class="primary" id="apply">Apply</button>
+</div>
+<div id="error" class="err" hidden></div>
+<div class="tabs"><button id="tab-wallets" class="on">Wallets</button><button id="tab-markets">Markets</button></div>
+<main>
+  <section class="pane" id="list"></section>
+  <section class="pane detail" id="detail"><div class="empty">Pick a row on the left.</div></section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const state = { tab: "wallets", rows: [], sorts: {}, selected: null, meta: null,
+                listFilter: { q: "", league: "", recorded: true } };
+
+function money(v, signed) {
+  if (v === null || v === undefined) return "–";
+  const a = Math.abs(v), s = v < 0 ? "−" : (signed && v > 0 ? "+" : "");
+  const t = a >= 1e6 ? (a / 1e6).toFixed(2) + "M" : a >= 1e4 ? (a / 1e3).toFixed(0) + "k" : a >= 1e3 ? (a / 1e3).toFixed(1) + "k" : a.toFixed(0);
+  return s + "$" + t;
+}
+const pct = (v) => v === null || v === undefined ? "–" : (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v * 100).toFixed(1) + "%";
+const px = (v) => v === null || v === undefined ? "–" : v.toFixed(3);
+const cls = (v) => v === null || v === undefined ? "muted" : v > 0 ? "won" : v < 0 ? "lost" : "";
+const when = (iso) => iso ? iso.slice(5, 16).replace("T", " ") : "–";
+const short = (w) => w.slice(0, 6) + "…" + w.slice(-4);
+function toKick(m) {
+  if (m === null || m === undefined) return "–";
+  const r = Math.round(m);
+  return r <= 0 ? `${r === 0 ? "−0" : "−" + Math.abs(r)}m` : `+${r}m <span class="muted">in-play</span>`;
+}
+const chip = (r) => `<span class="chip ${esc(r)}">${esc(r)}</span>`;
+
+function params(extra) {
+  const p = new URLSearchParams();
+  for (const id of ["scorer", "as_of", "rank_from", "rank_to", "scope", "start", "end"]) if ($(id).value) p.set(id, $(id).value);
+  for (const [k, v] of Object.entries(extra || {})) if (v !== undefined && v !== "") p.set(k, v);
+  return p.toString();
+}
+async function api(path, extra) {
+  const res = await fetch(`${path}?${params(extra)}`);
+  const body = await res.json();
+  if (!res.ok) throw new Error(body.error || res.statusText);
+  return body;
+}
+function showError(e) { $("error").hidden = !e; $("error").textContent = e ? String(e.message || e) : ""; }
+
+// --- generic sortable table -------------------------------------------------------------
+function table(cols, rows, { key, selected, extra, sk = "list", empty = "Nothing in this range." } = {}) {
+  if (!rows.length) return `<div class="empty">${empty}</div>`;
+  const s = state.sorts[sk];
+  const head = cols.map((c, i) => `<th class="${c.num ? "num" : ""}" data-col="${i}">${esc(c.h)}${s && s.i === i ? (s.dir > 0 ? " ▲" : " ▼") : ""}</th>`).join("");
+  const body = rows.map((r, n) => {
+    const k = key ? key(r) : n;
+    const tds = cols.map((c) => `<td class="${c.num ? "num " : ""}${c.cls ? c.cls(r) : ""}">${c.f(r)}</td>`).join("");
+    const tr = `<tr data-k="${esc(k)}" class="${selected === k ? "sel" : ""}">${tds}</tr>`;
+    return extra ? `<tbody>${tr}${extra(r, k)}</tbody>` : tr;
+  }).join("");
+  return `<table><thead><tr>${head}</tr></thead>${extra ? body : `<tbody>${body}</tbody>`}</table>`;
+}
+function sortRows(cols, rows, sk = "list") {
+  const s = state.sorts[sk];
+  if (!s || !cols[s.i] || !cols[s.i].v) return rows;
+  const v = cols[s.i].v;
+  return [...rows].sort((a, b) => {
+    const x = v(a), y = v(b);
+    if (x === y) return 0;
+    if (x === null || x === undefined) return 1;
+    if (y === null || y === undefined) return -1;
+    return (x > y ? 1 : -1) * s.dir;
+  });
+}
+function wire(el, cols, rerender, onPick, sk = "list") {
+  el.querySelectorAll("th").forEach((th) => th.onclick = () => {
+    const i = +th.dataset.col;
+    const cur = state.sorts[sk];
+    state.sorts[sk] = cur && cur.i === i ? { i, dir: -cur.dir } : { i, dir: cols[i].num ? -1 : 1 };
+    rerender();
+  });
+  el.querySelectorAll("tr[data-k]").forEach((tr) => tr.onclick = () => onPick(tr.dataset.k));
+}
+
+// --- wallets ------------------------------------------------------------------------------
+const walletCols = [
+  { h: "Rank", num: true, f: (r) => r.rank ?? "–", v: (r) => r.rank },
+  { h: "Wallet", f: (r) => `<span class="mono">${short(r.wallet)}</span>`, v: (r) => r.wallet },
+  { h: "Bets", num: true, f: (r) => r.bets, v: (r) => r.bets },
+  { h: "Markets", num: true, f: (r) => r.markets, v: (r) => r.markets },
+  { h: "Staked", num: true, f: (r) => money(r.cost), v: (r) => r.cost },
+  { h: "Recorded", num: true, f: (r) => r.cost ? Math.round(100 * r.recorded_cost / r.cost) + "%" : "–", v: (r) => r.cost ? r.recorded_cost / r.cost : null },
+  { h: "W–L", num: true, f: (r) => r.resolved ? `${r.won}–${r.lost}` : "–", v: (r) => r.resolved ? r.won / r.resolved : null },
+  { h: "P&L (resolved)", num: true, f: (r) => r.resolved ? money(r.pnl, true) : "–", cls: (r) => r.resolved ? cls(r.pnl) : "muted", v: (r) => r.resolved ? r.pnl : null },
+  { h: "Return", num: true, f: (r) => pct(r.return), cls: (r) => cls(r.return), v: (r) => r.return },
+];
+const marketCols = [
+  { h: "Kickoff / first bet", f: (r) => when(r.kickoff_at || r.first_at), v: (r) => r.kickoff_at || r.first_at },
+  { h: "Market", cls: () => "title", f: (r) => `${esc(r.title)}${r.recorded ? "" : ' <span class="muted">·not recorded</span>'}`, v: (r) => r.title },
+  { h: "League", f: (r) => esc(r.league), v: (r) => r.league },
+  { h: "Result", f: (r) => r.result === "pending" ? chip("pending") : esc(r.result), v: (r) => r.result },
+  { h: "Wallets", num: true, f: (r) => r.wallets, v: (r) => r.wallets },
+  { h: "Staked", num: true, f: (r) => money(r.cost), v: (r) => r.cost },
+  { h: "Split by outcome", f: (r) => splitBar(r.sides, r.cost) },
+];
+const PALETTE = ["#2f5fd0", "#e08a2c", "#7a4fc4", "#2a9d8f", "#c94f7c"];
+function splitBar(sides, total) {
+  if (!total) return "";
+  const spans = sides.map((s, i) => `<span title="${esc(s.outcome)}: ${money(s.cost)} · ${s.wallets} wallet(s)${s.won ? " · WON" : ""}" style="width:${100 * s.cost / total}%;background:${PALETTE[i % PALETTE.length]}"></span>`).join("");
+  return `<div class="bar">${spans}</div>`;
+}
+
+function renderList() {
+  const el = $("list");
+  if (state.tab === "wallets") {
+    const rows = sortRows(walletCols, state.rows);
+    el.innerHTML = `<div class="subbar"><span class="count">${rows.length} wallets · P&L is to the result, on resolved recorded markets</span></div>`
+      + table(walletCols, rows, { key: (r) => r.wallet, selected: state.selected });
+    wire(el, walletCols, renderList, (k) => openWallet(k));
+  } else {
+    const f = state.listFilter;
+    const leagues = [...new Set(state.rows.map((r) => r.league))].sort();
+    const rows = sortRows(marketCols, state.rows.filter((r) =>
+      (!f.q || (r.title + " " + r.event_slug).toLowerCase().includes(f.q.toLowerCase())) &&
+      (!f.league || r.league === f.league) && (!f.recorded || r.recorded)));
+    el.innerHTML = `<div class="subbar">
+        <input id="mq" placeholder="search markets" value="${esc(f.q)}">
+        <select id="ml"><option value="">all leagues</option>${leagues.map((l) => `<option ${l === f.league ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
+        <label><input type="checkbox" id="mr" ${f.recorded ? "checked" : ""}> recorded moneylines only</label>
+        <span class="count">${rows.length} markets</span></div>`
+      + table(marketCols, rows, { key: (r) => r.condition_id, selected: state.selected });
+    $("mq").oninput = (e) => { f.q = e.target.value; renderListKeepFocus("mq"); };
+    $("ml").onchange = (e) => { f.league = e.target.value; renderList(); };
+    $("mr").onchange = (e) => { f.recorded = e.target.checked; renderList(); };
+    wire(el, marketCols, renderList, (k) => openMarket(k));
+  }
+}
+function renderListKeepFocus(id) {
+  const pos = $(id).selectionStart; renderList(); const el = $(id); el.focus(); el.setSelectionRange(pos, pos);
+}
+
+async function loadList() {
+  showError(null);
+  $("list").innerHTML = `<div class="empty">loading… (a wallet set is scored the first time you ask for it)</div>`;
+  try {
+    state.rows = await api(state.tab === "wallets" ? "/api/wallets" : "/api/markets");
+    renderList();
+  } catch (e) { showError(e); $("list").innerHTML = ""; }
+}
+
+function fillsRows(b, k, span) {
+  return b.fills.map((f) => `<tr class="fills" data-for="${esc(k)}" hidden><td></td><td colspan="${span - 1}">${when(f.at)} · ${f.side} ${f.size} @ ${px(f.price)} · ${money(f.usd)}</td></tr>`).join("");
+}
+
+const betCols = (withWallet) => [
+  ...(withWallet ? [
+    { h: "Rank", num: true, f: (b) => b.rank ?? "–", v: (b) => b.rank },
+    { h: "Wallet", f: (b) => `<a href="#" data-wallet="${esc(b.wallet)}" class="mono">${short(b.wallet)}</a>`, v: (b) => b.wallet },
+  ] : [
+    { h: "First fill", f: (b) => when(b.first_at), v: (b) => b.first_at },
+    { h: "Market", cls: () => "title", f: (b) => `<a href="#" data-market="${esc(b.condition_id)}">${esc(b.title)}</a>`, v: (b) => b.title },
+  ]),
+  { h: "Outcome", f: (b) => esc(b.outcome), v: (b) => b.outcome },
+  { h: "To kickoff", num: true, f: (b) => toKick(b.mins_to_kickoff), v: (b) => b.mins_to_kickoff },
+  { h: "Staked", num: true, f: (b) => money(b.cost), v: (b) => b.cost },
+  { h: "Avg buy", num: true, f: (b) => px(b.avg_buy), v: (b) => b.avg_buy },
+  { h: "Sold", num: true, f: (b) => b.proceeds ? `${money(b.proceeds)} @ ${px(b.avg_sell)}` : "–", v: (b) => b.proceeds },
+  { h: "Result", f: (b) => chip(b.result), v: (b) => b.result },
+  { h: "P&L", num: true, f: (b) => money(b.pnl, true), cls: (b) => cls(b.pnl), v: (b) => b.pnl },
+  { h: "Position P&L (API)", num: true, f: (b) => b.position ? money(b.position.pnl, true) : "–", cls: (b) => b.position ? cls(b.position.pnl) : "muted", v: (b) => b.position ? b.position.pnl : null },
+  { h: "Fills", num: true, f: (b) => `${b.n_fills} ▸`, v: (b) => b.n_fills },
+];
+
+function betTable(el, bets, withWallet, empty) {
+  const cols = betCols(withWallet);
+  const draw = () => {
+    const rows = sortRows(cols, bets, "bets");
+    el.innerHTML = table(cols, rows, { sk: "bets", empty, key: (b) => b.token_id + "|" + b.wallet, extra: (b, k) => fillsRows(b, k, cols.length) });
+    wire(el, cols, draw, (k) => {
+      el.querySelectorAll("tr.fills").forEach((tr) => { if (tr.dataset.for === k) tr.hidden = !tr.hidden; });
+    }, "bets");
+    el.querySelectorAll("a[data-market]").forEach((a) => a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); switchTab("markets", a.dataset.market); });
+    el.querySelectorAll("a[data-wallet]").forEach((a) => a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); switchTab("wallets", a.dataset.wallet); });
+  };
+  draw();
+}
+
+async function openWallet(wallet) {
+  state.selected = wallet; renderList(); history.replaceState(null, "", "#wallet=" + wallet);
+  const d = $("detail");
+  d.innerHTML = `<div class="empty">loading…</div>`;
+  try {
+    const w = await api("/api/wallet", { wallet });
+    const s = w.summary;
+    const ranks = Object.entries(w.ranks).map(([k, v]) => `${esc(k)} <b>${v ? "#" + v : "–"}</b>`).join(" · ");
+    d.innerHTML = `<h2 class="mono">${esc(w.wallet)}</h2>
+      <div class="muted">${ranks} · <a href="https://polymarket.com/profile/${esc(w.wallet)}" target="_blank" rel="noopener">Polymarket profile ↗</a></div>
+      <div class="tiles">
+        <div class="tile"><div class="k">Bets</div><div class="v">${s.bets}</div></div>
+        <div class="tile"><div class="k">Won–lost</div><div class="v">${s.won}–${s.lost}</div></div>
+        <div class="tile"><div class="k">Staked</div><div class="v">${money(s.cost)}</div></div>
+        <div class="tile"><div class="k">P&L (resolved)</div><div class="v ${cls(s.pnl)}">${money(s.pnl, true)}</div></div>
+        <div class="tile"><div class="k">Return</div><div class="v ${cls(s.return)}">${pct(s.return)}</div></div>
+      </div>
+      <div class="subbar" style="position:static;padding:8px 0;border:none">
+        <label><input type="checkbox" id="wrec"> recorded moneylines only</label>
+        <select id="wlg"><option value="">all leagues</option>${[...new Set(w.bets.map((b) => b.league))].sort().map((l) => `<option>${esc(l)}</option>`).join("")}</select>
+      </div>
+      <div id="wbets"></div>
+      <div class="note">One bet = this wallet's fills on one outcome in the trade window. P&L is to the recording's result; markets
+      not in the recording show "pending" and only the Data API's all-time position P&L. Click a bet for its fills, a market to see who else bet on it.</div>`;
+    const draw = () => {
+      const rec = $("wrec").checked, lg = $("wlg").value;
+      betTable($("wbets"), w.bets.filter((b) => (!rec || b.recorded) && (!lg || b.league === lg)), false);
+    };
+    $("wrec").onchange = draw; $("wlg").onchange = draw;
+    state.sorts.bets = null; draw();
+  } catch (e) { d.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+}
+
+async function openMarket(cid) {
+  state.selected = cid; renderList(); history.replaceState(null, "", "#market=" + cid);
+  const d = $("detail");
+  d.innerHTML = `<div class="empty">loading…</div>`;
+  try {
+    const m = await api("/api/market", { cid });
+    const per = m.outcomes.map((o, i) => {
+      const on = m.bets.filter((b) => b.token_id === o.token_id);
+      const cost = on.reduce((a, b) => a + b.cost, 0);
+      return `<div class="tile"><div class="k"><span style="color:${PALETTE[i % PALETTE.length]}">■</span> ${esc(o.name)} ${o.won ? '<span class="won">· won</span>' : ""}</div>
+              <div class="v">${money(cost)}</div><div class="k">${new Set(on.map((b) => b.wallet)).size} wallet(s)</div></div>`;
+    }).join("");
+    d.innerHTML = `<h2>${esc(m.title)}</h2>
+      <div class="muted">${esc(m.league)} · ${m.market_type ? esc(m.market_type) + " · " : ""}kickoff ${when(m.kickoff_at)} UTC
+        ${m.recorded ? "" : "· not in the recording (no kickoff or result)"} · <a href="https://polymarket.com/event/${esc(m.event_slug)}" target="_blank" rel="noopener">Polymarket ↗</a></div>
+      <div class="tiles">${per}</div>
+      <h3>Bets by the selected wallets</h3>
+      <div id="mbets"></div>`;
+    state.sorts.bets = null;
+    betTable($("mbets"), m.bets, true, "None of the selected wallets bet on this market in the trade window. Widen the ranks, pick another wallet set, or include every stored wallet.");
+  } catch (e) { d.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+}
+
+function switchTab(tab, open) {
+  state.tab = tab; state.selected = null;
+  state.sorts = tab === "markets" ? { list: { i: 5, dir: -1 } } : {};
+  $("tab-wallets").classList.toggle("on", tab === "wallets");
+  $("tab-markets").classList.toggle("on", tab === "markets");
+  $("detail").innerHTML = `<div class="empty">Pick a row on the left.</div>`;
+  loadList().then(() => { if (open) (tab === "wallets" ? openWallet : openMarket)(open); });
+}
+
+async function init() {
+  try {
+    const m = await (await fetch("/api/meta")).json();
+    state.meta = m;
+    $("scorer").innerHTML = m.scorers.map((s) => `<option>${esc(s)}</option>`).join("");
+    $("as_of").value = m.today; $("as_of").max = m.today;
+    const end = m.trades_to || m.today;
+    const start = new Date(Date.parse(end) - 7 * 864e5).toISOString().slice(0, 10);
+    $("start").value = m.trades_from && m.trades_from > start ? m.trades_from : start;
+    $("end").value = end;
+    $("status").textContent = `data loaded ${when(m.loaded_at)} UTC · trades ${m.trades_from} → ${m.trades_to}` +
+      (m.recording ? "" : " · recording store not reachable: no kickoffs or results");
+    const [kind, id] = location.hash.slice(1).split("=");
+    if (kind === "wallet" && id) switchTab("wallets", id);
+    else if (kind === "market" && id) switchTab("markets", id);
+    else await loadList();
+  } catch (e) { showError(e); }
+}
+$("apply").onclick = () => { state.selected = null; $("detail").innerHTML = `<div class="empty">Pick a row on the left.</div>`; loadList(); };
+$("tab-wallets").onclick = () => switchTab("wallets");
+$("tab-markets").onclick = () => switchTab("markets");
+$("reload").onclick = async () => {
+  $("status").textContent = "reloading… (about half a minute)";
+  try { const r = await fetch("/api/reload", { method: "POST" }); if (!r.ok) throw new Error((await r.json()).error); await init(); }
+  catch (e) { showError(e); }
+};
+init();
+</script>
+</body>
+</html>
