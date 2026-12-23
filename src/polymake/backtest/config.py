@@ -1,24 +1,44 @@
-"""Backtest job configuration: stores, window, delays, followings and the strategy.
+"""Backtest job configuration: stores, window, delays, followings, strategy and risk.
 
 Refs are plain ``definition_id`` / ``version`` pairs; that each names a registered rule,
 scorer or strategy is checked by the composition root, which may import the registries
-(hard rule 4). No environment variables are read and there are no credential fields.
+(hard rule 4). The ``[risk]`` table mirrors the risk gate's limits without importing
+``risk/``; the composition root turns it into the gate's config. Decimals are TOML strings
+or integers, never floats. No environment variables are read and there are no credential
+fields.
 
-Plan: docs/plans/phase3-signals.md step B3.
+Plans: docs/plans/phase3-signals.md step B3, docs/plans/phase4-paper.md step B1.
 """
 
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from polymake.events.primitives import UtcDatetime
 
-__all__ = ["BacktestConfig", "FollowingConfig", "Ref", "check_followings"]
+__all__ = ["BacktestConfig", "BacktestRisk", "FollowingConfig", "Ref", "check_followings"]
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
+
+
+def _no_float(v: object) -> object:
+    if isinstance(v, float):
+        raise ValueError('write decimals as strings (e.g. "0.03"), not floats')
+    return v
+
+
+_Dec = Annotated[Decimal, BeforeValidator(_no_float), Field(allow_inf_nan=False)]
 
 
 class Ref(BaseModel):
@@ -49,6 +69,20 @@ def check_followings(followings: tuple[FollowingConfig, ...]) -> tuple[Following
     return followings
 
 
+class BacktestRisk(BaseModel):
+    """Risk for every following's portfolio; an unset limit takes the gate's default."""
+
+    model_config = _FROZEN
+
+    bankroll: Annotated[_Dec, Field(gt=0)] = Decimal(10000)
+    per_market: Annotated[_Dec, Field(ge=0)] | None = None
+    per_sport: Annotated[_Dec, Field(ge=0)] | None = None
+    total: Annotated[_Dec, Field(ge=0)] | None = None
+    max_open: Annotated[int, Field(ge=0, strict=True)] | None = None
+    daily_loss: Annotated[_Dec, Field(gt=0)] | None = None
+    min_shares: Annotated[_Dec, Field(gt=0)] | None = None
+
+
 class BacktestConfig(BaseModel):
     model_config = _FROZEN
 
@@ -65,6 +99,10 @@ class BacktestConfig(BaseModel):
     """Seconds between a smart trade and the moment we see it (PD7)."""
     followings: tuple[FollowingConfig, ...] = Field(min_length=1)
     strategy: Ref
+    risk: BacktestRisk | None = None
+    """Unset: a 10000 bankroll and limits that never bind."""
+    tick_seconds: Annotated[int, Field(ge=1, strict=True)] = 60
+    """Watchers' clock; a tick also falls 2 minutes before every kickoff."""
     csv: Path | None = None
     """Where to write the ledger; unset writes none."""
 

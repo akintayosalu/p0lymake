@@ -1,0 +1,13 @@
+following  delay  sport   exit        n  mkts  wallets  gross    intl     us       us_rebate  hit     ci95                thin  excluded
+f1         170s   all     kickoff     2  2     1        12.4%    7.0%     5.0%     10.1%      100.0%  [-3.0%, 13.1%]      thin  exit_no_book=1 exit_no_liquidity=1
+f1         170s   all     resolution  3  3     1        22.0%    18.5%    17.1%    20.5%      66.7%   [-100.0%, 134.3%]   thin  unresolved=1
+f1         170s   nba     kickoff     1  1     1        2.8%     -1.4%    -3.0%    1.0%       100.0%  [-3.0%, -3.0%]      thin
+f1         170s   nba     resolution  1  1     1        -100.0%  -100.0%  -100.0%  -100.0%    0.0%    [-100.0%, -100.0%]  thin
+f1         170s   nfl     kickoff     0  0     0        -        -        -        -          -       -                   thin  exit_no_liquidity=1
+f1         170s   nfl     resolution  1  1     1        22.0%    18.5%    17.1%    20.5%      100.0%  [17.1%, 17.1%]      thin
+f1         170s   soccer  kickoff     1  1     1        22.0%    15.5%    13.1%    19.2%      100.0%  [13.1%, 13.1%]      thin  exit_no_book=1
+f1         170s   soccer  resolution  1  1     1        143.9%   136.9%   134.3%   140.9%     100.0%  [134.3%, 134.3%]    thin  unresolved=1
+f1         300s   all     kickoff     0  0     0        -        -        -        -          -       -                   thin  exit_no_liquidity=1
+f1         300s   all     resolution  1  1     1        22.0%    18.5%    17.1%    20.5%      100.0%  [17.1%, 17.1%]      thin
+f1         300s   nfl     kickoff     0  0     0        -        -        -        -          -       -                   thin  exit_no_liquidity=1
+f1         300s   nfl     resolution  1  1     1        22.0%    18.5%    17.1%    20.5%      100.0%  [17.1%, 17.1%]      thin

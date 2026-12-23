@@ -90,8 +90,8 @@ was just subscribed, waits up to 10 s for its first snapshot before answering `n
 (`orderMinSize` and tick sizes: Phase 5, see 3.1.)
 
 **B1 backtest parity (PD11).** Replay adds `RiskGate`, `WatcherEngine` and synthetic `Tick`s.
-The report gains a risk funnel (approved, resized, blocked by reason) and uses the fills'
-fees for the live fee model. Existing results must not change when limits are off and the
+The report gains a risk funnel (approved, resized, blocked by reason) and keeps its four fee
+models on the ledger (the backtest OMS runs without fees, so nothing is charged twice). Existing results must not change when limits are off and the
 exit plan is the kickoff exit (regression check).
 
 **P1 `polymake-paper`.** `run`: its own `DiscoveryService` and `MarketDataService` (reusing the

@@ -3,8 +3,11 @@
 `polymake-backtest` asks whether copying smart sports wallets still pays after the delay
 between their trade and the moment we see it. It is a one-shot command you run by hand. It
 opens the wallets store and the recording store read-only, writes nothing to either and
-places no orders: fills come from the simulated venue over our recorded books. Plan:
-`docs/plans/phase3-signals.md`. Commands run from the main checkout.
+places no orders: fills come from the simulated venue over our recorded books. Each
+following runs the same flow as paper trading: signal engine, strategy, risk gate, order
+manager and position watchers, driven by a synthetic clock tick. Plans:
+`docs/plans/phase3-signals.md`, `docs/plans/phase4-paper.md` (B1). Commands run from the main
+checkout.
 
 ## 1. Setup
 
@@ -19,7 +22,14 @@ places no orders: fills come from the simulated venue over our recorded books. P
    run a fetch first. The 8 followings (2 rule versions x 4 wallet subsets) and `fixed@1`
    are already listed.
 
-A bad key or an unknown rule, scorer or strategy exits 2 before any store is opened.
+4. Optional: a `[risk]` table (commented example in `config/backtest.toml`) gives every
+   following's portfolio a bankroll and risk limits; unset keys take the gate's defaults
+   (3% per game, 25% per sport, 50% total, 25 open positions, 5% daily loss). Without the
+   table the bankroll is 10000 and limits are effectively off, so `fixed@1` results are the Phase 3
+   ones. `tick_seconds` (default 60) sets the watchers' clock.
+
+A bad key, a float where a decimal string belongs, or an unknown rule, scorer or strategy
+exits 2 before any store is opened.
 
 ## 2. Run
 
@@ -40,7 +50,14 @@ re-scored in memory at each UTC midnight of the window, so a long window takes l
 - **Funnel:** per following and delay, where every smart order went: engine dispositions
   (`not_in_set`, `rank_filtered`, `rule:<reason>`) and signals, then strategy skips (`held`,
   ...) and intents, then `filled`, `no_book` (recording gap or dead recorder), `no_liquidity`
-  (nothing within the limit) and `retention` (books older than 29 days are gone).
+  (nothing within the limit), `retention` (books older than 29 days are gone) and `blocked`
+  (by the risk gate). The `risk` stage splits the same intents into `approved`, `resized`
+  and `blocked:<reasons>`.
+- **Watchers:** per following and delay, the watchers' exits by reason (`exit_at`,
+  `take_profit`, `stop_loss`, `kill`), `exit_retry` (an exit order rejected, sent again
+  later), `no_quote` (a due exit found no book and waits for the next tick), `quote_stale`
+  (still none 10 minutes past kickoff), `settled` at the result and `unresolved` (resolved
+  with no known outcome; stays open).
 - **CSV ledger:** one row per entry fill with levels, exit status and every return. It is
   the durable record: books older than 30 days are deleted, so old windows cannot be re-run.
 
@@ -59,3 +76,14 @@ re-scored in memory at each UTC midnight of the window, so a long window takes l
   game for their result.
 - An exit is fixed at entry time; if the kickoff moved earlier it is in-play (flagged in the
   ledger).
+- **The `kickoff` rows are the scheduled exit only.** Watchers send no order without a book
+  and retry each tick, and sell what a partial exit left on later ticks. Those later sales
+  (often in play) are counted under Watchers but not in the table or ledger: an exit that
+  found no book at K - 2 min is still `exit_no_book`, as in Phase 3. If the strategy's exit
+  time falls between ticks, the first tick after it counts as the scheduled exit.
+- **One change from Phase 3:** a market that resolves before its kickoff exit (e.g. a
+  cancelled game settled 50/50) is not sold any more (watchers send no order into a resolved
+  market); its kickoff row shows `exit_missing` or `exit_no_book` instead of a sale.
+- **Ticks cost reads.** A position whose exit is due but has no book reads the recording
+  store once per tick until it is sold or settles; a long window with many markets not yet
+  resolved runs slower. A larger `tick_seconds` speeds it up and changes only the retries.

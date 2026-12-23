@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import csv
 import io
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
+from uuid import UUID, uuid4
 
 import pytest
 
 from polymake.backtest.report import (
     FEE_MODELS,
+    ExitStatus,
     FeeModelName,
     LedgerRow,
     RunCounts,
@@ -21,6 +24,7 @@ from polymake.backtest.report import (
     ledger,
     position_return,
     summarise,
+    unsent_exits,
     write_ledger_csv,
 )
 from polymake.events import (
@@ -39,8 +43,10 @@ from polymake.events import (
     SmartFlowSignalPayload,
 )
 from polymake.events.base import EventBase
+from polymake.events.clock import Tick
 from polymake.events.market import MarketIndex
 from polymake.events.primitives import ResolutionKind, exact_div
+from polymake.events.risk import RiskDecision, RiskDecisionPayload, RiskReason, RiskVerdict
 from tests.conftest import T0, make_discovered, make_lifecycle
 
 W1 = "0x" + "a" * 40
@@ -174,7 +180,11 @@ def _rejected(intent: OrderIntent, reason: str) -> OrderRejected:
     )
 
 
-def run_of(events: list[EventBase], orders_seen: int = 1, **counts: dict[str, int]) -> RunResult:
+def run_of(
+    events: list[EventBase],
+    orders_seen: int = 1,
+    **counts: dict[str, int],
+) -> RunResult:
     return RunResult(
         following="all",
         delay_s=170,
@@ -183,6 +193,8 @@ def run_of(events: list[EventBase], orders_seen: int = 1, **counts: dict[str, in
             orders_seen=orders_seen,
             engine=counts.get("engine", {}),
             strategy=counts.get("strategy", {}),
+            risk=counts.get("risk"),
+            watchers=counts.get("watchers"),
         ),
     )
 
@@ -319,7 +331,11 @@ def test_funnel_stages_sum_to_their_parents() -> None:
     assert [(s.name, s.total, dict(s.parts)) for s in f.stages] == [
         ("orders_seen", 6, {"not_in_set": 2, "rule:small": 1, "signals": 3}),
         ("signals", 3, {"held": 1, "no_kickoff": 0, "intents": 2}),
-        ("intents", 2, {"filled": 1, "no_book": 1, "no_liquidity": 0, "retention": 0}),
+        (
+            "intents",
+            2,
+            {"filled": 1, "no_book": 1, "no_liquidity": 0, "retention": 0, "blocked": 0},
+        ),
     ]
     assert all(s.unaccounted == 0 for s in f.stages)
 
@@ -402,3 +418,107 @@ def test_csv_ledger_and_text_table() -> None:
     text = format_report(summarise(rows), [funnel(run_of(position()))])
     assert "12.5%" in text and "thin" in text
     assert "orders_seen 1 = signals 1 | signals 1 = intents 1 | intents 1 = filled 1" in text
+
+
+# --- phase 4 B1: watcher exits and the risk funnel ----------------------------------
+
+LATE = timedelta(minutes=10)
+
+
+def _later(event: EventBase, by: timedelta) -> EventBase:
+    return event.model_copy(update={"ts": event.ts + by})
+
+
+def _late_retry() -> list[EventBase]:
+    """The scheduled exit found no book; a watcher sold later, in play."""
+    events = position()
+    return [*events[:3], *(_later(e, LATE) for e in events[3:])]
+
+
+def _partial_then_retry() -> list[EventBase]:
+    """The scheduled exit sold 60; a watcher sold the other 40 later."""
+    events = position(exit=(("0.45", "60"),))
+    first = events[3]
+    assert isinstance(first, OrderIntent)
+    again = first.model_copy(update={"event_id": uuid4(), "ts": first.ts + LATE})
+    return [*events, again, _filled(again, _levels((("0.30", "40"),)), Side.SELL, Decimal(100))]
+
+
+@pytest.mark.parametrize(
+    ("events", "unsent", "status", "exit_levels"),
+    [
+        (_late_retry(), "no_book", "no_book", ""),
+        (position(exit=None)[:3], "no_liquidity", "no_liquidity", ""),
+        (position(exit=None)[:3], None, "missing", ""),
+        (_partial_then_retry(), None, "partial", "0.45x60"),
+    ],
+    ids=["late-retry", "never-sent", "not-probed", "partial-then-retry"],
+)
+def test_kickoff_exit_is_the_scheduled_one(
+    events: list[EventBase], unsent: ExitStatus | None, status: str, exit_levels: str
+) -> None:
+    entry = events[1]
+    probed: dict[UUID, ExitStatus] = {} if unsent is None else {entry.event_id: unsent}
+    (row,) = ledger(replace(run_of(events), unsent_exits=probed), market())
+    assert (row.exit_status, row.exit_at) == (status, EXIT_AT)
+    assert ";".join(f"{lv.price}x{lv.size}" for lv in row.exit_levels) == exit_levels
+    late = [u.entry_intent_id for u in unsent_exits(events)]
+    assert late == ([] if status == "partial" else [entry.event_id])
+
+
+def _decision(
+    intent: EventBase, verdict: RiskVerdict, size: str, *reasons: RiskReason
+) -> RiskDecision:
+    assert isinstance(intent, OrderIntent)
+    return RiskDecision(
+        ts=intent.ts,
+        source=Component.RISK,
+        payload=RiskDecisionPayload(
+            intent_id=intent.event_id,
+            portfolio="p1",
+            verdict=verdict,
+            requested_size=intent.payload.size,
+            approved_size=Decimal(size),
+            reasons=reasons,
+        ),
+    )
+
+
+def test_funnel_counts_risk_verdicts_and_watchers() -> None:
+    filled, rejected, blocked = position(), position(entry_result="no_book"), position()[:2]
+    events = [
+        *filled,
+        _decision(filled[1], "approved", "100"),
+        _decision(filled[3], "approved", "100"),  # the exit: not an entry verdict
+        *rejected,
+        _decision(rejected[1], "resized", "50", "per_market"),
+        *blocked,
+        _decision(blocked[1], "blocked", "0", "per_market", "total"),
+    ]
+    risk = {"approved": 2, "resized": 1, "blocked": 1, "per_market": 2, "total": 1}
+    watchers = {"exit_at": 1, "no_quote": 3, "settled": 1, "mystery": 2}
+    f = funnel(run_of(events, 3, risk=risk, watchers=watchers))
+    intents, verdicts = f.stages[2:]
+    assert (intents.total, dict(intents.parts)["filled"], dict(intents.parts)["blocked"]) == (
+        3,
+        1,
+        1,
+    )
+    assert dict(verdicts.parts) == {"approved": 1, "resized": 1, "blocked:per_market+total": 1}
+    assert intents.unaccounted == verdicts.unaccounted == 0
+    text = format_report([], [f])
+    assert "risk 3 = approved 1 + resized 1 + blocked:per_market+total 1" in text
+    assert "Watchers:\nall 170s: exit_at 1, take_profit 0" in text
+    assert text.rstrip().endswith("settled 1, unresolved 0, mystery 2")
+
+    with pytest.raises(ValueError, match="risk counter"):
+        funnel(run_of(events, 3, risk={"approved": 1}))
+
+
+def test_exit_on_the_first_tick_after_its_time_is_the_scheduled_one() -> None:
+    events = _late_retry()  # exit sold LATE after its time
+    tick = Tick(ts=events[3].ts, source=Component.BACKTEST)  # the first tick after the time
+    events = [*events[:3], tick, *events[3:]]
+    (row,) = ledger(run_of(events), market())
+    assert row.exit_status == "filled"
+    assert unsent_exits(events) == []

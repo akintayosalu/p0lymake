@@ -1,4 +1,4 @@
-# Phase 3 backtest config (docs/plans/phase3-signals.md, B3; runbook docs/runbook-backtest.md).
+# Backtest config (docs/plans/phase3-signals.md B3, phase4-paper.md B1; docs/runbook-backtest.md).
 # No credentials belong here. Both stores are opened read-only; nothing is written to them.
 # Run: polymake-backtest --config config/backtest.toml
 # Set the paths in an untracked local copy of this file.
@@ -21,6 +21,22 @@ delays = [0, 60, 170, 300]
 # csv = "~/polymake-data/backtest-ledger.csv"
 
 strategy = { definition_id = "fixed", version = "1" }
+
+# Watchers' clock: a tick every tick_seconds over the window, plus one 2 minutes before every
+# kickoff (fixed@1's exit time).
+# tick_seconds = 60
+
+# Risk for every following's portfolio (each following has its own). Without this table the
+# bankroll is 10000 and limits are effectively off, so fixed@1 gives the Phase 3 results. Unset keys take
+# the risk gate's defaults (PD5). Write decimals as strings, not floats.
+# [risk]
+# bankroll = "10000"
+# per_market = "0.03"   # share of equity in one game
+# per_sport = "0.25"
+# total = "0.50"
+# max_open = 25
+# daily_loss = "0.05"   # share of the bankroll lost on one UTC day; stops entries that day
+# min_shares = "5"      # smallest resized entry; below it the entry is blocked
 
 # Followings (PD4 x PD5): two rule versions x four wallet subsets. Sets are re-scored in
 # memory at each UTC midnight (PD11); max_rank keeps only the top N of a set.

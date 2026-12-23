@@ -3,9 +3,10 @@
 Events are delivered in ``(ts, insertion order)``; the clock is set to each event's
 ``ts`` before dispatch, and a handler output dated before its cause raises
 ``TimeTravelError`` (the lookahead guard). Event ids are derived from the inputs, so
-two runs over the same data produce the same events.
+two runs over the same data produce the same events. Synthetic ``Tick``s are inputs like
+any other, built before the run.
 
-Plan: docs/plans/phase3-signals.md step B1.
+Plans: docs/plans/phase3-signals.md step B1, docs/plans/phase4-paper.md step B1.
 """
 
 from __future__ import annotations
@@ -18,13 +19,19 @@ from uuid import NAMESPACE_DNS, UUID, uuid5
 
 from polymake.contracts.handler import EventHandler
 from polymake.events.base import EventBase
+from polymake.events.clock import Tick
+from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
 from polymake.events.primitives import Component
 from polymake.events.signal import WalletTradeSeen, WalletTradeSeenPayload, group_fills
 from polymake.events.wallet import WalletTrade
 
-__all__ = ["SimClock", "TimeTravelError", "orders_seen", "run"]
+__all__ = ["EXIT_LEAD", "SimClock", "TimeTravelError", "orders_seen", "run", "ticks"]
 
 _SEEN_NS: Final[UUID] = uuid5(NAMESPACE_DNS, "replay.backtest.polymake")
+_TICK_NS: Final[UUID] = uuid5(NAMESPACE_DNS, "tick.replay.backtest.polymake")
+
+EXIT_LEAD: Final = timedelta(minutes=2)
+"""``fixed@1`` exits this long before kickoff; a tick there keeps its exits on time."""
 
 
 class TimeTravelError(RuntimeError):
@@ -87,6 +94,38 @@ def orders_seen(
             )
     out.sort(key=lambda e: e.ts)
     return out
+
+
+def ticks(
+    market_events: Iterable[EventBase],
+    *,
+    start: datetime,
+    end: datetime,
+    every: timedelta,
+    exit_lead: timedelta = EXIT_LEAD,
+) -> list[Tick]:
+    """A tick every ``every`` in ``[start, end)``, plus one at ``kickoff - exit_lead`` for
+    every kickoff a market ever had from ``start`` on (also after ``end``: an exit scheduled
+    there still happens). Sorted, one per instant, ids derived from ``ts``."""
+    if every <= timedelta(0):
+        raise ValueError("every must be positive")
+    at: set[datetime] = set()
+    t = start
+    while t < end:
+        at.add(t)
+        t += every
+    for e in market_events:
+        kickoff = None
+        if isinstance(e, MarketDiscovered):
+            kickoff = e.payload.market.game_start_at
+        elif isinstance(e, MarketLifecycleChanged):
+            kickoff = e.payload.new_game_start_at
+        if kickoff is not None and kickoff - exit_lead >= start:
+            at.add(kickoff - exit_lead)
+    return [
+        Tick(event_id=uuid5(_TICK_NS, ts.isoformat()), ts=ts, source=Component.BACKTEST)
+        for ts in sorted(at)
+    ]
 
 
 async def run(
