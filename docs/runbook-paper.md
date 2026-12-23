@@ -46,14 +46,43 @@ caffeinate -dims uv run polymake-paper run --config config/paper-local.toml 2>> 
 ```
 uv run polymake-paper status --config config/paper-local.toml
 ```
-Safe while `run` is running (read-only). Prints each portfolio's equity, realized and
-unrealized P&L (open positions at cost, since `status` has no live book), exposure against the
+Safe while `run` is running: it opens the store read-only, never creates or locks it and sends
+no request. Prints each portfolio's equity, realized and unrealized P&L, exposure against the
 limits, open positions with their exit plans, realized P&L by day, the risk funnel and exit
 fills by reason.
+```
+kill switch: off
+
+== follow1-pnl1-all
+bankroll 10,000.00  equity 10,000.00  realized 0.00  unrealized 3.04 (if sold now -0.96)  fees 3.94
+exposure 97.67 / 5,000.00  open 1 / 25
+  nba: 97.67 / 2,500.00
+  position                             sport       shares      cost bid                unreal  if sold  opened            exit
+  Lakers vs. Timberwolves · Lakers     nba         232.55     97.67 0.450 · 12s ago      3.04    -0.96  2026-12-22 23:12Z hold
+
+risk: approved=1
+exit fills: -
+watchers: -
+```
+- `position`: the market's question and the outcome held, shortened to fit (the outcome is
+  kept). A token id appears only for a market with no stored discovery event.
+- `bid`: the mark, the best bid of the newest book `run` stored for that token (or 1 minus the
+  best ask of the other outcome's book), read with the backtest's rules (a disconnect, resync
+  or stop since the last snapshot voids the book), and how old that book's newest event is.
+  `no bid` means a fresh book with no bids.
+- A book counts only if its newest event is under 15 min old: a stale own book falls back to
+  a fresh book of the other outcome. Without one the mark is `-`, the position is valued at
+  cost, and a note says why:
+  ```
+  note: no fresh book (newer than 15m) for 1 of 1 open positions, valued at cost; newest book event: 40m ago. Is `polymake-paper run` running?
+  note: no usable book for 1 of 1 open positions, valued at cost: the feed disconnected, resynced or stopped since the last snapshot.
+  ```
+  The first means `run` is stopped or its feed is down (a very quiet market can also go 15 min
+  without a book event while `run` is fine). The second means book events are recent but a
+  feed break since the last snapshot voided the book (for example `run` just stopped).
 
 "If sold now" is the unrealized P&L less the Polymarket US taker fee to sell at the best bid:
-what closing the position now would leave. Without a mark (as in `status`) it equals the
-unrealized P&L.
+what closing the position now would leave. Without a mark it equals the unrealized P&L.
 
 ## The kill switch
 
