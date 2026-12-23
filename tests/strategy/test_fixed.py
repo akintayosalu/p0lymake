@@ -348,3 +348,12 @@ async def test_without_scheduled_exits_a_fill_emits_nothing() -> None:
     assert entry.payload.exit_plan is not None
     assert await run(engine, filled(entry, "200", K - timedelta(minutes=30))) == []
     assert await run(engine, signal("0.40")) == []
+
+
+async def test_an_entry_it_did_not_decide_still_holds_the_token() -> None:
+    first = StrategyEngine(FIXED)
+    [entry] = await run(first, discovered(K), signal("0.40"))
+    restarted = StrategyEngine(FIXED2)  # e.g. the strategy changed between restarts
+    assert await run(restarted, discovered(K), entry) == []
+    assert await run(restarted, signal("0.45")) == []
+    assert restarted.counts["held"] == 1

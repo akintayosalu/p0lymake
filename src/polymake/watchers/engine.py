@@ -104,6 +104,10 @@ class WatcherEngine:
         elif isinstance(event, OrderIntent):
             if event.event_id in self._emitted:
                 return ()
+            if event.payload.closes is not None:
+                # an exit we did not emit this run (a stored one on restore): count it, so our
+                # next attempt for that position gets a new id
+                self._attempts[event.payload.closes] += 1
             self._on_intent(event)
         ended: UUID | None = None
         if isinstance(event, RiskDecision):

@@ -387,3 +387,19 @@ async def test_resolution_during_an_exit_settles_what_the_exit_leaves(
     [s] = [e for e in after if isinstance(e, PositionSettled)]
     assert (s.payload.shares, s.payload.payout) == (D(settled_shares), D(1))
     assert later == []
+
+
+async def test_restored_exits_count_as_attempts(quotes: FakeQuotes, switch: Switch) -> None:
+    first = WatcherEngine(quotes, kill_switch=switch)
+    e = entry(1)
+    await opened(first, e)
+    switch.on = True
+    [x] = exits(await feed(first, tick(T0)))
+    stored = [make_discovered(), e, fill(e), x, fill(x, size="60")]
+
+    restarted = WatcherEngine(quotes, kill_switch=switch)
+    await feed(restarted, *stored)
+    [again] = exits(await feed(restarted, tick(T0 + MIN)))
+
+    assert again.event_id == child_id(e.event_id, "exit:kill:2") != x.event_id
+    assert again.payload.size == D(40)

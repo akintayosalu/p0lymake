@@ -28,7 +28,7 @@ from polymake.events.order import (
 )
 from polymake.events.position import PositionSettled, PositionSettledPayload
 from polymake.events.primitives import Component, Side, Sport
-from polymake.events.risk import RiskDecision
+from polymake.events.risk import RiskDecision, RiskDecisionPayload, RiskReason, RiskVerdict
 from polymake.risk.config import PortfolioRisk, RiskLimits
 from polymake.risk.gate import RiskGate
 from tests.conftest import T0
@@ -347,3 +347,65 @@ async def test_portfolios_have_their_own_limits_and_exposure() -> None:
     other = await decide(g, entry(2, "1000", portfolio="other"))
     assert verdict(other) == ("resized", D(600), ("per_market",))
     assert other.payload.portfolio == "other"
+
+
+def stored(
+    e: OrderIntent, verdict: RiskVerdict, size: str = "0", reason: RiskReason = "total"
+) -> RiskDecision:
+    p = e.payload
+    return RiskDecision(
+        event_id=child_id(e.event_id, "risk"),
+        ts=e.ts,
+        source=Component.RISK,
+        causation_id=e.event_id,
+        payload=RiskDecisionPayload(
+            intent_id=e.event_id,
+            portfolio=p.portfolio,
+            verdict=verdict,
+            requested_size=p.size,
+            approved_size=p.size if verdict == "approved" else D(size),
+            reasons=() if verdict == "approved" else (reason,),
+        ),
+    )
+
+
+E1 = entry(1, "500")
+
+
+@pytest.mark.parametrize(
+    ("history", "expected"),
+    [
+        # 250 pending leaves 50 of the 300 per-market room
+        ([E1, stored(E1, "approved")], ("resized", D(100), ("per_market",))),
+        ([E1, stored(E1, "approved"), fill(E1, size="100")], ("resized", D(500), ("per_market",))),
+        ([E1, stored(E1, "resized", "200", "per_market")], ("resized", D(400), ("per_market",))),
+        # a stored block is adopted even though today's limits would approve it
+        ([E1, stored(E1, "blocked", reason="kill_switch")], ("resized", D(600), ("per_market",))),
+    ],
+)
+async def test_restore_adopts_stored_decisions(
+    history: list[EventBase], expected: tuple[str, Decimal, tuple[str, ...]]
+) -> None:
+    g = gate()
+    g.restoring = True
+    assert [await g.handle(e) for e in (market(), *history)] == [()] * (len(history) + 1)
+    g.restoring = False
+    assert verdict(await decide(g, entry(9, "1000"))) == expected
+
+
+async def test_restored_block_frees_the_open_position_slot_and_is_counted() -> None:
+    g = gate(RiskLimits(max_open=1))
+    g.restoring = True
+    for e in (market(), E1, stored(E1, "blocked", reason="kill_switch")):
+        await g.handle(e)
+    g.restoring = False
+    assert verdict(await decide(g, entry(2, "10")))[0] == "approved"
+    assert (g.counts["blocked"], g.counts["kill_switch"], g.counts["approved"]) == (1, 1, 1)
+
+
+async def test_own_decision_echo_is_ignored_when_live() -> None:
+    g = gate()
+    d = await decide(g, market(), E1)
+    assert await g.handle(d) == ()
+    assert verdict(await decide(g, entry(2, "1000")))[1] == D(100)
+    assert g.counts["approved"] == 1
