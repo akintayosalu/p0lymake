@@ -148,7 +148,14 @@ def test_bad_intent_raises(over: dict[str, Any]) -> None:
 
 @pytest.mark.parametrize("size", ["200.00", "1.538462"])
 def test_exit_intent_builds_with_filled_size(size: str) -> None:
-    p = _intent(purpose="exit", side="SELL", exit_plan=None, closes=str(UUID(int=1)), size=size)
+    p = _intent(
+        purpose="exit",
+        reason="exit_at",
+        side="SELL",
+        exit_plan=None,
+        closes=str(UUID(int=1)),
+        size=size,
+    )
     assert (p.closes, p.size) == (UUID(int=1), Decimal(size))
 
 

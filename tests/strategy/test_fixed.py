@@ -19,7 +19,7 @@ from polymake.events.order import OrderFilled, OrderIntent, OrderRejected
 from polymake.events.primitives import Side
 from polymake.events.signal import SmartFlowSignal
 from polymake.strategy import UnknownStrategyError, resolve
-from polymake.strategy.engine import StrategyEngine
+from polymake.strategy.engine import DEFAULT_PORTFOLIO, StrategyEngine
 
 GOLDEN = Path(__file__).parents[1] / "fixtures/events/golden"
 K = datetime(2026, 12, 19, 20, 0, tzinfo=UTC)
@@ -42,11 +42,16 @@ def discovered(kickoff: datetime | None) -> MarketDiscovered:
 
 
 def signal(
-    vwap: str, *, token: str = "tokA", seen: datetime = K - timedelta(hours=1)
+    vwap: str,
+    *,
+    token: str = "tokA",
+    seen: datetime = K - timedelta(hours=1),
+    following: str | None = "f1",
 ) -> SmartFlowSignal:
     d = _golden("signal.smart_flow.json")
     d.update(event_id=str(uuid4()), ts=_iso(seen))
     d["payload"].update(
+        following=following,
         token_id=token,
         condition_id="0xcond1",
         trade_vwap=vwap,
@@ -100,7 +105,13 @@ async def test_entry_limit_size_and_exit_plan(vwap: str, limit: str, size: str) 
     sig = signal(vwap)
     [intent] = await run(engine, discovered(K), sig)
     p = intent.payload
-    assert (p.purpose, p.side, p.token_id) == ("entry", Side.BUY, "tokA")
+    assert (p.purpose, p.reason, p.portfolio, p.side, p.token_id) == (
+        "entry",
+        "entry",
+        "f1",
+        Side.BUY,
+        "tokA",
+    )
     assert (p.strategy_id, p.strategy_version) == ("fixed", "1")
     assert p.limit_price == Decimal(limit)
     assert p.size == Decimal(size)
@@ -138,6 +149,7 @@ async def test_entry_fill_emits_exit_sell(fill_at: datetime, exit_ts: datetime) 
     [exit_] = await run(engine, filled(entry, "200", fill_at))
     p = exit_.payload
     assert (p.purpose, p.side, p.size, p.limit_price) == ("exit", Side.SELL, Decimal(200), 0)
+    assert (p.reason, p.portfolio) == ("exit_at", "f1")
     assert p.closes == entry.event_id
     assert exit_.ts == exit_ts
     assert exit_.causation_id == sig.event_id
@@ -166,3 +178,8 @@ def test_unknown_strategy_raises() -> None:
     ):
         with pytest.raises(UnknownStrategyError):
             StrategyEngine(ref)
+
+
+async def test_signal_without_a_following_uses_the_default_portfolio() -> None:
+    [intent] = await run(StrategyEngine(FIXED), discovered(K), signal("0.40", following=None))
+    assert intent.payload.portfolio == DEFAULT_PORTFOLIO

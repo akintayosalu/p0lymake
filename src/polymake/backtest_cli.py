@@ -111,6 +111,7 @@ def load_job(path: Path) -> Job:
                 rule=PluginRef(kind="signal_rule", **f.rule.model_dump()),
                 set_key=(f.set.definition_id, f.set.version),
                 max_rank=f.max_rank,
+                name=f.name,
             ),
         )
         for f in cfg.followings

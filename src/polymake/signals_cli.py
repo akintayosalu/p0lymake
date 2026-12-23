@@ -87,7 +87,12 @@ Sleep = Callable[[float], Awaitable[None]]
 
 def _following(f: FollowingConfig) -> Following:
     rule = PluginRef(kind="signal_rule", **f.rule.model_dump())
-    return Following(rule=rule, set_key=(f.set.definition_id, f.set.version), max_rank=f.max_rank)
+    return Following(
+        rule=rule,
+        set_key=(f.set.definition_id, f.set.version),
+        max_rank=f.max_rank,
+        name=f.name,
+    )
 
 
 def _label(ref: Ref) -> str:

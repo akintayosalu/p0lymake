@@ -133,8 +133,8 @@ def make_engine(*followings: Following) -> tuple[SignalEngine, Rules]:
     return SignalEngine(followings, rules=rules), rules
 
 
-def following(max_rank: int | None = None) -> Following:
-    return Following(rule=TOY, set_key=SET_KEY, max_rank=max_rank)
+def following(max_rank: int | None = None, name: str | None = "f1") -> Following:
+    return Following(rule=TOY, set_key=SET_KEY, max_rank=max_rank, name=name)
 
 
 async def test_order_by_set_member_emits_signal() -> None:
@@ -149,6 +149,7 @@ async def test_order_by_set_member_emits_signal() -> None:
     p = signal.payload
     assert p.wallet_set == SetRef(definition_id="sports_pnl", version="2", as_of=s1.payload.as_of)
     assert (p.rule_id, p.rule_version, p.wallet, p.wallet_rank) == ("toy", "1", W1, 1)
+    assert p.following == "f1"
     assert p.wallet_score == Decimal(100)
     assert (p.strength, p.trade_vwap, p.trade_size) == (Decimal(40), Decimal("0.40"), 100)
     assert signal.ts == p.seen_at == t(170)

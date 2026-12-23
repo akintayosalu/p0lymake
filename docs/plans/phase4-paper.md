@@ -44,12 +44,16 @@ events to `MarketDataService` when a signal for it appears or a position is open
   `reason: Literal["entry","exit_at","take_profit","stop_loss","kill"]`. `OrderFilledPayload`
   gains `fees: ExactDecimal` (USDC, from the venue's fee model).
 - `events/risk.py`: `RiskDecision` (intent_id, verdict, approved_size, reasons).
-- `events/position.py`: `PositionSettled` (token, shares, payout per share, pnl, fees).
+- `events/position.py`: `PositionSettled` (portfolio, entry intent, token, condition, shares,
+  payout per share). P&L is not on the event: the `Portfolio` fold computes it, so there is one
+  source of truth (changed in C1 review).
 - `events/clock.py`: `Tick` (not stored).
 - `events/portfolio.py`: `Portfolio`, a pure fold over fills, settlements and market events:
   open positions per token (shares, cost, fees, exit plan, sport, condition), realized P&L,
   P&L per UTC day, exposure per market, sport and total, and equity marked at cost. Risk,
-  watchers and `status` all read it.
+  watchers and `status` all read it. It is idempotent (an intent is forgotten once filled,
+  rejected or blocked) and never raises on stored history: events it cannot reconcile are
+  applied as far as safe and listed in `anomalies`, which `status` shows.
 
 ## 3. Steps (one PR per area, ~400–700 lines each)
 **C1 events + portfolio.** The contracts above, goldens, and fold tests (open, partial exit,
@@ -64,7 +68,9 @@ position (PD7 b; below).
 
 **S1 strategy.** `fixed@2` (PD3, PD4): notional = bankroll fraction, limit = smart vwap + 3¢
 (as `fixed@1`), exit plan from config. `StrategyEngine` stops scheduling exits (watchers own
-them); `fixed@1` keeps its kickoff exit through the watcher's `exit_at` path.
+them); `fixed@1` keeps its kickoff exit through the watcher's `exit_at` path. From the C1
+review: one position per **(portfolio, token)**, not per token, so three followings can hold
+the same token; and a `blocked` `RiskDecision` frees the token like an `OrderRejected`.
 
 **W1 watchers.** `watchers/engine.py` `WatcherEngine` handler (PD10): on `OrderFilled` it
 opens a watched position; on `Tick` it checks `exit_at`, then take-profit and stop-loss
