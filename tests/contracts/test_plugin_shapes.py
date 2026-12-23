@@ -170,7 +170,9 @@ class FixedStakeStrategy:
     def version(self) -> str:
         return "1"
 
-    def entry(self, signal: SmartFlowSignalPayload, market: MarketContext) -> EntryOrder | RuleSkip:
+    def entry(
+        self, signal: SmartFlowSignalPayload, market: MarketContext, equity: Decimal
+    ) -> EntryOrder | RuleSkip:
         if market.kickoff_at is None:
             return RuleSkip("no_kickoff")
         limit = signal.trade_vwap + Decimal("0.03")
@@ -240,13 +242,13 @@ def test_toy_rule_proposes_on_buy_and_skips_sell() -> None:
 def test_toy_strategy_sizes_entry_or_skips_without_kickoff() -> None:
     strategy: Strategy = FixedStakeStrategy()
     signal = _signal()
-    assert strategy.entry(signal, MARKET) == EntryOrder(
+    assert strategy.entry(signal, MARKET, Decimal(10000)) == EntryOrder(
         size=Decimal(10),
         limit_price=signal.trade_vwap + Decimal("0.03"),
         exit_plan=ExitPlan(exit_at=KICKOFF),
     )
     no_kickoff = MARKET.model_copy(update={"kickoff_at": None})
-    assert strategy.entry(signal, no_kickoff) == RuleSkip("no_kickoff")
+    assert strategy.entry(signal, no_kickoff, Decimal(10000)) == RuleSkip("no_kickoff")
 
 
 @pytest.mark.parametrize("kind", ["wallet_scorer", "signal_rule", "strategy"])

@@ -4,7 +4,7 @@ Plugins are picked by a versioned ``PluginRef`` in config, never hard-coded into
 pipeline (hard rule 6). Rules see orders in ``seen_at`` order and may keep state from
 what they were passed, never more.
 
-Plan: docs/plans/phase3-signals.md section 2.4.
+Plans: docs/plans/phase3-signals.md section 2.4, docs/plans/phase4-paper.md step S1.
 """
 
 from __future__ import annotations
@@ -131,5 +131,7 @@ class Strategy(Protocol):
     def version(self) -> str: ...
 
     def entry(
-        self, signal: SmartFlowSignalPayload, market: MarketContext
-    ) -> EntryOrder | RuleSkip: ...
+        self, signal: SmartFlowSignalPayload, market: MarketContext, equity: Decimal
+    ) -> EntryOrder | RuleSkip:
+        """``equity`` is the signal's portfolio equity (bankroll plus realized P&L), USDC."""
+        ...
