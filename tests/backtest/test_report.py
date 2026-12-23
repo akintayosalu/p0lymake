@@ -96,6 +96,8 @@ def position(
         causation_id=signal.event_id,
         payload=OrderIntentPayload(
             purpose="entry",
+            reason="entry",
+            portfolio="p1",
             strategy_id="fixed",
             strategy_version="1",
             token_id="tokA",
@@ -116,6 +118,8 @@ def position(
         causation_id=fill.event_id,
         payload=OrderIntentPayload(
             purpose="exit",
+            reason="exit_at",
+            portfolio="p1",
             strategy_id="fixed",
             strategy_version="1",
             token_id="tokA",

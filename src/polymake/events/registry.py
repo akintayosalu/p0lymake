@@ -2,7 +2,8 @@
 
 Plan: docs/plans/phase1-foundation.md section 2.4 (decisions O7, O10);
 docs/plans/phase1-marketdata.md section 2.3; docs/plans/phase1-book-storage.md section 2.3;
-docs/plans/phase2-wallets.md section 2.1; docs/plans/phase3-signals.md sections 2.1 and 2.2.
+docs/plans/phase2-wallets.md section 2.1; docs/plans/phase3-signals.md sections 2.1 and 2.2;
+docs/plans/phase4-paper.md section 2 (``clock.tick`` is deliberately not registered).
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
 from polymake.events.marketdata import TickSizeChanged, TradeObserved
 from polymake.events.order import OrderFilled, OrderIntent, OrderRejected
+from polymake.events.position import PositionSettled
+from polymake.events.risk import RiskDecision
 from polymake.events.signal import SmartFlowSignal, WalletTradeSeen
 from polymake.events.wallet import (
     ClosesResolved,
@@ -53,7 +56,9 @@ AnyEvent = Annotated[
     | SmartFlowSignal
     | OrderIntent
     | OrderFilled
-    | OrderRejected,
+    | OrderRejected
+    | RiskDecision
+    | PositionSettled,
     Field(discriminator="type"),
 ]
 """Discriminated union (on ``type``) of every defined event class."""
@@ -88,6 +93,8 @@ _EVENT_CLASSES: Final[tuple[type[EventBase], ...]] = (
     OrderIntent,
     OrderFilled,
     OrderRejected,
+    RiskDecision,
+    PositionSettled,
 )
 
 EVENT_TYPES: Final[Mapping[str, type[EventBase]]] = MappingProxyType(

@@ -47,6 +47,8 @@ class Following(BaseModel):
     set_key: tuple[str, str]
     """The set's ``(definition_id, version)``."""
     max_rank: Annotated[int, Field(ge=1, strict=True)] | None = None
+    name: str | None = None
+    """The following's config name, copied onto its signals (the paper portfolio)."""
 
 
 @dataclass(frozen=True)
@@ -138,6 +140,7 @@ class SignalEngine:
             trade_vwap=order.vwap,
             trade_size=order.size,
             seen_at=order.seen_at,
+            following=f.name,
         )
         signal = SmartFlowSignal(
             event_id=child_id(

@@ -24,6 +24,7 @@ from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
 from polymake.events.marketdata import TickSizeChanged, TradeObserved
 from polymake.events.order import OrderFilled, OrderIntent, OrderRejected
+from polymake.events.position import PositionSettled
 from polymake.events.registry import (
     EVENT_TYPES,
     UnknownEventTypeError,
@@ -31,6 +32,7 @@ from polymake.events.registry import (
     event_type_of,
     parse_event,
 )
+from polymake.events.risk import RiskDecision
 from polymake.events.signal import SmartFlowSignal, WalletTradeSeen
 from polymake.events.wallet import (
     ClosesResolved,
@@ -74,6 +76,8 @@ EXPECTED_CLASS: dict[str, type[EventBase]] = {
     "strategy.order_intent.json": OrderIntent,
     "execution.order_filled.json": OrderFilled,
     "execution.order_rejected.json": OrderRejected,
+    "risk.decision.resized.json": RiskDecision,
+    "position.settled.json": PositionSettled,
 }
 GOLDEN_NAMES = sorted(EXPECTED_CLASS)
 
@@ -128,8 +132,10 @@ def test_event_types_exact() -> None:
         "strategy.order_intent",
         "execution.order_filled",
         "execution.order_rejected",
+        "risk.decision",
+        "position.settled",
     }
-    assert len(EVENT_TYPES) == 16
+    assert len(EVENT_TYPES) == 18
 
 
 def test_event_types_maps_to_classes_and_is_read_only() -> None:

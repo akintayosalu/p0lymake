@@ -3,9 +3,10 @@
 An entry intent carries an ``ExitPlan`` and no ``closes``; an exit intent carries
 ``closes`` (the entry intent's ``event_id``) and no plan. An entry size has at most 2
 decimal places; an exit sells the entry's filled size, which may have up to 6. A fill
-never exceeds the requested size.
+never exceeds the requested size. Every intent names its paper ``portfolio`` and a
+``reason`` (``entry`` exactly for entries); a fill carries the venue's ``fees`` in USDC.
 
-Plan: docs/plans/phase3-signals.md section 2.2.
+Plans: docs/plans/phase3-signals.md section 2.2, docs/plans/phase4-paper.md section 2.
 """
 
 from __future__ import annotations
@@ -17,11 +18,19 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from polymake.events.base import EventBase
-from polymake.events.primitives import PositiveSize, Price, Side, UtcDatetime, exact_div
+from polymake.events.primitives import (
+    ExactDecimal,
+    PositiveSize,
+    Price,
+    Side,
+    UtcDatetime,
+    exact_div,
+)
 
 __all__ = [
     "ExitPlan",
     "FillLevel",
+    "IntentReason",
     "OrderFilled",
     "OrderFilledPayload",
     "OrderIntent",
@@ -49,12 +58,29 @@ class ExitPlan(BaseModel):
 
     exit_at: UtcDatetime | None
     """``None`` means hold to resolution."""
+    take_profit: Price | None = None
+    """Sell once the best bid reaches this price."""
+    stop_loss: Price | None = None
+    """Sell once the best bid falls to this price."""
+
+    @model_validator(mode="after")
+    def _stop_below_target(self) -> Self:
+        tp, sl = self.take_profit, self.stop_loss
+        if tp is not None and sl is not None and sl >= tp:
+            raise ValueError("stop_loss must be below take_profit")
+        return self
+
+
+IntentReason = Literal["entry", "exit_at", "take_profit", "stop_loss", "kill"]
+"""Why an intent exists: ``entry``, or the exit rule that fired."""
 
 
 class OrderIntentPayload(BaseModel):
     model_config = _FROZEN
 
     purpose: Literal["entry", "exit"]
+    reason: IntentReason
+    portfolio: str = Field(min_length=1)
     strategy_id: str
     strategy_version: str
     token_id: str
@@ -73,6 +99,10 @@ class OrderIntentPayload(BaseModel):
             raise ValueError("an exit intent needs closes and no exit_plan")
         if self.purpose == "entry" and _decimal_places(self.size) > 2:
             raise ValueError("an entry size has at most 2 decimal places")
+        if (self.purpose == "entry") != (self.reason == "entry"):
+            raise ValueError("reason is 'entry' exactly when purpose is 'entry'")
+        if self.side is not (Side.BUY if self.purpose == "entry" else Side.SELL):
+            raise ValueError("an entry buys and an exit sells")
         return self
 
 
@@ -99,6 +129,8 @@ class OrderFilledPayload(BaseModel):
     requested_size: PositiveSize
     levels: tuple[FillLevel, ...] = Field(min_length=1)
     quote_source: Literal["own_book", "sibling_book"]
+    fees: ExactDecimal = Field(default=Decimal(0), ge=0)
+    """Taker fee charged on this fill, USDC (0 when the venue has no fee model)."""
 
     @model_validator(mode="after")
     def _not_over_requested(self) -> Self:
@@ -111,10 +143,14 @@ class OrderFilledPayload(BaseModel):
         return sum((lv.size for lv in self.levels), Decimal(0))
 
     @property
+    def notional(self) -> Decimal:
+        """Exact sum of ``size x price`` over the levels."""
+        return sum((lv.size * lv.price for lv in self.levels), Decimal(0))
+
+    @property
     def avg_price(self) -> Decimal:
         """Size-weighted mean level price; exact unless the quotient needs over 28 digits."""
-        notional = sum((lv.size * lv.price for lv in self.levels), Decimal(0))
-        return exact_div(notional, self.filled_size)
+        return exact_div(self.notional, self.filled_size)
 
 
 class OrderFilled(EventBase):

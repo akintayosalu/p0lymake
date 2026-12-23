@@ -158,6 +158,8 @@ def intent(size: str = "250") -> OrderIntent:
         causation_id=UUID(int=21),
         payload=OrderIntentPayload(
             purpose="entry",
+            reason="entry",
+            portfolio="p1",
             strategy_id="fixed",
             strategy_version="1",
             token_id="tokA",

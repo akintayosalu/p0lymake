@@ -143,6 +143,9 @@ class SmartFlowSignalPayload(BaseModel):
     trade_vwap: Price
     trade_size: PositiveSize
     seen_at: UtcDatetime
+    following: str | None = None
+    """Name of the following that emitted it (its paper portfolio); ``None`` on signals
+    stored before 2026-12-22."""
 
     @model_validator(mode="after")
     def _seen_after_trade(self) -> Self:

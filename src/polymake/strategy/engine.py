@@ -28,7 +28,10 @@ from polymake.events.primitives import Component, Side
 from polymake.events.signal import SmartFlowSignal
 from polymake.strategy import resolve
 
-__all__ = ["StrategyEngine"]
+__all__ = ["DEFAULT_PORTFOLIO", "StrategyEngine"]
+
+DEFAULT_PORTFOLIO = "default"
+"""Portfolio of a signal without a following name (signals stored before Phase 4)."""
 
 
 class StrategyEngine:
@@ -85,6 +88,8 @@ class StrategyEngine:
             causation_id=event.event_id,
             payload=OrderIntentPayload(
                 purpose="entry",
+                reason="entry",
+                portfolio=sig.following or DEFAULT_PORTFOLIO,
                 strategy_id=self._strategy.definition_id,
                 strategy_version=self._strategy.version,
                 token_id=sig.token_id,
@@ -116,6 +121,8 @@ class StrategyEngine:
                 causation_id=entry.causation_id,
                 payload=OrderIntentPayload(
                     purpose="exit",
+                    reason="exit_at",
+                    portfolio=p.portfolio,
                     strategy_id=p.strategy_id,
                     strategy_version=p.strategy_version,
                     token_id=p.token_id,
