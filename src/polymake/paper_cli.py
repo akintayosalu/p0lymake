@@ -1,8 +1,11 @@
 """The ``polymake-paper`` command: ``run`` trades on paper live, ``status`` prints the portfolios.
 
-``status`` opens the store read-only, restores a ``PaperEngine`` from every stored event and
-prints its status; nothing is written and no request is sent. Without a quote source the open
-positions are valued at cost. ``run`` is the live loop in ``paper_run``; its store must be its
+``status`` opens the store read-only (``mode=ro``: it never creates, writes or locks it, so it
+is safe while ``run`` writes), restores a ``PaperEngine`` from every stored event and prints
+its status; no request is sent. Open positions are marked at the best bid of the band books
+``run`` stored (own book, else the binary sibling's complement, with the backtest's gap rules);
+a book with no event in the last ``MARK_MAX_AGE`` gives no mark and the position is valued at
+cost. ``run`` is the live loop in ``paper_run``; its store must be its
 own file, never the wallets store or a recording ``events.sqlite``. Reads no environment.
 Exit codes: 0 ok, 1 on failure, 2 for a config error or a refused start; 130 forced.
 
@@ -26,8 +29,20 @@ from polymake._cli import ConfigError, SystemClock, configure_stderr_logging, ru
 from polymake.contracts.clock import Clock
 from polymake.contracts.venue import NoQuote
 from polymake.discovery.gamma_client import GammaSource, HttpGammaClient
+from polymake.events.book import BAND_LOOKBACK, BandEvent
+from polymake.events.feed import FeedStatus
 from polymake.marketdata.transport import WebsocketsTransport, WsTransport
-from polymake.paper import build, file_kill_switch, format_status, status
+from polymake.paper import (
+    PaperEngine,
+    build,
+    file_kill_switch,
+    format_status,
+    markets_by_token,
+    open_tokens,
+    sibling,
+    status,
+    stored_marks,
+)
 from polymake.paper_config import PaperConfig, load_config
 from polymake.paper_run import PaperDeps, Sleep, run_paper
 from polymake.store.sqlite import SqliteEventStore
@@ -47,17 +62,45 @@ class _NoQuotes:
 
 async def _status(cfg: PaperConfig, clock: Clock) -> str:
     store = await SqliteEventStore.open_read_only(cfg.store_path, clock=clock)
+    # before the replay: every event before ``now`` is then committed and read
+    now = clock.now()
     try:
         stored = [se async for se in store.replay()]
         # write order, not ts order: a smart set dispatched late keeps its older ts
         events = [se.event for se in sorted(stored, key=lambda se: se.seq)]
+        engine: PaperEngine = build(
+            cfg, quotes=_NoQuotes(), clock=clock, kill_switch=file_kill_switch(cfg.kill_path)
+        )
+        await engine.restore(events)
+        markets = markets_by_token(events)
+        bands: dict[str, list[BandEvent]] = {}
+
+        async def band(token_id: str | None) -> list[BandEvent]:
+            if token_id is None:
+                return []
+            if token_id not in bands:
+                bands[token_id] = [
+                    e async for e in store.read_book(token_id, start=now - BAND_LOOKBACK, end=now)
+                ]
+            return bands[token_id]
+
+        books: dict[str, tuple[list[BandEvent], list[BandEvent]]] = {}
+        for tok in open_tokens(engine):
+            info = markets.get(tok)
+            books[tok] = (await band(tok), await band(None if info is None else sibling(info, tok)))
     finally:
         await store.close()
-    engine = build(
-        cfg, quotes=_NoQuotes(), clock=clock, kill_switch=file_kill_switch(cfg.kill_path)
+    feed = [e for e in events if isinstance(e, FeedStatus)]
+    marks = stored_marks(books, at=now, feed_events=feed)
+    st = status(
+        engine,
+        marks.bids,
+        marked_at=marks.marked_at,
+        markets=markets,
+        as_of=now,
+        notes=marks.notes,
     )
-    await engine.restore(events)
-    return format_status(status(engine))
+    return format_status(st)
 
 
 def _wallets_store(cfg: PaperConfig, path: Path) -> Path:

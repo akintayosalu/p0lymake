@@ -13,11 +13,12 @@ Plan: docs/plans/phase4-paper.md step P1.
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Final
 from uuid import UUID
 
 from polymake.backtest.config import FollowingConfig
@@ -27,6 +28,9 @@ from polymake.contracts.handler import EventHandler
 from polymake.contracts.plugins import PluginRef
 from polymake.contracts.venue import NoQuote, QuoteSource
 from polymake.events.base import EventBase
+from polymake.events.book import BAND_LOOKBACK, BandEvent, book_at, complement
+from polymake.events.feed import FeedStatus
+from polymake.events.market import MarketDiscovered, MarketInfo
 from polymake.events.order import ExitPlan, FillLevel, OrderFilled, OrderIntent
 from polymake.events.position import PositionSettled
 from polymake.events.primitives import Sport
@@ -40,16 +44,22 @@ from polymake.strategy.engine import StrategyEngine
 from polymake.watchers import ExitReason, WatcherEngine
 
 __all__ = [
+    "MARK_MAX_AGE",
     "PaperEngine",
     "PaperStatus",
     "PortfolioStatus",
     "PositionStatus",
+    "StoredMarks",
     "build",
     "fee_model",
     "fetch_marks",
     "file_kill_switch",
     "format_status",
+    "markets_by_token",
+    "open_tokens",
+    "sibling",
     "status",
+    "stored_marks",
 ]
 
 _ZERO = Decimal(0)
@@ -193,6 +203,10 @@ def build(
 
 # --- status ---------------------------------------------------------------------------
 
+MARK_MAX_AGE: Final = timedelta(minutes=15)
+"""A stored book whose newest event is older than this gives no mark."""
+_NAME_WIDTH: Final = 36
+
 
 @dataclass(frozen=True)
 class PositionStatus:
@@ -208,6 +222,12 @@ class PositionStatus:
     """Best bid; ``None`` when unknown, and the position is then valued at cost."""
     sell_fee: Decimal
     """Taker fee to sell every share at the mark now (0 without a mark)."""
+    market: str | None = None
+    """The market's question, when a stored market event names it."""
+    outcome: str | None = None
+    marked_at: datetime | None = None
+    """``ts`` of the newest event of the book the mark was read from (set even when that
+    book has no bids)."""
 
     @property
     def if_sold_now(self) -> Decimal:
@@ -260,17 +280,120 @@ class PaperStatus:
     watchers: Mapping[str, int]
     """Watcher counts other than exit intents; ``no_quote`` and ``quote_stale`` count only
     since this process started (ticks are not stored)."""
+    as_of: datetime | None = None
+    """When the marks were read; mark ages are shown against it."""
+    notes: tuple[str, ...] = ()
+
+
+def open_tokens(engine: PaperEngine) -> list[str]:
+    """Every token held by some portfolio, sorted."""
+    return sorted(
+        {tok for name in engine.settings for tok in engine.strategy.portfolio(name).positions}
+    )
 
 
 async def fetch_marks(engine: PaperEngine, at: datetime, quotes: QuoteSource) -> dict[str, Decimal]:
     """Best bid of every open token that has one at ``at``."""
-    tokens = {tok for name in engine.settings for tok in engine.strategy.portfolio(name).positions}
     out: dict[str, Decimal] = {}
-    for tok in sorted(tokens):
+    for tok in open_tokens(engine):
         q = await quotes.quote(tok, at)
         if not isinstance(q, NoQuote) and q.bids:
             out[tok] = q.bids[-1].price
     return out
+
+
+def markets_by_token(events: Iterable[EventBase]) -> dict[str, MarketInfo]:
+    """Each token's market from the market events, the latest discovery winning."""
+    out: dict[str, MarketInfo] = {}
+    for event in events:
+        if isinstance(event, MarketDiscovered):
+            info = event.payload.market
+            out.update((o.token_id, info) for o in info.outcomes)
+    return out
+
+
+def sibling(info: MarketInfo, token_id: str) -> str | None:
+    """The other token of a binary market."""
+    tokens = [o.token_id for o in info.outcomes]
+    if len(tokens) != 2 or token_id not in tokens:
+        return None
+    return tokens[1] if tokens[0] == token_id else tokens[0]
+
+
+@dataclass(frozen=True)
+class _BookMark:
+    bid: Decimal | None
+    """Best bid; ``None`` for a book without bids."""
+    at: datetime
+    """``ts`` of the newest event of the book read."""
+
+
+def _book_mark(
+    band: Sequence[BandEvent], *, at: datetime, feed_events: Sequence[FeedStatus], sibling: bool
+) -> _BookMark | None:
+    """The best bid of the band's book as known strictly before ``at`` (``book_at``), of its
+    complement for a ``sibling`` band; ``None`` without a valid book."""
+    if (book := book_at(band, at=at, feed_events=feed_events)) is None:
+        return None
+    bids = complement(book)[0] if sibling else book.bids()
+    newest = max(e.ts for e in band if at - BAND_LOOKBACK <= e.ts < at)
+    return _BookMark(bid=bids[-1].price if bids else None, at=newest)
+
+
+@dataclass(frozen=True)
+class StoredMarks:
+    bids: dict[str, Decimal]
+    marked_at: dict[str, datetime]
+    """Newest book event of each token with a fresh book, with or without bids."""
+    notes: tuple[str, ...]
+    """Why some tokens have no mark, if any."""
+
+
+def stored_marks(
+    books: Mapping[str, tuple[Sequence[BandEvent], Sequence[BandEvent]]],
+    *,
+    at: datetime,
+    feed_events: Sequence[FeedStatus],
+    max_age: timedelta = MARK_MAX_AGE,
+) -> StoredMarks:
+    """Marks from each token's (own, sibling) band events in ``[at - BAND_LOOKBACK, at)``:
+    the own book, else the sibling's complement, each only if its newest event is within
+    ``max_age``. Recent events without a valid book mean a feed break, not staleness."""
+    bids: dict[str, Decimal] = {}
+    marked_at: dict[str, datetime] = {}
+    stale: list[datetime | None] = []
+    broken = 0
+    for tok, (own, sib) in books.items():
+        found = (
+            _book_mark(own, at=at, feed_events=feed_events, sibling=False),
+            _book_mark(sib, at=at, feed_events=feed_events, sibling=True),
+        )
+        mark = next((m for m in found if m is not None and m.at >= at - max_age), None)
+        if mark is not None:
+            marked_at[tok] = mark.at
+            if mark.bid is not None:
+                bids[tok] = mark.bid
+            continue
+        newest = max((e.ts for e in (*own, *sib)), default=None)
+        if newest is not None and newest >= at - max_age:
+            broken += 1
+        else:
+            stale.append(newest)
+    notes: list[str] = []
+    of = f"of {len(books)} open positions, valued at cost"
+    if stale:
+        times = [t for t in stale if t is not None]
+        last = f"{_span(at - max(times))} ago" if times else "none in the last 2h"
+        notes.append(
+            f"no fresh book (newer than {_span(max_age)}) for {len(stale)} {of}; "
+            f"newest book event: {last}. Is `polymake-paper run` running?"
+        )
+    if broken:
+        notes.append(
+            f"no usable book for {broken} {of}: the feed disconnected, resynced or stopped "
+            "since the last snapshot."
+        )
+    return StoredMarks(bids=bids, marked_at=marked_at, notes=tuple(notes))
 
 
 def _sell_fee(fee: FeeModel | None, shares: Decimal, mark: Decimal | None) -> Decimal:
@@ -279,9 +402,24 @@ def _sell_fee(fee: FeeModel | None, shares: Decimal, mark: Decimal | None) -> De
     return fee.fee((FillLevel(price=mark, size=shares),))
 
 
-def status(engine: PaperEngine, marks: Mapping[str, Decimal] | None = None) -> PaperStatus:
-    """Per-portfolio state; ``marks`` (best bid by token) values open positions, else cost."""
+def _outcome(info: MarketInfo, token_id: str) -> str | None:
+    return next((o.outcome for o in info.outcomes if o.token_id == token_id), None)
+
+
+def status(
+    engine: PaperEngine,
+    marks: Mapping[str, Decimal] | None = None,
+    *,
+    marked_at: Mapping[str, datetime] | None = None,
+    markets: Mapping[str, MarketInfo] | None = None,
+    as_of: datetime | None = None,
+    notes: Sequence[str] = (),
+) -> PaperStatus:
+    """Per-portfolio state; ``marks`` (best bid by token) values open positions, else cost.
+    ``markets`` (by token) names them; ``marked_at`` and ``as_of`` give the marks' ages."""
     marks = marks or {}
+    marked_at = marked_at or {}
+    names = {tok: (info.question, _outcome(info, tok)) for tok, info in (markets or {}).items()}
     portfolios: list[PortfolioStatus] = []
     for name, s in engine.settings.items():
         book = engine.strategy.portfolio(name)
@@ -298,6 +436,9 @@ def status(engine: PaperEngine, marks: Mapping[str, Decimal] | None = None) -> P
                 exit_plan=p.exit_plan,
                 mark=marks.get(p.token_id),
                 sell_fee=_sell_fee(engine.fee, p.shares, marks.get(p.token_id)),
+                market=names.get(p.token_id, (None, None))[0],
+                outcome=names.get(p.token_id, (None, None))[1],
+                marked_at=marked_at.get(p.token_id),
             )
             for p in sorted(book.positions.values(), key=lambda p: (p.opened_at, p.token_id))
         )
@@ -327,6 +468,8 @@ def status(engine: PaperEngine, marks: Mapping[str, Decimal] | None = None) -> P
         risk=dict(engine.risk.counts),
         exits=dict(engine.exit_fills),
         watchers={k: v for k, v in engine.watchers.counts.items() if k not in _EXIT_REASONS},
+        as_of=as_of,
+        notes=tuple(notes),
     )
 
 
@@ -336,6 +479,15 @@ def _usd(d: Decimal) -> str:
 
 def _counts(c: Mapping[str, int]) -> str:
     return ", ".join(f"{k}={v}" for k, v in sorted(c.items())) or "-"
+
+
+def _span(age: timedelta) -> str:
+    secs = max(int(age.total_seconds()), 0)
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60}m"
+    return f"{secs // 3600}h{secs % 3600 // 60:02d}m"
 
 
 def _plan(plan: ExitPlan) -> str:
@@ -351,8 +503,31 @@ def _plan(plan: ExitPlan) -> str:
     return ", ".join(parts) or "hold"
 
 
+def _label(pos: PositionStatus, width: int = _NAME_WIDTH) -> str:
+    """``question · outcome`` cut to ``width``, the outcome kept whole when it fits; a
+    short token id when the market is unknown."""
+    if pos.market is None or pos.outcome is None:
+        return pos.token_id[:16]
+    tail = f" · {pos.outcome}"
+    full = pos.market + tail
+    if len(full) <= width:
+        return full
+    room = width - len(tail) - 1
+    if room >= 10:
+        return pos.market[:room].rstrip() + "…" + tail
+    return full[: width - 1] + "…"
+
+
+def _mark(pos: PositionStatus, as_of: datetime | None) -> str:
+    if pos.marked_at is None or as_of is None:
+        return "-" if pos.mark is None else f"{pos.mark:.3f}"
+    price = "no bid" if pos.mark is None else f"{pos.mark:.3f}"
+    return f"{price} · {_span(as_of - pos.marked_at)} ago"
+
+
 def format_status(st: PaperStatus) -> str:
     lines = [f"kill switch: {'ON' if st.kill_switch else 'off'}"]
+    lines += [f"note: {n}" for n in st.notes]
     for p in st.portfolios:
         lines += [
             "",
@@ -371,14 +546,13 @@ def format_status(st: PaperStatus) -> str:
             )
         if p.positions:
             lines.append(
-                f"  {'token':<16} {'sport':<7} {'shares':>10} {'cost':>9} {'mark':>6} "
-                f"{'unreal':>8} {'if sold':>8}  {'opened':<17} exit"
+                f"  {'position':<{_NAME_WIDTH}} {'sport':<7} {'shares':>10} {'cost':>9} "
+                f"{'bid':<16} {'unreal':>8} {'if sold':>8}  {'opened':<17} exit"
             )
         for pos in p.positions:
-            mark = "-" if pos.mark is None else f"{pos.mark:.3f}"
             lines.append(
-                f"  {pos.token_id[:16]:<16} {pos.sport or '-':<7} {pos.shares:>10.2f} "
-                f"{_usd(pos.cost):>9} {mark:>6} {_usd(pos.unrealized):>8} "
+                f"  {_label(pos):<{_NAME_WIDTH}} {pos.sport or '-':<7} {pos.shares:>10.2f} "
+                f"{_usd(pos.cost):>9} {_mark(pos, st.as_of):<16} {_usd(pos.unrealized):>8} "
                 f"{_usd(pos.if_sold_now):>8}  "
                 f"{pos.opened_at:%Y-%m-%d %H:%M}Z {_plan(pos.exit_plan)}"
             )
