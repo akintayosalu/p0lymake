@@ -2,8 +2,10 @@
 
 Loads the wallets store and, if it is reachable, the recording store once (both read-only),
 then serves ``explorer/static/index.html`` and a small JSON API on 127.0.0.1 only. Smart
-sets are scored in memory per (scorer, as-of day) on first use and cached. Top-level module:
-it wires wallets scoring to the explorer views. Plan: docs/plans/explorer.md.
+sets are scored in memory per (scorer, as-of day) on first use and cached. With a paper
+config whose store exists, the paper store is read too, read-only and without its lock (safe
+while ``polymake-paper run`` writes it). Top-level module: it wires wallets scoring and the
+paper config to the explorer views. Plan: docs/plans/explorer.md.
 """
 
 from __future__ import annotations
@@ -17,22 +19,33 @@ import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from polymake._cli import ConfigError, SystemClock, configure_stderr_logging
 from polymake.backtest.replay import SimClock
 from polymake.contracts.clock import Clock
 from polymake.events.base import EventBase
+from polymake.events.book import BAND_LOOKBACK, BandEvent
+from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
+from polymake.events.order import FillLevel, OrderFilled, OrderIntent, OrderRejected
+from polymake.events.position import PositionSettled
+from polymake.events.risk import RiskDecision
+from polymake.events.signal import SmartFlowSignal
 from polymake.events.wallet import (
     ClosesResolved,
     SmartWalletSet,
     WalletPositionsFetched,
     WalletTradesFetched,
 )
+from polymake.explorer.paper import Fee, Limits, Marks, PaperBook
 from polymake.explorer.views import Catalog, Explorer, Picked, pick
+from polymake.paper import MARK_MAX_AGE, fee_model, markets_by_token, sibling, stored_marks
+from polymake.paper_config import PaperConfig
+from polymake.paper_config import load_config as load_paper_config
 from polymake.store.sqlite import SqliteEventStore
 from polymake.wallets.config import WalletsConfig
 from polymake.wallets.history import History, fold
@@ -51,12 +64,37 @@ class BadRequest(ValueError):
     pass
 
 
+_PAPER_TYPES: tuple[type[EventBase], ...] = (
+    MarketDiscovered,
+    SmartFlowSignal,
+    OrderIntent,
+    RiskDecision,
+    OrderFilled,
+    OrderRejected,
+    PositionSettled,
+    FeedStatus,
+)
+
+
+@dataclass(frozen=True)
+class _Paper:
+    book: tuple[PaperBook, Marks] | None
+    missing: str | None
+    """Why there is no book (no paper config, no store, unreadable)."""
+    store: str | None
+    kill: bool
+
+
+_NO_PAPER = _Paper(None, "no paper config (--paper-config)", None, False)
+
+
 @dataclass(frozen=True)
 class _Loaded:
     history: History
     explorer: Explorer
     recording: bool
     loaded_at: datetime
+    paper: _Paper
 
 
 def _midnight(d: date) -> datetime:
@@ -83,11 +121,85 @@ async def _read(cfg: WalletsConfig, clock: Clock) -> tuple[History, Sequence[Eve
     return history, markets, True
 
 
+def _sell_fee(cfg: PaperConfig) -> Fee:
+    model = fee_model(cfg)
+
+    def fee(shares: Decimal, price: Decimal) -> Decimal:
+        if shares <= 0:
+            return Decimal(0)
+        return model.fee((FillLevel(price=price, size=shares),))
+
+    return fee
+
+
+async def _read_paper(cfg: PaperConfig, clock: Clock) -> _Paper:
+    # before any read, as ``polymake-paper status``: every event before it is then read
+    now = clock.now()
+    store = await SqliteEventStore.open_read_only(cfg.store_path, clock=clock)
+    try:
+        stored = [se async for se in store.replay(types=_PAPER_TYPES)]
+        # write order, not ts order, as the paper run restores
+        events = [se.event for se in sorted(stored, key=lambda se: se.seq)]
+        limits = {
+            f.name: Limits(s.bankroll, s.max_open)
+            for f in cfg.followings
+            for s in [cfg.settings_for(f.name)]
+        }
+        default = Limits(cfg.portfolio.bankroll, cfg.portfolio.max_open)
+        book = PaperBook(events, limits, default, _sell_fee(cfg))
+        markets = markets_by_token(events)
+        bands: dict[str, list[BandEvent]] = {}
+
+        async def band(token_id: str | None) -> list[BandEvent]:
+            if token_id is None:
+                return []
+            if token_id not in bands:
+                read = store.read_book(token_id, start=now - BAND_LOOKBACK, end=now)
+                bands[token_id] = [e async for e in read]
+            return bands[token_id]
+
+        books: dict[str, tuple[list[BandEvent], list[BandEvent]]] = {}
+        for tok in book.open_tokens():
+            info = markets.get(tok)
+            books[tok] = (await band(tok), await band(None if info is None else sibling(info, tok)))
+    finally:
+        await store.close()
+    feed = [e for e in events if isinstance(e, FeedStatus)]
+    found = stored_marks(books, at=now, feed_events=feed)
+    marks = Marks(
+        as_of=now,
+        max_age=MARK_MAX_AGE,
+        bids=found.bids,
+        marked_at=found.marked_at,
+        newest={
+            tok: max(e.ts for e in (*own, *sib)) for tok, (own, sib) in books.items() if own or sib
+        },
+        notes=found.notes,
+    )
+    return _Paper((book, marks), None, str(cfg.store_path), cfg.kill_path.exists())
+
+
+def _load_paper(cfg: PaperConfig | None, clock: Clock) -> _Paper:
+    """The paper store's views; on any failure the tab says why and the rest still loads."""
+    if cfg is None:
+        return _NO_PAPER
+    path = str(cfg.store_path)
+    if not cfg.store_path.is_file():
+        _log.warning("no paper store at %s", path)
+        return _Paper(None, f"no paper store at {path}", path, False)
+    try:
+        return asyncio.run(_read_paper(cfg, clock))
+    except Exception as e:
+        _log.exception("paper store %s not readable", path)
+        return _Paper(None, f"paper store not readable: {e}", path, False)
+
+
 class App:
     """The loaded data, the smart-set cache and the JSON routes."""
 
-    def __init__(self, cfg: WalletsConfig, clock: Clock) -> None:
+    def __init__(self, cfg: WalletsConfig, clock: Clock, paper: PaperConfig | None = None) -> None:
         self._cfg = cfg
+        self._paper_cfg = paper
         self._clock = clock
         self._lock = threading.Lock()
         self._sets: dict[tuple[str, date], SmartWalletSet | None] = {}
@@ -102,13 +214,15 @@ class App:
         history, markets, recording = asyncio.run(_read(self._cfg, self._clock))
         catalog = Catalog(markets, history.trades, history.positions)
         explorer = Explorer(catalog, history.trades, history.positions)
+        paper = _load_paper(self._paper_cfg, self._clock)
         with self._lock:
-            self._data = _Loaded(history, explorer, recording, self._clock.now())
+            self._data = _Loaded(history, explorer, recording, self._clock.now(), paper)
             self._sets.clear()
         _log.info(
-            "loaded %d wallets, %d recorded market events in %.1f s",
+            "loaded %d wallets, %d recorded market events, %d paper portfolios in %.1f s",
             len(explorer.wallets),
             len(markets),
+            0 if paper.book is None else len(paper.book[0].names),
             (self._clock.now() - began).total_seconds(),
         )
 
@@ -154,8 +268,36 @@ class App:
         everyone = self.data.explorer.wallets if q.get("scope") == "all" else ()
         return pick(self.smart(label, as_of), rank_from, rank_to, everyone=everyone)
 
+    def _paper(self, name: str) -> object:
+        data = self.data
+        paper = data.paper
+        if not name:
+            return {
+                "available": paper.book is not None,
+                "missing": paper.missing,
+                "store": paper.store,
+                "kill": paper.kill,
+                "loaded_at": data.loaded_at.isoformat(),
+                "marks_as_of": None if paper.book is None else paper.book[1].as_of.isoformat(),
+                "mark_notes": [] if paper.book is None else list(paper.book[1].notes),
+                "portfolios": []
+                if paper.book is None
+                else [paper.book[0].summary(n, paper.book[1]) for n in paper.book[0].names],
+            }
+        if paper.book is None:
+            raise BadRequest(paper.missing or "no paper store")
+        book, marks = paper.book
+        detail = book.detail(name, marks)
+        if detail is None:
+            raise BadRequest(f"unknown portfolio {name}")
+        return detail
+
     def handle(self, path: str, q: Mapping[str, str]) -> object:
         """The JSON body for a GET on ``path``; ``KeyError`` for an unknown route."""
+        if path == "/api/paper":
+            return self._paper(q.get("portfolio", ""))
+        if path.startswith("/api/paper/"):
+            return self._paper(unquote(path.removeprefix("/api/paper/")))
         ex = self.data.explorer
         if path == "/api/meta":
             span = ex.trade_span()
@@ -293,6 +435,12 @@ def _parser() -> argparse.ArgumentParser:
         required=True,
         help="the wallets config (store_path, recording_store_path, scorers)",
     )
+    parser.add_argument(
+        "--paper-config",
+        type=Path,
+        metavar="PATH",
+        help="a polymake-paper config: its store (if it exists) fills the Paper tab",
+    )
     parser.add_argument("--port", type=int, default=8765)
     return parser
 
@@ -301,12 +449,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         cfg = load_wallets_config(args.config)
+        paper = None if args.paper_config is None else load_paper_config(args.paper_config)
     except ConfigError as e:
         print(f"polymake-explorer: {e}", file=sys.stderr)
         return 2
     teardown = configure_stderr_logging()
     try:
-        app = App(cfg, SystemClock())
+        app = App(cfg, SystemClock(), paper)
         app.load()
         with _Server(args.port, app) as server:
             _log.info("explorer at http://%s:%d (Ctrl-C to stop)", HOST, args.port)

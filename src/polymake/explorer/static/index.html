@@ -73,13 +73,20 @@
   .empty { color: var(--muted); padding: 24px; text-align: center; }
   .note { color: var(--muted); font-size: 12px; margin-top: 10px; }
   .err { color: var(--lost); padding: 10px 18px; }
+  .cards { display: flex; flex-direction: column; gap: 8px; padding: 10px; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; cursor: pointer; }
+  .card:hover { background: var(--hover); } .card.sel { background: var(--sel); }
+  .card .name { font-weight: 600; margin-bottom: 4px; }
+  .card .figs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px 10px; }
+  .card .k { font-size: 11px; color: var(--muted); } .card .v { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stale { color: var(--lost); }
 </style>
 </head>
 <body>
 <header>
   <h1>p0lymaker · smart-wallet explorer</h1>
   <span class="status" id="status">loading…</span>
-  <button id="reload" title="Re-read the wallets and recording stores">Reload data</button>
+  <button id="reload" title="Re-read the wallets, recording and paper stores">Reload data</button>
 </header>
 <div class="filters">
   <label>Wallet set <select id="scorer"></select></label>
@@ -91,7 +98,7 @@
   <button class="primary" id="apply">Apply</button>
 </div>
 <div id="error" class="err" hidden></div>
-<div class="tabs"><button id="tab-wallets" class="on">Wallets</button><button id="tab-markets">Markets</button></div>
+<div class="tabs"><button id="tab-wallets" class="on">Wallets</button><button id="tab-markets">Markets</button><button id="tab-paper">Paper</button></div>
 <main>
   <section class="pane" id="list"></section>
   <section class="pane detail" id="detail"><div class="empty">Pick a row on the left.</div></section>
@@ -111,6 +118,12 @@ function money(v, signed) {
 }
 const pct = (v) => v === null || v === undefined ? "–" : (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v * 100).toFixed(1) + "%";
 const px = (v) => v === null || v === undefined ? "–" : v.toFixed(3);
+const usd = (v, signed) => v === null || v === undefined ? "–" : (v < 0 ? "−" : signed && v > 0 ? "+" : "") + "$" + Math.abs(v).toFixed(2);
+const shares = (v) => v === null || v === undefined ? "–" : v.toFixed(2);
+function age(s) {
+  if (s === null || s === undefined) return "";
+  return s < 90 ? `${s}s` : s < 5400 ? `${Math.round(s / 60)}m` : s < 172800 ? `${(s / 3600).toFixed(1)}h` : `${Math.round(s / 86400)}d`;
+}
 const cls = (v) => v === null || v === undefined ? "muted" : v > 0 ? "won" : v < 0 ? "lost" : "";
 const when = (iso) => iso ? iso.slice(5, 16).replace("T", " ") : "–";
 const short = (w) => w.slice(0, 6) + "…" + w.slice(-4);
@@ -200,6 +213,7 @@ function splitBar(sides, total) {
 
 function renderList() {
   const el = $("list");
+  if (state.tab === "paper") { renderPaperList(); return; }
   if (state.tab === "wallets") {
     const rows = sortRows(walletCols, state.rows);
     el.innerHTML = `<div class="subbar"><span class="count">${rows.length} wallets · P&L is to the result, on resolved recorded markets</span></div>`
@@ -231,7 +245,12 @@ async function loadList() {
   showError(null);
   $("list").innerHTML = `<div class="empty">loading… (a wallet set is scored the first time you ask for it)</div>`;
   try {
-    state.rows = await api(state.tab === "wallets" ? "/api/wallets" : "/api/markets");
+    if (state.tab === "paper") {
+      state.paper = await api("/api/paper");
+      state.rows = state.paper.portfolios;
+    } else {
+      state.rows = await api(state.tab === "wallets" ? "/api/wallets" : "/api/markets");
+    }
     renderList();
   } catch (e) { showError(e); $("list").innerHTML = ""; }
 }
@@ -329,13 +348,124 @@ async function openMarket(cid) {
   } catch (e) { d.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
 }
 
+// --- paper ---------------------------------------------------------------------------------
+function renderPaperList() {
+  const el = $("list"), p = state.paper;
+  if (!p || !p.available) {
+    el.innerHTML = `<div class="empty">no paper store${p && p.missing ? `<br><span class="muted">${esc(p.missing)}</span>` : ""}</div>`;
+    return;
+  }
+  const cards = p.portfolios.map((r) => `<div class="card ${state.selected === r.name ? "sel" : ""}" data-k="${esc(r.name)}">
+      <div class="name">${esc(r.name)}</div>
+      <div class="figs">
+        <div><div class="k">Equity</div><div class="v">${usd(r.equity)}</div></div>
+        <div><div class="k">Realized</div><div class="v ${cls(r.realized)}">${usd(r.realized, true)}</div></div>
+        <div><div class="k">Fees</div><div class="v">${usd(r.fees)}</div></div>
+        <div><div class="k">Open</div><div class="v">${r.open} / ${r.max_open}</div></div>
+      </div></div>`).join("");
+  el.innerHTML = `<div class="subbar"><span class="count">${p.portfolios.length} portfolios · kill switch ${p.kill ? '<b class="lost">ON</b>' : "off"}</span></div>`
+    + (cards ? `<div class="cards">${cards}</div>` : `<div class="empty">No portfolios.</div>`);
+  el.querySelectorAll(".card[data-k]").forEach((c) => c.onclick = () => openPaper(c.dataset.k));
+}
+
+const signalCell = (r) => r.wallet ? `<a href="#" data-wallet="${esc(r.wallet)}" class="mono">${esc(short(r.wallet))}</a> <span class="muted">#${r.rank ?? "–"}</span>` : "–";
+const clip = (t, n) => t.length > n ? t.slice(0, n - 1) + "…" : t;
+const nameCell = (r) => `<a href="#" data-market="${esc(r.condition_id)}" title="${esc(r.name)}">${esc(clip(r.title, 44))} · ${esc(r.outcome)}</a>`;
+function plan(x) {
+  const parts = [];
+  if (x.exit_at) parts.push("at " + when(x.exit_at));
+  if (x.take_profit !== null) parts.push("tp " + px(x.take_profit));
+  if (x.stop_loss !== null) parts.push("sl " + px(x.stop_loss));
+  return parts.join(", ") || "hold";
+}
+function markCell(r) {
+  const st = r.mark_state, stale = st === "stale";
+  const a = r.mark_at === null ? "" : ` <span class="${stale ? "stale" : "muted"}" title="newest book event ${esc(r.mark_at)}">${age(r.mark_age_s)}${stale ? " stale" : ""}</span>`;
+  if (st === "bid") return px(r.mark) + a;
+  if (st === "no_bid") return `<span class="muted">no bid</span>${a}`;
+  return `<span class="muted" title="${stale ? "stale book" : "no usable book"}">-</span>${a}`;
+}
+const posCols = [
+  { h: "Opened", f: (r) => when(r.opened_at), v: (r) => r.opened_at },
+  { h: "Position", f: nameCell, v: (r) => r.name },
+  { h: "Shares", num: true, f: (r) => shares(r.shares), v: (r) => r.shares },
+  { h: "Avg cost", num: true, f: (r) => px(r.avg_cost), v: (r) => r.avg_cost },
+  { h: "Cost", num: true, f: (r) => usd(r.cost), v: (r) => r.cost },
+  { h: "Entry fees", num: true, f: (r) => usd(r.fees), v: (r) => r.fees },
+  { h: "Mark (bid)", num: true, f: markCell, v: (r) => r.mark },
+  { h: "Unrealized", num: true, f: (r) => usd(r.unrealized, true), cls: (r) => cls(r.unrealized), v: (r) => r.unrealized },
+  { h: "If sold now", num: true, f: (r) => usd(r.if_sold_now, true), cls: (r) => cls(r.if_sold_now), v: (r) => r.if_sold_now },
+  { h: "Realized", num: true, f: (r) => r.realized ? usd(r.realized, true) : "–", cls: (r) => cls(r.realized), v: (r) => r.realized },
+  { h: "Exit plan", f: (r) => plan(r.exit_plan) },
+  { h: "Signal", f: signalCell, v: (r) => r.rank },
+];
+const tradeCols = [
+  { h: "Entered", f: (r) => when(r.entered_at), v: (r) => r.entered_at },
+  { h: "Position", f: nameCell, v: (r) => r.name },
+  { h: "Avg price", num: true, f: (r) => px(r.avg_price), v: (r) => r.avg_price },
+  { h: "Shares", num: true, f: (r) => shares(r.shares), v: (r) => r.shares },
+  { h: "Cost", num: true, f: (r) => usd(r.cost), v: (r) => r.cost },
+  { h: "Closed by", f: (r) => r.closes.map((c) => `<span title="${esc(c.shares)} @ ${px(c.price)} · ${when(c.at)}">${esc(c.kind === "settled" ? "settled " + px(c.price) : c.kind)}</span>`).join(" + "), v: (r) => r.closed_by.join(",") },
+  { h: "Closed", f: (r) => when(r.closed_at), v: (r) => r.closed_at },
+  { h: "Proceeds", num: true, f: (r) => usd(r.proceeds), v: (r) => r.proceeds },
+  { h: "Fees", num: true, f: (r) => usd(r.fees), v: (r) => r.fees },
+  { h: "P&L", num: true, f: (r) => usd(r.pnl, true), cls: (r) => cls(r.pnl), v: (r) => r.pnl },
+  { h: "Signal", f: signalCell, v: (r) => r.rank },
+];
+function paperTable(el, cols, rows, sk, empty) {
+  const draw = () => {
+    el.innerHTML = table(cols, sortRows(cols, rows, sk), { sk, empty, key: (r) => r.entry_id });
+    wire(el, cols, draw, () => {}, sk);
+    el.querySelectorAll("a[data-market]").forEach((a) => a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); switchTab("markets", a.dataset.market); });
+    el.querySelectorAll("a[data-wallet]").forEach((a) => a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); switchTab("wallets", a.dataset.wallet); });
+  };
+  draw();
+}
+async function openPaper(name) {
+  state.selected = name; renderList(); history.replaceState(null, "", "#paper=" + encodeURIComponent(name));
+  const d = $("detail");
+  d.innerHTML = `<div class="empty">loading…</div>`;
+  try {
+    const p = await api("/api/paper", { portfolio: name });
+    const days = p.realized_by_day.map((x) => `${esc(x.day)} <span class="${cls(x.pnl)}">${usd(x.pnl, true)}</span>`).join(" · ");
+    d.innerHTML = `<h2>${esc(p.name)}</h2>
+      <div class="muted">bankroll ${usd(p.bankroll)} · exposure ${usd(p.exposure)} · ${p.closed} closed (${p.won} won, ${p.lost} lost)${p.anomalies.length ? ` · <span class="lost">${p.anomalies.length} anomalies</span>` : ""}</div>
+      <div class="tiles">
+        <div class="tile"><div class="k">Equity</div><div class="v">${usd(p.equity)}</div></div>
+        <div class="tile"><div class="k">Realized</div><div class="v ${cls(p.realized)}">${usd(p.realized, true)}</div></div>
+        <div class="tile"><div class="k">Unrealized${p.unmarked ? ` <span class="stale" title="${p.unmarked} at cost (no fresh bid)">· ${p.unmarked} unmarked</span>` : ""}</div><div class="v ${cls(p.unrealized)}">${usd(p.unrealized, true)}</div></div>
+        <div class="tile"><div class="k">If sold now</div><div class="v ${cls(p.if_sold_now)}">${usd(p.if_sold_now, true)}</div></div>
+        <div class="tile"><div class="k">Fees</div><div class="v">${usd(p.fees)}</div></div>
+        <div class="tile"><div class="k">Open</div><div class="v">${p.open} / ${p.max_open}</div></div>
+      </div>
+      ${days ? `<div class="note">Realized by day (UTC): ${days}</div>` : ""}
+      <h3>Open positions</h3><div id="ppos"></div>
+      <h3>Closed trades</h3><div id="ptrades"></div>
+      <div class="note">Equity is bankroll plus realized P&L (open positions at cost). Realized = the closed trades' P&L plus the
+      open positions' Realized (partial exits). Marks as of ${when(state.paper.marks_as_of)} UTC, as in polymake-paper status: the best bid of
+      the book stored in the last 2 h (own, else the other outcome's complement), only if its newest event is at most 15 min old.
+      Unrealized is value at the bid less cost and entry fees; "if sold now" also takes off the taker fee to sell at the bid.
+      A position without a fresh bid ("-": no usable book or stale; "no bid") is valued at cost (unrealized = −entry fees)${p.unmarked ? `: ${p.unmarked} open position(s) now` : ""}.
+      ${state.paper.mark_notes.map(esc).join(" ")} Data as loaded; "Reload data" re-reads the store.</div>`;
+    state.sorts.pos = null; state.sorts.trades = null;
+    paperTable($("ppos"), posCols, p.positions, "pos", "No open positions.");
+    paperTable($("ptrades"), tradeCols, p.trades, "trades", "No closed trades yet.");
+  } catch (e) { d.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+}
+
 function switchTab(tab, open) {
   state.tab = tab; state.selected = null;
   state.sorts = tab === "markets" ? { list: { i: 5, dir: -1 } } : {};
-  $("tab-wallets").classList.toggle("on", tab === "wallets");
-  $("tab-markets").classList.toggle("on", tab === "markets");
+  for (const t of ["wallets", "markets", "paper"]) $("tab-" + t).classList.toggle("on", tab === t);
+  document.querySelector(".filters").hidden = tab === "paper";
   $("detail").innerHTML = `<div class="empty">Pick a row on the left.</div>`;
-  loadList().then(() => { if (open) (tab === "wallets" ? openWallet : openMarket)(open); });
+  loadList().then(() => {
+    if (tab === "paper") {
+      const names = state.rows.map((r) => r.name);
+      const pick = open && names.includes(open) ? open : names[0];
+      if (pick) openPaper(pick);
+    } else if (open) (tab === "wallets" ? openWallet : openMarket)(open);
+  });
 }
 
 async function init() {
@@ -353,12 +483,15 @@ async function init() {
     const [kind, id] = location.hash.slice(1).split("=");
     if (kind === "wallet" && id) switchTab("wallets", id);
     else if (kind === "market" && id) switchTab("markets", id);
+    else if (kind === "paper") switchTab("paper", id ? decodeURIComponent(id) : undefined);
+    else if (state.tab === "paper") switchTab("paper", state.selected);
     else await loadList();
   } catch (e) { showError(e); }
 }
 $("apply").onclick = () => { state.selected = null; $("detail").innerHTML = `<div class="empty">Pick a row on the left.</div>`; loadList(); };
 $("tab-wallets").onclick = () => switchTab("wallets");
 $("tab-markets").onclick = () => switchTab("markets");
+$("tab-paper").onclick = () => switchTab("paper");
 $("reload").onclick = async () => {
   $("status").textContent = "reloading… (about half a minute)";
   try { const r = await fetch("/api/reload", { method: "POST" }); if (!r.ok) throw new Error((await r.json()).error); await init(); }
