@@ -24,6 +24,7 @@
   header { display: flex; align-items: baseline; gap: 16px; padding: 12px 18px 4px; }
   header h1 { font-size: 15px; margin: 0; font-weight: 650; }
   header .status { color: var(--muted); font-size: 12px; }
+  .tagline { margin: 0 18px 2px; color: var(--muted); font-size: 12px; max-width: 900px; }
   header button { margin-left: auto; }
   .filters { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: end; padding: 8px 18px 12px;
              border-bottom: 1px solid var(--line); }
@@ -103,11 +104,14 @@
   .subtabs a { padding: 6px 12px; color: var(--muted); font-weight: 600; border-bottom: 2px solid transparent; margin-bottom: -1px; }
   .subtabs a.on { color: var(--ink); border-bottom-color: var(--accent); }
   .subtabs a:hover { text-decoration: none; color: var(--ink); }
-  .chart { position: relative; background: #ffffff; border: 1px solid #e4e3df; border-radius: 8px; padding: 8px 6px 2px; }
+  .chart { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 6px 2px; }
+  .chart .grid { stroke: var(--line); stroke-width: 1; } .chart .zero { stroke: var(--muted); stroke-width: 1; }
+  .chart .axis { fill: var(--muted); } .chart .dot { fill: #257de0; stroke: var(--panel); stroke-width: 2; }
+  .chart .guide { stroke: var(--muted); stroke-width: 1; } .chart .hot { fill: #257de0; stroke: var(--panel); stroke-width: 2; }
   .chart svg { display: block; width: 100%; font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-  .chart .tip { position: absolute; pointer-events: none; background: #ffffff; color: #191919; border: 1px solid #d9d9d9;
+  .chart .tip { position: absolute; pointer-events: none; background: var(--panel); color: var(--ink); border: 1px solid var(--line);
                 border-radius: 6px; padding: 5px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.12); white-space: nowrap; }
-  .chart .tip .d { color: #666666; font-size: 11px; }
+  .chart .tip .d { color: var(--muted); font-size: 11px; }
 </style>
 </head>
 <body>
@@ -116,6 +120,7 @@
   <span class="status" id="status">loading…</span>
   <button id="reload" title="Re-read the wallets, recording and paper stores">Reload data</button>
 </header>
+<p class="tagline">A research platform for Polymarket sports markets. It finds the most profitable wallets ("smart money"), turns their positions into copy-trading strategies, and tests those strategies with live paper trading, without real money. Browse the strategies, the wallets they follow, the markets those wallets trade on, and how each paper portfolio is doing.</p>
 <div class="filters">
   <label>Wallet set <select id="scorer"></select></label>
   <label>Stored set <select id="set" title="Sets stored by polymake-wallets score, newest first"></select></label>
@@ -562,7 +567,8 @@ async function listStrategies() {
     }
     const fig = (k, v, c) => `<div><div class="k">${k}</div><div class="v ${c || ""}">${v}</div></div>`;
     const cards = p.strategies.map((r) => `<div class="strat" data-k="${esc(r.name)}">
-        <div class="name" title="${esc(r.text)}">${esc(r.title)}</div>
+        <div class="name">${esc(r.title)}</div>
+        <div class="points">${Object.entries(r.points || {}).map(([k, xs]) => `<div><div class="k">${esc(k)}</div><ul>${xs.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`).join("")}</div>
         <div class="figs">
           ${fig("Wallets", setSize(r))}
           ${fig("Equity", usd(r.equity))}
@@ -601,7 +607,7 @@ async function openStrategy(name, sub) {
     const tabs = SUBTABS.map(([k, label]) => `<a href="${hashOf(name, k)}" class="${k === sub ? "on" : ""}">${label}</a>`).join("");
     el.innerHTML = `<div class="crumbs"><a href="#strategies">Strategies</a> › <b>${esc(s.title)}</b></div>
       <h2>${esc(s.title)}</h2>
-      <div class="about points" title="${esc(s.text)}">${Object.entries(s.points || {}).map(([k, xs]) => `<div><div class="k">${esc(k)}</div><ul>${xs.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`).join("")}</div>
+      <div class="about points">${Object.entries(s.points || {}).map(([k, xs]) => `<div><div class="k">${esc(k)}</div><ul>${xs.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`).join("")}</div>
       <div class="note" style="margin-top:4px">${esc(s.rule)} · ${esc(s.wallet_set)} · ${s.max_rank ? "top " + s.max_rank : "all"} · portfolio <span class="mono">${esc(s.name)}</span>
         · wallet set ${s.set_as_of ? "as of " + when(s.set_as_of) + " UTC" : '<span class="muted">not stored yet</span>'}</div>
       <div class="tiles">
@@ -621,14 +627,14 @@ async function openStrategy(name, sub) {
       body.innerHTML = `<div class="empty">Coming next: ${sub === "wallets" ? "the wallets this strategy follows, with their rank and copied trades" : "every smart-wallet order this strategy saw, and what happened to it"}.</div>`;
       return;
     }
-    body.innerHTML = `<h3>Cumulative realized P&L</h3><div id="schart"></div>
+    body.innerHTML = `<h3>Cumulative realized P&L by day</h3><div id="schart"></div>
       <h3>Open positions</h3><div id="spos"></div>
       <h3>Closed trades</h3><div id="strades"></div>
-      <div class="note">One point per close (an exit fill or a settlement). Realized = the closed trades' P&L plus the open positions'
+      <div class="note">One point per UTC day: the running total of realized P&L at the day's end (hover for that day's P&L and number of closes). Realized = the closed trades' P&L plus the open positions'
       partial exits. Marks as of ${when(all.marks_as_of)} UTC, as in polymake-paper status: the best bid of the book stored in the
       last 2 h, only if its newest event is at most 15 min old; otherwise the position is at cost. "If sold now" also takes off the
       taker fee to sell at the bid. ${(all.mark_notes || []).map(esc).join(" ")} Data as loaded; "Reload data" re-reads the stores.</div>`;
-    drawChart($("schart"), s.series);
+    drawChart($("schart"), s.daily);
     state.sorts.pos = null; state.sorts.trades = null;
     paperTable($("spos"), posCols, s.positions, "pos", "No open positions.");
     paperTable($("strades"), stratTradeCols, s.trades, "trades", "No closed trades yet.");
@@ -644,12 +650,13 @@ function niceStep(span) {
   const raw = span / 4, mag = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / mag;
   return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * mag;
 }
-function drawChart(el, series) {
-  if (!series.length) { el.innerHTML = `<div class="empty">No closed trades yet.</div>`; return; }
-  const pts = series.map((p) => ({ t: Date.parse(p.at), v: p.realized, at: p.at }));
-  const W = Math.max(320, el.clientWidth - 14), H = 240, L = 64, R = 16, T = 12, B = 28;
-  let t0 = Math.min(...pts.map((p) => p.t)), t1 = Math.max(...pts.map((p) => p.t));
-  if (t1 - t0 < 36e5) { t0 -= 18e5; t1 += 18e5; }
+function drawChart(el, daily) {
+  if (!daily.length) { el.innerHTML = `<div class="empty">No closed trades yet.</div>`; return; }
+  const DAY = 864e5;
+  const pts = daily.map((p) => ({ t: Date.parse(p.day + "T00:00:00Z"), v: p.cumulative, pnl: p.pnl, n: p.closes, day: p.day }));
+  const W = Math.max(320, el.clientWidth - 14), H = 240, L = 64, R = 24, T = 12, B = 28;
+  let t0 = pts[0].t, t1 = pts[pts.length - 1].t;
+  if (t1 - t0 < DAY) { t0 -= DAY / 2; t1 += DAY / 2; }
   let lo = Math.min(0, ...pts.map((p) => p.v)), hi = Math.max(0, ...pts.map((p) => p.v));
   if (hi - lo < 1) { lo -= 1; hi += 1; }
   const step = niceStep(hi - lo);
@@ -659,24 +666,19 @@ function drawChart(el, series) {
   const grid = [];
   for (let v = lo; v <= hi + step / 2; v += step) {
     const yy = y(v).toFixed(1), zero = Math.abs(v) < step / 1e6;
-    grid.push(`<line x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" stroke="${zero ? "#666666" : "#ececec"}" stroke-width="1"/>
-      <text x="${L - 8}" y="${yy}" dy="0.32em" text-anchor="end" fill="#666666">${esc(usd(zero ? 0 : v, true).replace(".00", ""))}</text>`);
+    grid.push(`<line x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" class="${zero ? "zero" : "grid"}"/>
+      <text x="${L - 8}" y="${yy}" dy="0.32em" text-anchor="end" class="axis">${esc(usd(zero ? 0 : v, true).replace(".00", ""))}</text>`);
   }
-  const days = (t1 - t0) >= 4 * 864e5;  // ticks a day or more apart
-  const fmt = (t) => { const d = new Date(t).toISOString(); return days ? d.slice(5, 10) : d.slice(5, 16).replace("T", " "); };
-  const xt = [];
-  for (let i = 0; i <= 4; i++) {
-    const t = t0 + (t1 - t0) * i / 4;
-    xt.push(`<text x="${x(t).toFixed(1)}" y="${H - 8}" text-anchor="${i === 0 ? "start" : i === 4 ? "end" : "middle"}" fill="#666666">${fmt(t)}</text>`);
-  }
-  let d = `M${x(pts[0].t).toFixed(1)},${y(0).toFixed(1)}`;
-  for (const p of pts) d += `H${x(p.t).toFixed(1)}V${y(p.v).toFixed(1)}`;
-  const dots = pts.length <= 80 ? pts.map((p) => `<circle cx="${x(p.t).toFixed(1)}" cy="${y(p.v).toFixed(1)}" r="2.5" fill="#257de0"/>`).join("") : "";
-  el.innerHTML = `<div class="chart"><svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="Cumulative realized P&L">
+  const every = Math.max(1, Math.ceil(pts.length / 8));  // at most ~8 date labels
+  const xt = pts.filter((_, i) => i % every === 0 || i === pts.length - 1)
+    .map((p) => `<text x="${x(p.t).toFixed(1)}" y="${H - 8}" text-anchor="middle" class="axis">${esc(p.day.slice(5))}</text>`);
+  const d = pts.map((p, i) => `${i ? "L" : "M"}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join("");
+  const dots = pts.map((p) => `<circle cx="${x(p.t).toFixed(1)}" cy="${y(p.v).toFixed(1)}" r="4" class="dot"/>`).join("");
+  el.innerHTML = `<div class="chart"><svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="Cumulative realized P&L by day">
       ${grid.join("")}${xt.join("")}
       <path d="${d}" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>${dots}
-      <line class="guide" y1="${T}" y2="${H - B}" stroke="#bbbbbb" stroke-width="1" visibility="hidden"/>
-      <circle class="hot" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2" visibility="hidden"/>
+      <line class="guide" y1="${T}" y2="${H - B}" visibility="hidden"/>
+      <circle class="hot" r="6" visibility="hidden"/>
       <rect x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent"/>
     </svg><div class="tip" hidden></div></div>`;
   const svg = el.querySelector("svg"), tip = el.querySelector(".tip"), guide = el.querySelector(".guide"), hot = el.querySelector(".hot");
@@ -687,7 +689,7 @@ function drawChart(el, series) {
     const px_ = x(best.t), py = y(best.v);
     guide.setAttribute("x1", px_); guide.setAttribute("x2", px_); guide.setAttribute("visibility", "visible");
     hot.setAttribute("cx", px_); hot.setAttribute("cy", py); hot.setAttribute("visibility", "visible");
-    tip.innerHTML = `<div class="d">${esc(best.at.slice(0, 16).replace("T", " "))} UTC</div>cumulative realized <b>${usd(best.v, true)}</b>`;
+    tip.innerHTML = `<div class="d">${esc(best.day)} (UTC) · ${best.n} closed</div>day <b class="${cls(best.pnl)}">${usd(best.pnl, true)}</b> · total <b>${usd(best.v, true)}</b>`;
     tip.hidden = false;
     const sx = box.width / W, left = px_ * sx + 6, top = py * (box.height / H) + 8;
     tip.style.left = Math.min(left + 12, box.width - tip.offsetWidth) + "px";
@@ -695,7 +697,7 @@ function drawChart(el, series) {
   };
   svg.onmouseleave = () => { tip.hidden = true; guide.setAttribute("visibility", "hidden"); hot.setAttribute("visibility", "hidden"); };
 }
-window.addEventListener("resize", () => { if (state.tab === "strategies" && $("schart") && state.strategy) drawChart($("schart"), state.strategy.series); });
+window.addEventListener("resize", () => { if (state.tab === "strategies" && $("schart") && state.strategy) drawChart($("schart"), state.strategy.daily); });
 window.addEventListener("hashchange", route);
 
 function switchTab(tab, open) {

@@ -10,12 +10,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
 
 from polymake.contracts.plugins import Description, PluginRef
 from polymake.events.wallet import SmartWalletSet
 from polymake.explorer.paper import Marks, PaperBook
 
-__all__ = ["StrategySpec", "strategy_detail", "strategy_rows"]
+__all__ = ["DayPoint", "StrategySpec", "daily_series", "strategy_detail", "strategy_rows"]
 
 Json = dict[str, object]
 _SUMMARY = (
@@ -136,6 +138,30 @@ def strategy_rows(
     return [_row(book, marks, newest, spec) for spec in strategies]
 
 
+@dataclass(frozen=True)
+class DayPoint:
+    day: date
+    pnl: Decimal
+    """Realized P&L closed that UTC day."""
+    cumulative: Decimal
+    closes: int
+
+
+def daily_series(series: Sequence[tuple[datetime, Decimal]]) -> list[DayPoint]:
+    """One point per UTC day with closes: that day's realized P&L and the running total."""
+    out: list[DayPoint] = []
+    before = Decimal(0)
+    for at, realized in series:
+        day = at.date()
+        if out and out[-1].day == day:
+            last = out[-1]
+            out[-1] = DayPoint(day, realized - before, realized, last.closes + 1)
+        else:
+            before = out[-1].cumulative if out else Decimal(0)
+            out.append(DayPoint(day, realized - before, realized, 1))
+    return out
+
+
 def strategy_detail(
     book: PaperBook,
     marks: Marks,
@@ -151,6 +177,15 @@ def strategy_detail(
         "series": [
             {"at": at.isoformat(), "realized": float(round(realized, 2))}
             for at, realized in book.realized_series(spec.name)
+        ],
+        "daily": [
+            {
+                "day": d.day.isoformat(),
+                "pnl": float(round(d.pnl, 2)),
+                "cumulative": float(round(d.cumulative, 2)),
+                "closes": d.closes,
+            }
+            for d in daily_series(book.realized_series(spec.name))
         ],
         "positions": detail["positions"],
         "trades": detail["trades"],

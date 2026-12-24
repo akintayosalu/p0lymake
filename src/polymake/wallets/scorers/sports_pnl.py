@@ -102,11 +102,12 @@ def _describe(ranked_by: str, ranking: str) -> Description:
         f"({MARKET_MAKER.text()}). Ranked by {ranking}."
     )
     points = (
-        f"{MIN_MARKETS}+ markets in {LOOKBACK.days} days across {len(LEAGUES)} leagues",
-        f"ROI at least {MIN_ROI:.0%}",
-        f"Profit without their best market at least ${MIN_ROBUST_PNL:,.0f}",
-        "No market makers",
-        f"Ranked by {ranked_by}",
+        f"At least {MIN_MARKETS} markets in the last {LOOKBACK.days} days across "
+        f"{leagues_text(LEAGUES)}",
+        f"ROI of at least {MIN_ROI:.0%}",
+        f"Profit minus their best market of at least ${MIN_ROBUST_PNL:,.0f}",
+        f"Not a market maker ({MARKET_MAKER.text()})",
+        f"Ranked by {ranking}",
     )
     return Description(
         short=f"profitable sports wallets, ranked by {ranked_by}", text=text, points=points

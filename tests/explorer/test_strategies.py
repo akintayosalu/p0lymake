@@ -122,3 +122,23 @@ def test_row_numbers_equal_the_portfolio_summary() -> None:
     assert summary is not None
     keys = ("equity", "realized", "unrealized", "open", "max_open", "closed", "won", "lost")
     assert {k: row[k] for k in keys} == {k: summary[k] for k in keys}
+
+
+def test_daily_series_groups_closes_by_utc_day() -> None:
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from polymake.explorer.strategies import daily_series
+
+    def at(day: int, hour: int) -> datetime:
+        return datetime(2026, 12, day, hour, tzinfo=UTC)
+
+    series = [
+        (at(23, 22), Decimal(10)),
+        (at(24, 3), Decimal(4)),
+        (at(24, 4), Decimal(25)),
+        (at(26, 1), Decimal(20)),
+    ]
+    days = [(d.day.day, d.pnl, d.cumulative, d.closes) for d in daily_series(series)]
+    assert days == [(23, 10, 10, 1), (24, 15, 25, 2), (26, -5, 20, 1)]
+    assert daily_series([]) == []

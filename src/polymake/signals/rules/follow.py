@@ -112,10 +112,12 @@ def _describe(version: str) -> Description:
         "repeats (this wallet and market already produced a signal)."
     )
     points = (
-        f"{_MARKET_TYPE.capitalize()} buys only",
+        f"A smart wallet's {_MARKET_TYPE} BUY",
         f"Seen at least {minutes} before kickoff",
-        f"Price {band}, size at least {notional}",
-        "Skips two-sided buys and repeats",
+        f"Average price {band}",
+        f"Size times price at least {notional}",
+        "Skips two-sided buys (the wallet already bought another outcome of that market)",
+        "Skips repeats (this wallet and market already produced a signal)",
     )
     return Description(short=f"Copy pre-kickoff buys ≥ {notional}", text=text, points=points)
 
