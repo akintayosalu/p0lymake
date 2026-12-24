@@ -272,6 +272,7 @@ def order(
     size: str = "100",
     seen: datetime = T0 - H,
     cid: str = "0xcond1",
+    slug: str = "epl-ars-che-2026-11-27",
 ) -> WalletTradeSeen:
     """A wallet's order, filled 2 min before we saw it."""
     fill = WalletTrade(
@@ -282,7 +283,7 @@ def order(
         price=D(price),
         size=D(size),
         at=seen - 2 * timedelta(minutes=1),
-        event_slug="epl-ars-che",
+        event_slug=slug,
         tx_hash=f"0x{n:064x}",
     )
     payload = WalletTradeSeenPayload(wallet=who, fills=(fill,), seen_at=seen)

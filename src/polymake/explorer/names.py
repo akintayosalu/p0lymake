@@ -5,14 +5,18 @@ A game slug is ``<league>-<a>-<b>-<yyyy-mm-dd>[-<suffix>]`` (the shape ``researc
 the recorded Gamma and Data API fixtures (plain game: team a, team b; ``-<a>``/``-<b>``/
 ``-draw``: Yes, No; ``total-``, ``first-half-total-``, ``corners-total-``: Over, Under;
 ``spread-home``: Home, Away; ``spread-away``: Away, Home); every other shape keeps
-``outcome N``. A stored title or outcome name, when there is
-one, wins over the slug. Plan: docs/plans/strategies-explorer.md (Wallets tab revisions).
+``outcome N``. Only slugs led by one of our leagues are read as games: any other prefix
+(esports, politics...) shows its words plainly, with the date, and ``outcome N`` sides. A
+stored title or outcome name, when there is one, wins over the slug.
+Plan: docs/plans/strategies-explorer.md (Wallets tab revisions).
 """
 
 from __future__ import annotations
 
 import re
 from datetime import date
+
+from polymake.events.leagues import DEFAULT_LEAGUE_CODES
 
 __all__ = ["market_title", "side_name"]
 
@@ -22,6 +26,7 @@ _GAME = re.compile(
 )
 _POINT = re.compile(r"(\d+)pt(\d+)")
 _TOTALS = ("total-", "first-half-total-", "corners-total-")
+_OURS = frozenset(DEFAULT_LEAGUE_CODES)
 
 
 def _words(text: str) -> str:
@@ -45,9 +50,12 @@ def market_title(slug: str | None, event_slug: str, stored: str | None = None) -
     m = _GAME.match(raw)
     if m is None:
         return _words(raw)
+    rest = m["rest"] if slug else None
+    if m["league"] not in _OURS:
+        plain = f"{_words(raw[: m.start('day') - 1])} · {_day(m['day'])}"
+        return plain if rest is None else f"{plain} · {_words(rest)}"
     a, b = m["a"].upper(), m["b"].upper()
     head = f"{m['league'].upper()} · {a} vs {b} · {_day(m['day'])}"
-    rest = m["rest"] if slug else None
     if rest is None:
         return head
     if rest in (m["a"], m["b"]):
@@ -60,7 +68,7 @@ def side_name(slug: str | None, index: int, stored: str | None = None) -> str:
     if stored:
         return stored
     m = None if slug is None else _GAME.match(slug)
-    if m is None or index not in (0, 1):
+    if m is None or m["league"] not in _OURS or index not in (0, 1):
         return f"outcome {index}"
     rest = m["rest"]
     if rest is None:

@@ -12,8 +12,11 @@ portfolio already claimed the token (an entry intent not blocked or rejected sin
 know is ``before_discovery`` if the market was discovered later, else ``not_followed_market``.
 Skip reasons come from this checkout's rule code: a rule change that keeps every signal and
 no-signal decision the same cannot show up as a mismatch. A row is named from the paper
-store's market, else the injected lookup (the explorer's catalog), else the order's own fills
-(Data API title and outcome, else the event slug and ``outcome N``).
+store's market, else the injected lookup (stored or Gamma names), else the order's own fills
+(Data API title and outcome, else the event slug and ``outcome N``). Rows default to orders on
+our leagues' markets: one the paper run discovered (discovery lists only its leagues), else
+one whose event slug's league (the injected ``league_of``) is ours; an undeterminable league
+is "other". Counts and the funnel always cover every market.
 
 ``apply`` takes events in write order and may be called again with only the newer ones. Not
 thread-safe: call ``observe``, ``apply`` and ``view`` under one lock.
@@ -23,7 +26,7 @@ Plan: docs/plans/strategies-explorer.md (G2, G3).
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -31,6 +34,7 @@ from itertools import pairwise
 from uuid import UUID
 
 from polymake.events.base import EventBase
+from polymake.events.leagues import DEFAULT_LEAGUE_CODES
 from polymake.events.market import MarketDiscovered, MarketInfo
 from polymake.events.order import OrderFilled, OrderIntent, OrderRejected
 from polymake.events.risk import RiskDecision, RiskDecisionPayload
@@ -105,6 +109,8 @@ class _Order:
     size: Decimal
     at: datetime
     seen_at: datetime
+    league: str | None
+    """From the fill's event slug."""
     title: str
     """Readable from the order's fills, for a market named nowhere else."""
     outcome_name: str
@@ -148,10 +154,16 @@ class SignalLog:
         *,
         default_portfolio: str,
         not_followed: str = "not a market the paper run follows",
+        leagues: Collection[str] = DEFAULT_LEAGUE_CODES,
+        league_of: Callable[[str], str | None] = lambda _: None,
     ) -> None:
         """``default_portfolio``: the strategy's portfolio for a signal without a following;
-        ``not_followed``: why an order's market was never discovered, in plain English."""
+        ``not_followed``: why an order's market was never discovered, in plain English;
+        ``leagues``: ours, the paper run's discovery leagues; ``league_of``: an event slug's
+        league, ``None`` when it can't be told."""
         self._followed = tuple(followed)
+        self._leagues = frozenset(leagues)
+        self._league_of = league_of
         self._slot = {f.name: i for i, f in enumerate(self._followed)}
         if len(self._slot) != len(self._followed):
             raise ValueError("duplicate following name")
@@ -236,6 +248,7 @@ class SignalLog:
                 p.size,
                 p.at,
                 p.seen_at,
+                self._league_of(f.event_slug),
                 market_title(None, f.event_slug, f.title),
                 side_name(None, f.outcome_index, f.outcome),
                 tuple(found),
@@ -243,6 +256,12 @@ class SignalLog:
         )
 
     # --- view ------------------------------------------------------------------------------
+
+    def _ours(self, o: _Order) -> bool:
+        info = self._markets.get(o.condition_id)
+        if info is not None:
+            return info.league is None or info.league in self._leagues
+        return o.league in self._leagues
 
     def _outcome(self, disp: _Disp, condition_id: str) -> tuple[str, UUID | None]:
         """The row's outcome and, once one exists, its entry intent's id."""
@@ -345,13 +364,16 @@ class SignalLog:
         end: datetime | None = None,
         limit: int = 500,
         everyone: bool = False,
+        all_markets: bool = False,
         names: Names | None = None,
+        show: Callable[[list[str]], None] | None = None,
     ) -> Json | None:
         """The following's orders, newest first; ``None`` for an unknown following.
 
         Without ``everyone`` only orders by wallets in its active set (rank-filtered ones
         too). ``wallet``, ``start`` and ``end`` (on the seen time) narrow the counts and rows;
-        ``outcome`` and ``limit`` only the rows.
+        ``outcome``, ``limit`` and, without ``all_markets``, our leagues only the rows.
+        ``show`` gets the condition ids of the rows' markets the paper store does not name.
         """
         slot = self._slot.get(name)
         if slot is None:
@@ -371,11 +393,20 @@ class SignalLog:
         counts = Counter(r[1] for r in scoped)
         stages = Counter(_stage(k) for k in counts.elements())
         mismatches, flagged = self._mismatches(slot, name)
-        chosen = [r for r in scoped if not outcome or r[1] == outcome]
+        mine = [self._ours(r[0]) for r in scoped]
+        listed = [r for r, m in zip(scoped, mine, strict=True) if all_markets or m]
+        chosen = [r for r in listed if not outcome or r[1] == outcome]
+        shown = chosen[:limit]
+        if show is not None:
+            unnamed = {o.condition_id for o, _, _ in shown if o.condition_id not in self._markets}
+            show(sorted(unnamed))
         return {
             "name": name,
             "orders": "all" if everyone else "set",
+            "markets": "all" if all_markets else "ours",
+            "leagues": sorted(self._leagues),
             "total": len(scoped),
+            "other_markets": mine.count(False),
             "matched": len(chosen),
             "counts": [
                 {"outcome": k, "n": n, "label": self._label(slot, k), "stage": _stage(k)}
@@ -387,10 +418,7 @@ class SignalLog:
             ],
             "mismatches": mismatches,
             "gaps": self._gaps(),
-            "rows": [
-                self._row(o, slot, k, entry, result, flagged, names)
-                for o, k, entry in chosen[:limit]
-            ],
+            "rows": [self._row(o, slot, k, entry, result, flagged, names) for o, k, entry in shown],
         }
 
     def _row(

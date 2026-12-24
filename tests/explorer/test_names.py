@@ -8,6 +8,7 @@ from polymake.explorer.names import market_title, side_name
 
 GAME = "nba-lal-bos-2026-12-20"
 HEAD = "NBA · LAL vs BOS · 20 Dec"
+DOTA = "dota2-legion1-yes-2026-12-24"
 
 
 @pytest.mark.parametrize(
@@ -56,6 +57,10 @@ HEAD = "NBA · LAL vs BOS · 20 Dec"
         ),
         # only the game is known (trades carry no market slug)
         (None, GAME, HEAD, ("outcome 0", "outcome 1")),
+        # a prefix outside our leagues (esports here) is not read as a game
+        (DOTA, DOTA, "Dota2 legion1 yes · 24 Dec", ("outcome 0", "outcome 1")),
+        (f"{DOTA}-game1", DOTA, "Dota2 legion1 yes · 24 Dec · Game1", ("outcome 0", "outcome 1")),
+        (None, DOTA, "Dota2 legion1 yes · 24 Dec", ("outcome 0", "outcome 1")),
         (
             "will-x-win-the-cup",
             "will-x-win-the-cup",
