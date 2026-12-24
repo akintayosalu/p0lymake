@@ -66,13 +66,14 @@ flowchart TB
 Components never call each other. They exchange typed, immutable events (pydantic models with
 an id, a UTC timestamp and the id of the event that caused them), in two layers:
 
-- **The in-process bus carries the live feeds.** The WebSocket, discovery and wallet pollers run
-  as separate asyncio tasks and publish to `InProcessBus`. Each subscriber gets its own bounded
+- **The in-process bus carries the live feeds.** The order-book WebSocket and market discovery
+  run as separate asyncio tasks and publish to `InProcessBus`. Each subscriber gets its own bounded
   queue and pulls from it at its own pace; the bus never runs subscriber code. When a queue is
   full the publisher waits (or, if the subscriber opted in, the oldest event is dropped and
   counted), and a stalled publish logs a warning instead of failing silently. One publish lock
   gives every subscriber the same order.
-- **A single dispatcher drives the trading components.** Each event goes to every component that
+- **A single dispatcher drives the trading components.** Bus events, smart-wallet orders from
+  the wallet poller and clock ticks join one queue. Each event goes to every component that
   declares it `accepts` that type, and whatever events they return are queued and dispatched in
   turn: a trade becomes a signal, an order intent, a risk decision and a fill, all in causal
   order. A component may never emit an event timestamped before its cause. Each event and
