@@ -1,4 +1,4 @@
-"""The explorer's paper routes over a real (temporary) paper store, read-only."""
+"""The explorer's routes over real (temporary) wallets and paper stores, read-only."""
 
 from __future__ import annotations
 
@@ -6,14 +6,24 @@ import asyncio
 import hashlib
 from collections.abc import Sequence
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
+from polymake.contracts.plugins import PluginRef
 from polymake.events.base import EventBase
 from polymake.events.feed import FeedReason, FeedStatus, FeedStatusKind, FeedStatusPayload
-from polymake.events.primitives import Component
+from polymake.events.primitives import Component, Side
+from polymake.events.wallet import (
+    SmartWalletSet,
+    SmartWalletSetPayload,
+    WalletScore,
+    WalletTrade,
+    WalletTradesFetched,
+    WalletTradesPayload,
+)
 from polymake.explorer_cli import App, BadRequest
 from polymake.paper_config import PaperConfig
 from polymake.store.sqlite import SqliteEventStore
@@ -212,3 +222,122 @@ def test_strategies_without_a_paper_store(tmp_path: Path) -> None:
     with pytest.raises(BadRequest, match="no paper store"):
         app.handle("/api/strategy/f1", {})
     assert app.handle("/api/wallets", {}) == []
+
+
+# --- wallet sets come from the wallets store, as stored -------------------------------------
+
+W1, W2, W3, W4 = ("0x" + c * 40 for c in "1234")
+PNL1, PNL2 = (PluginRef(kind="wallet_scorer", definition_id="sports_pnl", version=v) for v in "12")
+
+
+def stored_set(as_of: datetime, *wallets: str) -> SmartWalletSet:
+    scores = tuple(
+        WalletScore(wallet=w, score=Decimal(10 - i), n_markets=30, capped=False)
+        for i, w in enumerate(wallets)
+    )
+    payload = SmartWalletSetPayload(
+        definition_id="sports_pnl", version="1", as_of=as_of, candidates=9, wallets=scores
+    )
+    return SmartWalletSet(ts=as_of, source=Component.WALLETS, payload=payload)
+
+
+def trades_of(wallet: str, *, capped: bool = False) -> WalletTradesFetched:
+    trade = WalletTrade(
+        token_id="tokA",
+        condition_id="0xcond1",
+        outcome_index=0,
+        side=Side.BUY,
+        price=Decimal("0.40"),
+        size=Decimal(100),
+        at=NOW - H,
+        event_slug="epl-ars-che",
+        tx_hash="0x" + wallet[-4:],
+    )
+    payload = WalletTradesPayload(wallet=wallet, since=None, capped=capped, trades=(trade,))
+    return WalletTradesFetched(ts=NOW, source=Component.WALLETS, payload=payload)
+
+
+OLD = stored_set(T0 - 48 * H, W3, W1)
+NEW = stored_set(T0 - 24 * H, W1, W2)
+
+
+def _wallets_app(tmp: Path) -> App:
+    """Wallets W1..W4 with one trade each (W4 capped); two stored sports_pnl@1 sets, no @2."""
+    events = [*(trades_of(w) for w in (W1, W2, W3)), trades_of(W4, capped=True), NEW, OLD]
+    asyncio.run(_write(tmp / "wallets.sqlite", events))
+    cfg = WalletsConfig(store_path=tmp / "wallets.sqlite", scorers=(PNL1, PNL2))
+    app = App(cfg, FixedClock(NOW))
+    app.load()
+    return app
+
+
+def test_stored_sets_listed_newest_first(tmp_path: Path) -> None:
+    meta = cast(dict[str, Any], _wallets_app(tmp_path).handle("/api/meta", {}))
+    assert meta["scorers"] == ["sports_pnl@1", "sports_pnl@2"]
+    assert [(s["id"], s["as_of"], s["wallets"]) for s in meta["sets"]["sports_pnl@1"]] == [
+        (str(NEW.event_id), NEW.payload.as_of.isoformat(), 2),
+        (str(OLD.event_id), OLD.payload.as_of.isoformat(), 2),
+    ]
+    assert meta["sets"]["sports_pnl@2"] == []
+
+
+@pytest.mark.parametrize(
+    ("q", "expected"),
+    [
+        # the newest stored set as stored: an empty history would score no wallet at all
+        ({}, [(W1, 1), (W2, 2)]),
+        ({"set": str(NEW.event_id)}, [(W1, 1), (W2, 2)]),
+        ({"set": str(OLD.event_id), "rank_from": "2"}, [(W1, 2)]),
+        ({"scorer": "sports_pnl@2"}, []),
+        (
+            {"scorer": "sports_pnl@2", "scope": "all"},
+            [(W1, None), (W2, None), (W3, None), (W4, None)],
+        ),
+        ({"set": str(OLD.event_id), "scope": "all"}, [(W3, 1), (W1, 2), (W2, None), (W4, None)]),
+    ],
+)
+def test_wallets_and_markets_use_the_selected_stored_set(
+    tmp_path: Path, q: dict[str, str], expected: list[tuple[str, int | None]]
+) -> None:
+    app = _wallets_app(tmp_path)
+    rows = cast(list[dict[str, Any]], app.handle("/api/wallets", q))
+    assert [(r["wallet"], r["rank"]) for r in rows] == expected
+    markets = cast(list[dict[str, Any]], app.handle("/api/markets", q))
+    assert [m["wallets"] for m in markets] == ([len(expected)] if expected else [])
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        {"set": "not-a-stored-set"},
+        {"scorer": "sports_pnl@2", "set": str(NEW.event_id)},  # a set of another scorer
+        {"scorer": "nope@1"},
+    ],
+)
+def test_unknown_set_or_scorer_is_a_bad_request(tmp_path: Path, q: dict[str, str]) -> None:
+    with pytest.raises(BadRequest):
+        _wallets_app(tmp_path).handle("/api/wallets", q)
+
+
+@pytest.mark.parametrize(
+    ("wallet", "q", "rank", "capped"),
+    [
+        (W1, {}, 1, False),
+        (W1, {"set": str(OLD.event_id)}, 2, False),
+        (W2, {"set": str(OLD.event_id)}, None, False),
+        (W4, {}, None, True),
+    ],
+)
+def test_wallet_detail_ranks_in_the_selected_sets(
+    tmp_path: Path, wallet: str, q: dict[str, str], rank: int | None, capped: bool
+) -> None:
+    app = _wallets_app(tmp_path)
+    detail = cast(dict[str, Any], app.handle("/api/wallet", {"wallet": wallet, **q}))
+    chosen = OLD if q else NEW
+    assert detail["ranks"] == {
+        "sports_pnl@1": {"rank": rank, "as_of": chosen.payload.as_of.isoformat()},
+        "sports_pnl@2": {"rank": None, "as_of": None},
+    }
+    assert detail["capped"] is capped
+    row = cast(list[dict[str, Any]], app.handle("/api/wallets", {"scope": "all"}))
+    assert {r["wallet"]: r["capped"] for r in row}[wallet] is capped

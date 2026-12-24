@@ -60,6 +60,8 @@
   .chip { display: inline-block; padding: 0 7px; border-radius: 10px; background: var(--chip); font-size: 11px; }
   .chip.won { background: color-mix(in srgb, var(--won) 16%, transparent); }
   .chip.lost { background: color-mix(in srgb, var(--lost) 16%, transparent); }
+  .chip.capped { background: color-mix(in srgb, #e08a2c 22%, transparent); cursor: help; }
+  .lede { color: var(--muted); font-size: 12px; padding: 8px 10px 0; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
   a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: underline; }
   h2 { font-size: 15px; margin: 0 0 4px; } h3 { font-size: 12px; margin: 18px 0 6px; color: var(--muted);
@@ -111,7 +113,7 @@
 </header>
 <div class="filters">
   <label>Wallet set <select id="scorer"></select></label>
-  <label>Scored as of <input type="date" id="as_of"></label>
+  <label>Stored set <select id="set" title="Sets stored by polymake-wallets score, newest first"></select></label>
   <label>Ranks <span class="pair"><input type="number" id="rank_from" min="1" value="1">–<input type="number" id="rank_to" min="1" value="50"></span></label>
   <label>Include <select id="scope"><option value="set">ranked wallets only</option><option value="all">ranked + every other stored wallet</option></select></label>
   <label>Trades from <input type="date" id="start"></label>
@@ -155,10 +157,30 @@ function toKick(m) {
   return r <= 0 ? `${r === 0 ? "−0" : "−" + Math.abs(r)}m` : `+${r}m <span class="muted">in-play</span>`;
 }
 const chip = (r) => `<span class="chip ${esc(r)}">${esc(r)}</span>`;
+const CAPPED = "The wallets fetch hit its page cap for this wallet: its stored trade history may be incomplete (older trades missing), so bets, staked and P&L here can be understated.";
+const cappedBadge = (capped) => capped ? ` <span class="chip capped" title="${esc(CAPPED)}">capped</span>` : "";
+const SOURCES = { recording: "result from the recording",
+  polymarket: "result from the stored Polymarket positions of every wallet on this market: a price of exactly 1 (won) or 0 (lost), with no position contradicting it" };
+const PENDING = "pending: no recorded result, and the stored positions show none, disagree, or show 0.5 (a void is only taken from the recording)";
+const PARTIAL = "partial history: it sold more shares than it bought in the stored trades, so its P&L is not computed";
+const betResult = (b) => `<span class="chip ${esc(b.result)}" title="${esc(SOURCES[b.result_source] || PENDING)}">${esc(b.result)}</span>`
+  + (b.partial ? ` <span class="chip capped" title="${esc(PARTIAL)}">partial history</span>` : "");
+const setsOf = (scorer) => (state.meta && state.meta.sets[scorer]) || [];
+function fillSets() {
+  const sets = setsOf($("scorer").value);
+  $("set").innerHTML = sets.length
+    ? sets.map((s, i) => `<option value="${i ? esc(s.id) : ""}" title="stored ${esc(s.ts.slice(0, 16).replace("T", " "))} UTC">${i ? "previous" : "current"} · as of ${esc(when(s.as_of))} UTC · ${s.wallets} wallets</option>`).join("")
+    : `<option value="">no stored set</option>`;
+  $("set").disabled = !sets.length;
+}
+function noSetNote() {
+  const scorer = $("scorer").value;
+  return setsOf(scorer).length ? "" : `<div class="lede">No stored ${esc(scorer)} set in the wallets store (run polymake-wallets score); only "every other stored wallet" can list wallets.</div>`;
+}
 
 function params(extra) {
   const p = new URLSearchParams();
-  for (const id of ["scorer", "as_of", "rank_from", "rank_to", "scope", "start", "end"]) if ($(id).value) p.set(id, $(id).value);
+  for (const id of ["scorer", "set", "rank_from", "rank_to", "scope", "start", "end"]) if ($(id).value) p.set(id, $(id).value);
   for (const [k, v] of Object.entries(extra || {})) if (v !== undefined && v !== "") p.set(k, v);
   return p.toString();
 }
@@ -208,7 +230,7 @@ function wire(el, cols, rerender, onPick, sk = "list") {
 // --- wallets ------------------------------------------------------------------------------
 const walletCols = [
   { h: "Rank", num: true, f: (r) => r.rank ?? "–", v: (r) => r.rank },
-  { h: "Wallet", f: (r) => `<span class="mono">${short(r.wallet)}</span>`, v: (r) => r.wallet },
+  { h: "Wallet", f: (r) => `<span class="mono">${esc(short(r.wallet))}</span>${cappedBadge(r.capped)}`, v: (r) => r.wallet },
   { h: "Bets", num: true, f: (r) => r.bets, v: (r) => r.bets },
   { h: "Markets", num: true, f: (r) => r.markets, v: (r) => r.markets },
   { h: "Staked", num: true, f: (r) => money(r.cost), v: (r) => r.cost },
@@ -216,10 +238,11 @@ const walletCols = [
   { h: "W–L", num: true, f: (r) => r.resolved ? `${r.won}–${r.lost}` : "–", v: (r) => r.resolved ? r.won / r.resolved : null },
   { h: "P&L (resolved)", num: true, f: (r) => r.resolved ? money(r.pnl, true) : "–", cls: (r) => r.resolved ? cls(r.pnl) : "muted", v: (r) => r.resolved ? r.pnl : null },
   { h: "Return", num: true, f: (r) => pct(r.return), cls: (r) => cls(r.return), v: (r) => r.return },
+  { h: "Polymarket P&L", num: true, f: (r) => money(r.pm_pnl, true), cls: (r) => cls(r.pm_pnl), v: (r) => r.pm_pnl },
 ];
 const marketCols = [
   { h: "Kickoff / first bet", f: (r) => when(r.kickoff_at || r.first_at), v: (r) => r.kickoff_at || r.first_at },
-  { h: "Market", cls: () => "title", f: (r) => `${esc(r.title)}${r.recorded ? "" : ' <span class="muted">·not recorded</span>'}`, v: (r) => r.title },
+  { h: "Market", cls: () => "title", f: (r) => `<span title="${esc(r.slug || r.title)}">${esc(r.title)}</span>${r.recorded ? "" : ' <span class="muted">·not recorded</span>'}`, v: (r) => r.title },
   { h: "League", f: (r) => esc(r.league), v: (r) => r.league },
   { h: "Result", f: (r) => r.result === "pending" ? chip("pending") : esc(r.result), v: (r) => r.result },
   { h: "Wallets", num: true, f: (r) => r.wallets, v: (r) => r.wallets },
@@ -238,7 +261,7 @@ function renderList() {
   if (state.tab === "paper") { renderPaperList(); return; }
   if (state.tab === "wallets") {
     const rows = sortRows(walletCols, state.rows);
-    el.innerHTML = `<div class="subbar"><span class="count">${rows.length} wallets · P&L is to the result, on resolved recorded markets</span></div>`
+    el.innerHTML = noSetNote() + `<div class="subbar"><span class="count">${rows.length} wallets · P&L is ours, to the result, on settled bets · Polymarket P&L is the Data API's, per position</span></div>`
       + table(walletCols, rows, { key: (r) => r.wallet, selected: state.selected });
     wire(el, walletCols, renderList, (k) => openWallet(k));
   } else {
@@ -247,7 +270,7 @@ function renderList() {
     const rows = sortRows(marketCols, state.rows.filter((r) =>
       (!f.q || (r.title + " " + r.event_slug).toLowerCase().includes(f.q.toLowerCase())) &&
       (!f.league || r.league === f.league) && (!f.recorded || r.recorded)));
-    el.innerHTML = `<div class="subbar">
+    el.innerHTML = `<div class="lede">Markets the tracked wallets bet on in the selected range. Each row is one market (a single question, e.g. who wins a game) with how many wallets and dollars went on each side, and the result once settled.</div>` + noSetNote() + `<div class="subbar">
         <input id="mq" placeholder="search markets" value="${esc(f.q)}">
         <select id="ml"><option value="">all leagues</option>${leagues.map((l) => `<option ${l === f.league ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
         <label><input type="checkbox" id="mr" ${f.recorded ? "checked" : ""}> recorded moneylines only</label>
@@ -265,7 +288,7 @@ function renderListKeepFocus(id) {
 
 async function loadList() {
   showError(null);
-  $("list").innerHTML = `<div class="empty">loading… (a wallet set is scored the first time you ask for it)</div>`;
+  $("list").innerHTML = `<div class="empty">loading…</div>`;
   try {
     if (state.tab === "paper") {
       state.paper = await api("/api/paper");
@@ -286,17 +309,17 @@ const betCols = (withWallet) => [
     { h: "Rank", num: true, f: (b) => b.rank ?? "–", v: (b) => b.rank },
     { h: "Wallet", f: (b) => `<a href="#" data-wallet="${esc(b.wallet)}" class="mono">${short(b.wallet)}</a>`, v: (b) => b.wallet },
   ] : [
-    { h: "First fill", f: (b) => when(b.first_at), v: (b) => b.first_at },
-    { h: "Market", cls: () => "title", f: (b) => `<a href="#" data-market="${esc(b.condition_id)}">${esc(b.title)}</a>`, v: (b) => b.title },
+    { h: "First buy", f: (b) => when(b.first_at), v: (b) => b.first_at },
+    { h: "Market", cls: () => "title", f: (b) => `<a href="#" data-market="${esc(b.condition_id)}" title="${esc(b.slug || b.title)}">${esc(b.title)}</a>`, v: (b) => b.title },
   ]),
   { h: "Outcome", f: (b) => esc(b.outcome), v: (b) => b.outcome },
   { h: "To kickoff", num: true, f: (b) => toKick(b.mins_to_kickoff), v: (b) => b.mins_to_kickoff },
   { h: "Staked", num: true, f: (b) => money(b.cost), v: (b) => b.cost },
   { h: "Avg buy", num: true, f: (b) => px(b.avg_buy), v: (b) => b.avg_buy },
   { h: "Sold", num: true, f: (b) => b.proceeds ? `${money(b.proceeds)} @ ${px(b.avg_sell)}` : "–", v: (b) => b.proceeds },
-  { h: "Result", f: (b) => chip(b.result), v: (b) => b.result },
-  { h: "P&L", num: true, f: (b) => money(b.pnl, true), cls: (b) => cls(b.pnl), v: (b) => b.pnl },
-  { h: "Position P&L (API)", num: true, f: (b) => b.position ? money(b.position.pnl, true) : "–", cls: (b) => b.position ? cls(b.position.pnl) : "muted", v: (b) => b.position ? b.position.pnl : null },
+  { h: "Result", f: (b) => betResult(b), v: (b) => b.result },
+  { h: "P&L", num: true, f: (b) => b.partial ? `<span class="muted" title="${esc(PARTIAL)}">n/a</span>` : money(b.pnl, true), cls: (b) => cls(b.pnl), v: (b) => b.pnl },
+  { h: "Polymarket P&L", num: true, f: (b) => b.pm_pnl === null ? "" : money(b.pm_pnl, true), cls: (b) => cls(b.pm_pnl), v: (b) => b.pm_pnl },
   { h: "Fills", num: true, f: (b) => `${b.n_fills} ▸`, v: (b) => b.n_fills },
 ];
 
@@ -321,23 +344,28 @@ async function openWallet(wallet) {
   try {
     const w = await api("/api/wallet", { wallet });
     const s = w.summary;
-    const ranks = Object.entries(w.ranks).map(([k, v]) => `${esc(k)} <b>${v ? "#" + v : "–"}</b>`).join(" · ");
-    d.innerHTML = `<h2 class="mono">${esc(w.wallet)}</h2>
-      <div class="muted">${ranks} · <a href="https://polymarket.com/profile/${esc(w.wallet)}" target="_blank" rel="noopener">Polymarket profile ↗</a></div>
+    const ranks = Object.entries(w.ranks).map(([k, v]) => `<span title="${v.as_of ? "stored set as of " + esc(when(v.as_of)) + " UTC" : "no stored set"}">${esc(k)} <b>${v.rank ? "#" + v.rank : "—"}</b></span>`).join(" · ");
+    d.innerHTML = `<h2><span class="mono">${esc(w.wallet)}</span>${cappedBadge(w.capped)}
+        <a href="https://polymarket.com/profile/${encodeURIComponent(w.wallet)}" target="_blank" rel="noopener noreferrer" style="font-size:12px;font-weight:400">Polymarket profile ↗</a></h2>
+      <div class="muted">In wallet sets: ${ranks}</div>
       <div class="tiles">
         <div class="tile"><div class="k">Bets</div><div class="v">${s.bets}</div></div>
         <div class="tile"><div class="k">Won–lost</div><div class="v">${s.won}–${s.lost}</div></div>
         <div class="tile"><div class="k">Staked</div><div class="v">${money(s.cost)}</div></div>
         <div class="tile"><div class="k">P&L (resolved)</div><div class="v ${cls(s.pnl)}">${money(s.pnl, true)}</div></div>
         <div class="tile"><div class="k">Return</div><div class="v ${cls(s.return)}">${pct(s.return)}</div></div>
+        <div class="tile" title="Sum of the Data API's total P&L on this wallet's positions for these bets (all-time per position)"><div class="k">Polymarket P&L</div><div class="v ${cls(s.pm_pnl)}">${money(s.pm_pnl, true)}</div></div>
       </div>
       <div class="subbar" style="position:static;padding:8px 0;border:none">
         <label><input type="checkbox" id="wrec"> recorded moneylines only</label>
         <select id="wlg"><option value="">all leagues</option>${[...new Set(w.bets.map((b) => b.league))].sort().map((l) => `<option>${esc(l)}</option>`).join("")}</select>
       </div>
       <div id="wbets"></div>
-      <div class="note">One bet = this wallet's fills on one outcome in the trade window. P&L is to the recording's result; markets
-      not in the recording show "pending" and only the Data API's all-time position P&L. Click a bet for its fills, a market to see who else bet on it.</div>`;
+      <div class="note">One bet = this wallet's fills on one outcome from its first buy on; it is in the trade window when that buy is.
+      P&L is ours, to the result: the recording's, else the stored Polymarket positions of every wallet on the market when they agree
+      (exactly 1 won, 0 lost; any disagreement or 0.5 stays pending). A bet that sold more than it bought shows "partial history" and no P&L.
+      Polymarket P&L is the Data API's total P&L on the position (blank with no stored position). Click a bet for its fills, a market to see
+      who else bet on it.</div>`;
     const draw = () => {
       const rec = $("wrec").checked, lg = $("wlg").value;
       betTable($("wbets"), w.bets.filter((b) => (!rec || b.recorded) && (!lg || b.league === lg)), false);
@@ -359,9 +387,9 @@ async function openMarket(cid) {
       return `<div class="tile"><div class="k"><span style="color:${PALETTE[i % PALETTE.length]}">■</span> ${esc(o.name)} ${o.won ? '<span class="won">· won</span>' : ""}</div>
               <div class="v">${money(cost)}</div><div class="k">${new Set(on.map((b) => b.wallet)).size} wallet(s)</div></div>`;
     }).join("");
-    d.innerHTML = `<h2>${esc(m.title)}</h2>
+    d.innerHTML = `<h2 title="${esc(m.slug || m.title)}">${esc(m.title)}</h2>
       <div class="muted">${esc(m.league)} · ${m.market_type ? esc(m.market_type) + " · " : ""}kickoff ${when(m.kickoff_at)} UTC
-        ${m.recorded ? "" : "· not in the recording (no kickoff or result)"} · <a href="https://polymarket.com/event/${esc(m.event_slug)}" target="_blank" rel="noopener">Polymarket ↗</a></div>
+        ${m.recorded ? "" : `· not in the recording (named from slug <span class="mono">${esc(m.slug)}</span>; no kickoff)`} · <a href="https://polymarket.com/event/${esc(m.event_slug)}" target="_blank" rel="noopener">Polymarket ↗</a></div>
       <div class="tiles">${per}</div>
       <h3>Bets by the selected wallets</h3>
       <div id="mbets"></div>`;
@@ -684,7 +712,7 @@ async function init() {
     const m = await (await fetch("/api/meta")).json();
     state.meta = m;
     $("scorer").innerHTML = m.scorers.map((s) => `<option>${esc(s)}</option>`).join("");
-    $("as_of").value = m.today; $("as_of").max = m.today;
+    fillSets();
     const end = m.trades_to || m.today;
     const start = new Date(Date.parse(end) - 7 * 864e5).toISOString().slice(0, 10);
     $("start").value = m.trades_from && m.trades_from > start ? m.trades_from : start;
@@ -704,6 +732,7 @@ async function init() {
     else await loadList();
   } catch (e) { showError(e); }
 }
+$("scorer").onchange = fillSets;
 $("apply").onclick = () => { state.selected = null; $("detail").innerHTML = `<div class="empty">Pick a row on the left.</div>`; loadList(); };
 $("tab-strategies").onclick = () => go("#strategies");
 $("tab-wallets").onclick = () => switchTab("wallets");

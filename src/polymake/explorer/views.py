@@ -1,23 +1,29 @@
 """Read-only views over wallet trades and markets, for the explorer UI.
 
 Pure: built from shared event types; ``polymake.explorer_cli`` loads the stores and serves
-these as JSON. A bet is one wallet's fills on one token in the chosen trade window. Results
-come only from the recording's resolutions; other markets show the wallet's Data API
-position P&L (all-time on that token) instead. Plan: docs/plans/explorer.md.
+these as JSON. A bet is one wallet's fills on one token from its first buy on; it belongs to
+the trade window holding that buy. A result is the recording's, else one verdict per market
+from every wallet's latest stored positions: ``current_price`` exactly 1 is a vote for won and
+exactly 0 for lost, from any run (a CLOSED row may hold a frozen pre-result price, so any
+conflict, or any 0.5, leaves the market pending; "half" comes only from the recording).
+Smart sets are the stored ``wallet.smart_set`` events, never rescored here. Plans:
+docs/plans/explorer.md, docs/plans/strategies-explorer.md (Wallets tab revisions).
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 
 from polymake.events.base import EventBase
 from polymake.events.market import MarketDiscovered, MarketIndex
 from polymake.events.primitives import Side
 from polymake.events.wallet import SmartWalletSet, WalletPosition, WalletTrade
+from polymake.explorer.names import market_title, side_name
 
 __all__ = [
     "Bet",
@@ -27,6 +33,11 @@ __all__ = [
     "Picked",
     "bets_of",
     "pick",
+    "rank_in",
+    "scorer_label",
+    "set_json",
+    "stored_sets",
+    "verdicts",
 ]
 
 Json = dict[str, object]
@@ -34,6 +45,37 @@ Positions = Mapping[str, Mapping[str, Sequence[WalletPosition]]]
 """wallet -> token_id -> every stored version, oldest first."""
 
 _HALF = Decimal("0.5")
+ResultSource = Literal["recording", "polymarket"]
+
+
+@dataclass(frozen=True)
+class Verdict:
+    winner: str | None
+    lost: frozenset[str]
+
+
+def verdicts(positions: Positions) -> dict[str, Verdict]:
+    """condition -> what the wallets' latest positions agree on; absent on any conflict (two
+    tokens at 1, a token at both 1 and 0, any 0.5) or with no vote at all."""
+    ones: dict[str, set[str]] = defaultdict(set)
+    zeros: dict[str, set[str]] = defaultdict(set)
+    halves: set[str] = set()
+    for by_token in positions.values():
+        for versions in by_token.values():
+            p = versions[-1]
+            if p.current_price == 1:
+                ones[p.condition_id].add(p.token_id)
+            elif p.current_price == 0:
+                zeros[p.condition_id].add(p.token_id)
+            elif p.current_price == _HALF:
+                halves.add(p.condition_id)
+    out: dict[str, Verdict] = {}
+    for cid in ones.keys() | zeros.keys():
+        won, lost = ones.get(cid, set()), zeros.get(cid, set())
+        if cid in halves or len(won) > 1 or won & lost:
+            continue
+        out[cid] = Verdict(next(iter(won), None), frozenset(lost))
+    return out
 
 
 @dataclass(frozen=True)
@@ -48,12 +90,18 @@ class MarketCard:
     outcomes: tuple[tuple[str, str], ...]
     """``(token_id, name)`` in outcome order."""
     winner: str | None
-    """Winning ``token_id``, ``"half"``, or ``None`` when the recording has no result."""
+    """Winning ``token_id``, ``"half"``, or ``None`` while unknown."""
     recorded: bool
+    source: ResultSource | None = None
+    """Where ``winner`` and ``lost`` came from."""
+    lost: frozenset[str] = frozenset()
+    """Tokens known lost while the winner is unknown (positions only)."""
+    slug: str = ""
+    """The raw Polymarket slug (the market's, else its event's) behind an unrecorded card."""
 
     def payout(self, token_id: str) -> Decimal | None:
         if self.winner is None:
-            return None
+            return Decimal(0) if token_id in self.lost else None
         if self.winner == "half":
             return _HALF
         return Decimal(1) if self.winner == token_id else Decimal(0)
@@ -96,8 +144,10 @@ class Catalog:
                 outcomes=tuple((o.token_id, o.outcome) for o in m.outcomes),
                 winner=None if won is None else won.removeprefix("won:"),
                 recorded=True,
+                source=None if won is None else "recording",
             )
-        slugs: dict[str, tuple[str, str]] = {}
+        # (market slug, or None when only trades name it, which carry the event slug only)
+        slugs: dict[str, tuple[str | None, str]] = {}
         tokens: dict[str, dict[int, str]] = defaultdict(dict)
         for by_token in positions.values():
             for versions in by_token.values():
@@ -106,22 +156,27 @@ class Catalog:
                 tokens[p.condition_id][p.outcome_index] = p.token_id
         for ts in trades.values():
             for t in ts:
-                slugs.setdefault(t.condition_id, (t.event_slug, t.event_slug))
+                slugs.setdefault(t.condition_id, (None, t.event_slug))
                 tokens[t.condition_id][t.outcome_index] = t.token_id
         for cid, (slug, event_slug) in slugs.items():
             if cid in self._cards:
                 continue
             self._cards[cid] = MarketCard(
                 condition_id=cid,
-                title=slug,
+                title=market_title(slug, event_slug),
                 event_slug=event_slug,
                 league=_prefix(event_slug),
                 market_type=None,
                 kickoff_at=None,
-                outcomes=tuple((tok, f"outcome {i}") for i, tok in sorted(tokens[cid].items())),
+                outcomes=tuple((tok, side_name(slug, i)) for i, tok in sorted(tokens[cid].items())),
                 winner=None,
                 recorded=False,
+                slug=slug or event_slug,
             )
+        for cid, v in verdicts(positions).items():
+            card = self._cards.get(cid)
+            if card is not None and card.winner is None:
+                self._cards[cid] = replace(card, winner=v.winner, lost=v.lost, source="polymarket")
 
     def card(self, condition_id: str) -> MarketCard | None:
         return self._cards.get(condition_id)
@@ -146,6 +201,10 @@ class Bet:
         )
 
     @property
+    def first_buy(self) -> datetime:
+        return next(f.at for f in self.fills if f.side is Side.BUY)
+
+    @property
     def bought(self) -> Decimal:
         return self._sum(Side.BUY, usd=False)
 
@@ -161,9 +220,14 @@ class Bet:
     def proceeds(self) -> Decimal:
         return self._sum(Side.SELL, usd=True)
 
+    @property
+    def partial(self) -> bool:
+        """Sold more than it bought: shares from before the stored history were sold."""
+        return self.sold > self.bought
+
     def pnl(self, payout: Decimal | None) -> Decimal | None:
         """Profit to the result: net shares paid out, less cost, plus sale proceeds."""
-        if payout is None:
+        if payout is None or self.partial:
             return None
         return (self.bought - self.sold) * payout - self.cost + self.proceeds
 
@@ -171,15 +235,17 @@ class Bet:
 def bets_of(
     wallet: str, trades: Iterable[WalletTrade], start: datetime, end: datetime
 ) -> list[Bet]:
-    """The wallet's bets from its trades in ``[start, end)``, oldest first."""
+    """The wallet's bets whose first buy is in ``[start, end)``, each with every fill from
+    that buy on (also after the range); by first buy. Tokens never bought are no bet."""
     by_token: dict[str, list[WalletTrade]] = defaultdict(list)
     for t in sorted(trades, key=lambda t: t.at):
-        if start <= t.at < end:
+        if t.side is Side.BUY or t.token_id in by_token:
             by_token[t.token_id].append(t)
-    return [
+    bets = [
         Bet(wallet=wallet, condition_id=fs[0].condition_id, token_id=tok, fills=tuple(fs))
         for tok, fs in by_token.items()
     ]
+    return sorted((b for b in bets if start <= b.first_buy < end), key=lambda b: b.first_buy)
 
 
 @dataclass(frozen=True)
@@ -209,6 +275,36 @@ def pick(
     return out
 
 
+def scorer_label(s: SmartWalletSet) -> str:
+    return f"{s.payload.definition_id}@{s.payload.version}"
+
+
+def stored_sets(sets: Iterable[SmartWalletSet]) -> dict[str, list[SmartWalletSet]]:
+    """Each scorer's sets, newest first: by ``as_of``, then the later in ``sets`` first."""
+    by_label: dict[str, list[tuple[datetime, int, SmartWalletSet]]] = defaultdict(list)
+    for i, s in enumerate(sets):
+        by_label[scorer_label(s)].append((s.payload.as_of, i, s))
+    return {
+        label: [s for _, _, s in sorted(found, key=lambda x: (x[0], x[1]), reverse=True)]
+        for label, found in by_label.items()
+    }
+
+
+def set_json(s: SmartWalletSet) -> Json:
+    return {
+        "id": str(s.event_id),
+        "as_of": s.payload.as_of.isoformat(),
+        "ts": s.ts.isoformat(),
+        "wallets": len(s.payload.wallets),
+    }
+
+
+def rank_in(smart: SmartWalletSet | None, wallet: str) -> int | None:
+    if smart is None:
+        return None
+    return next((i for i, w in enumerate(smart.payload.wallets, 1) if w.wallet == wallet), None)
+
+
 def _money(d: Decimal | None) -> float | None:
     return None if d is None else float(round(d, 2))
 
@@ -219,6 +315,12 @@ def _price(d: Decimal | None) -> float | None:
 
 def _iso(t: datetime | None) -> str | None:
     return None if t is None else t.isoformat()
+
+
+def _market_result(card: MarketCard) -> str:
+    if card.winner is None:
+        return "pending"
+    return "half" if card.winner == "half" else card.outcome_name(card.winner)
 
 
 def _result(payout: Decimal | None) -> str:
@@ -233,10 +335,12 @@ class Explorer:
         catalog: Catalog,
         trades: Mapping[str, Sequence[WalletTrade]],
         positions: Positions,
+        capped: frozenset[str] = frozenset(),
     ) -> None:
         self.catalog = catalog
         self._trades = trades
         self._positions = positions
+        self._capped = capped
 
     @property
     def wallets(self) -> frozenset[str]:
@@ -257,14 +361,15 @@ class Explorer:
 
     def bet_json(self, bet: Bet, *, fills: bool) -> Json:
         card = self._card(bet)
-        payout = card.payout(bet.token_id)
         versions = self._positions.get(bet.wallet, {}).get(bet.token_id, ())
         pos = versions[-1] if versions else None
-        first = bet.fills[0].at
+        payout = card.payout(bet.token_id)
+        first = bet.first_buy
         out: Json = {
             "wallet": bet.wallet,
             "condition_id": bet.condition_id,
             "title": card.title,
+            "slug": card.slug,
             "event_slug": card.event_slug,
             "league": card.league,
             "recorded": card.recorded,
@@ -282,14 +387,11 @@ class Explorer:
             "proceeds": _money(bet.proceeds),
             "avg_sell": _price(bet.proceeds / bet.sold) if bet.sold else None,
             "result": _result(payout),
+            "result_source": None if payout is None else card.source,
             "pnl": _money(bet.pnl(payout)),
-            "position": None
-            if pos is None
-            else {
-                "status": pos.run,
-                "lost": pos.current_price == 0,
-                "pnl": _money(pos.total_pnl),
-            },
+            "partial": bet.partial,
+            "pm_pnl": None if pos is None else _money(pos.total_pnl),
+            "pm_status": None if pos is None else pos.run,
         }
         if fills:
             out["fills"] = [
@@ -309,6 +411,7 @@ class Explorer:
         done = [r for r in rows if r["pnl"] is not None]
         cost = sum((Decimal(str(r["cost"])) for r in done), Decimal(0))
         pnl = sum((Decimal(str(r["pnl"])) for r in done), Decimal(0))
+        pm = [Decimal(str(r["pm_pnl"])) for r in rows if r["pm_pnl"] is not None]
         return {
             "bets": len(rows),
             "resolved": len(done),
@@ -318,6 +421,7 @@ class Explorer:
             "resolved_cost": _money(cost),
             "pnl": _money(pnl),
             "return": None if not cost else float(round(pnl / cost, 4)),
+            "pm_pnl": _money(sum(pm, Decimal(0))) if pm else None,
         }
 
     def wallet_rows(self, picked: Sequence[Picked], start: datetime, end: datetime) -> list[Json]:
@@ -329,6 +433,7 @@ class Explorer:
             out.append(
                 {
                     "wallet": p.wallet,
+                    "capped": p.wallet in self._capped,
                     "rank": p.rank,
                     "score": _money(p.score),
                     "n_markets": p.n_markets,
@@ -341,7 +446,12 @@ class Explorer:
 
     def wallet_detail(self, wallet: str, start: datetime, end: datetime) -> Json:
         rows = [self.bet_json(b, fills=True) for b in self._bets(wallet, start, end)]
-        return {"wallet": wallet, "summary": self._tally(rows), "bets": rows}
+        return {
+            "wallet": wallet,
+            "capped": wallet in self._capped,
+            "summary": self._tally(rows),
+            "bets": rows,
+        }
 
     def _market_bets(
         self, picked: Sequence[Picked], start: datetime, end: datetime
@@ -387,18 +497,16 @@ class Explorer:
                 {
                     "condition_id": cid,
                     "title": card.title,
+                    "slug": card.slug,
                     "event_slug": card.event_slug,
                     "league": card.league,
                     "recorded": card.recorded,
                     "kickoff_at": _iso(card.kickoff_at),
-                    "result": "pending"
-                    if card.winner is None
-                    else "half"
-                    if card.winner == "half"
-                    else card.outcome_name(card.winner),
+                    "result": _market_result(card),
+                    "result_source": card.source,
                     "wallets": len({p.wallet for p, _ in pairs}),
                     "cost": _money(sum((b.cost for _, b in pairs), Decimal(0))),
-                    "first_at": _iso(min(b.fills[0].at for _, b in pairs)),
+                    "first_at": _iso(min(b.first_buy for _, b in pairs)),
                     "sides": sides,
                 }
             )
@@ -417,6 +525,7 @@ class Explorer:
         return {
             "condition_id": condition_id,
             "title": card.title,
+            "slug": card.slug,
             "event_slug": card.event_slug,
             "league": card.league,
             "market_type": card.market_type,
@@ -426,5 +535,7 @@ class Explorer:
                 {"token_id": t, "name": n, "won": card.payout(t) == 1} for t, n in card.outcomes
             ],
             "winner": card.winner,
+            "result": _market_result(card),
+            "result_source": card.source,
             "bets": bets,
         }
