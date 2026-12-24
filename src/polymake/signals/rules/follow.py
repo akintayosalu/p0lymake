@@ -25,7 +25,7 @@ from polymake.contracts.plugins import (
 )
 from polymake.events.primitives import Side
 
-__all__ = ["DESCRIPTIONS", "RULES", "FollowRule"]
+__all__ = ["DESCRIPTIONS", "RULES", "SKIPS", "FollowRule"]
 
 _MIN_NOTIONAL: Mapping[str, Decimal] = {"1": Decimal(25), "2": Decimal(1000)}
 _MARKET_TYPE = "moneyline"
@@ -124,4 +124,23 @@ def _describe(version: str) -> Description:
 
 DESCRIPTIONS: Mapping[tuple[str, str], Description] = {
     ("follow", v): _describe(v) for v in _MIN_NOTIONAL
+}
+
+
+def _skips(version: str) -> Mapping[str, str]:
+    """Each skip reason in plain English."""
+    return {
+        "side": "a sell (only buys are copied)",
+        "market_type": f"not a {_MARKET_TYPE} market",
+        "no_kickoff": "kickoff time unknown",
+        "too_late": f"seen < {_CUTOFF.total_seconds() / 60:.0f} min before kickoff",
+        "price_band": f"price outside {_cents(_MIN_PRICE)}\N{EN DASH}{_cents(_MAX_PRICE)}¢",
+        "small": f"below the minimum size (${_MIN_NOTIONAL[version]:,.0f})",
+        "two_sided": "the wallet already bought another outcome of this market",
+        "repeat": "this wallet and market already produced a signal",
+    }
+
+
+SKIPS: Mapping[tuple[str, str], Mapping[str, str]] = {
+    ("follow", v): _skips(v) for v in _MIN_NOTIONAL
 }

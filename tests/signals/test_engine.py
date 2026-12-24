@@ -23,7 +23,7 @@ from polymake.events import (
 )
 from polymake.events.base import EventBase
 from polymake.events.wallet import SmartWalletSetPayload
-from polymake.signals.engine import Following, SignalEngine
+from polymake.signals.engine import Disposition, Following, SignalEngine
 from polymake.signals.rules import UnknownRuleError
 from tests.conftest import T0, make_discovered, make_lifecycle, t
 
@@ -250,3 +250,26 @@ async def test_unknown_rule_raises_at_construction() -> None:
     ref = PluginRef(kind="signal_rule", definition_id="nope", version="1")
     with pytest.raises(UnknownRuleError):
         SignalEngine([Following(rule=ref, set_key=SET_KEY, max_rank=None)])
+
+
+async def test_observer_sees_each_disposition_and_changes_nothing() -> None:
+    other = Following(rule=TOY, set_key=("sports_pnl", "1"), name="other")
+    top1, open_ = following(1, "top1"), following(None, "open")
+    seen: list[Disposition] = []
+    watched = SignalEngine([other, top1, open_], rules=Rules(), observer=seen.append)
+    plain = SignalEngine([other, top1, open_], rules=Rules())
+    events = [make_discovered(), smart_set(T0 - timedelta(days=1), W2, W1), order(W1)]
+
+    out = await feed(watched, *events)
+
+    assert out == await feed(plain, *events)
+    assert watched.counts == plain.counts
+    [signal] = out
+    assert seen == [
+        Disposition(other, UUID(int=90), "not_in_set", None, None),
+        Disposition(top1, UUID(int=90), "rank_filtered", None, 2),
+        Disposition(open_, UUID(int=90), "signal", signal.event_id, 2),
+    ]
+    assert Counter((d.following, d.disposition) for d in seen) == Counter(
+        (f, k) for f, c in watched.counts.items() for k in c.elements()
+    )

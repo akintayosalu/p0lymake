@@ -17,7 +17,7 @@ from polymake.contracts.plugins import (
 )
 from polymake.events import SetRef, Side, Sport, WalletTrade, WalletTradeSeenPayload
 from polymake.events.market import MarketContext
-from polymake.signals.rules import REGISTRY, UnknownRuleError, describe
+from polymake.signals.rules import REGISTRY, UnknownRuleError, describe, skip_reasons
 from polymake.signals.rules.follow import RULES, FollowRule
 from tests.conftest import T0
 
@@ -176,6 +176,23 @@ def test_describe_follow(version: str, short: str, in_text: list[str]) -> None:
 def test_describe_unknown_rule(ref: PluginRef) -> None:
     with pytest.raises(UnknownRuleError):
         describe(ref)
+    with pytest.raises(UnknownRuleError):
+        skip_reasons(ref)
+
+
+@pytest.mark.parametrize(
+    ("version", "reason", "text"),
+    [
+        ("1", "too_late", "seen < 10 min before kickoff"),
+        ("1", "price_band", f"price outside {BAND}"),
+        ("1", "small", "below the minimum size ($25)"),
+        ("2", "small", "below the minimum size ($1,000)"),
+        ("2", "repeat", "this wallet and market already produced a signal"),
+    ],
+)
+def test_skip_reasons_in_plain_english(version: str, reason: str, text: str) -> None:
+    ref = PluginRef(kind="signal_rule", definition_id="follow", version=version)
+    assert skip_reasons(ref)[reason] == text
 
 
 def test_every_registered_rule_is_described() -> None:
