@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from polymake.events.registry import parse_event
 from polymake.events.wallet import (
     ClosesResolvedPayload,
     SmartWalletSetPayload,
@@ -177,3 +178,24 @@ def test_closes_payload_duplicate_token_or_empty_raises() -> None:
         ClosesResolvedPayload(closes=(c, c))
     with pytest.raises(ValidationError):
         ClosesResolvedPayload(closes=())
+
+
+# 7. names (title, outcome) are optional: bodies stored before them still decode
+
+
+@pytest.mark.parametrize(
+    ("name", "rows"),
+    [
+        ("wallet.positions_fetched.json", "positions"),
+        ("wallet.trades_fetched.json", "trades"),
+        ("wallet.trade_seen.json", "fills"),
+    ],
+)
+def test_body_without_names_decodes_with_none(name: str, rows: str) -> None:
+    body = _golden(name)
+    for row in body["payload"][rows]:
+        row.pop("title", None)
+        row.pop("outcome", None)
+    event = parse_event(json.dumps(body))
+    got = getattr(event.payload, rows)
+    assert got and all(r.title is None and r.outcome is None for r in got)

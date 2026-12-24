@@ -18,6 +18,7 @@ from polymake.events.primitives import Component
 from polymake.events.wallet import WalletTrade, WalletTradesFetched, WalletTradesPayload
 from polymake.wallets.data_api import DataApiError, DataApiResponse
 from polymake.wallets.fetch import PAGE_CAP, fetch_trades, run_fetch_trades, trade_watermarks
+from polymake.wallets.history import fold
 from polymake.wallets.parse import parse_trade
 
 from ..conftest import T0, FixedClock
@@ -269,3 +270,22 @@ def test_trade_watermark_is_max_of_stored_and_scanned_through_and_old_events_par
         {"wallet": W, "since": None, "capped": False, "trades": []}
     )
     assert old.scanned_through is None
+
+
+async def test_refetch_that_only_adds_names_stores_no_trade_twice() -> None:
+    pages = _chain(_rows("p1"), _rows("p2"), [])
+    clock, floor = FixedClock(), T0 - timedelta(days=30)
+    kw: dict[str, Any] = {"floor": floor, "clock": clock, "store_leagues": ("*",)}
+    events1, _ = await run_fetch_trades(Scripted({W: pages}), [W], [], **kw)
+    assert all(t.title and t.outcome for t in events1[0].payload.trades)
+    # As stored before names existed: same trades, no names.
+    nameless = tuple(
+        t.model_copy(update={"title": None, "outcome": None}) for t in events1[0].payload.trades
+    )
+    old = events1[0].model_copy(
+        update={"payload": events1[0].payload.model_copy(update={"trades": nameless})}
+    )
+    events2, r2 = await run_fetch_trades(Scripted({W: pages}), [W], [old], **kw)
+    assert r2.new == 0 and r2.unchanged == 10
+    assert events2[0].payload.trades == ()
+    assert len(fold([old, *events1]).trades[W]) == 10

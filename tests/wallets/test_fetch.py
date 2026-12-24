@@ -480,3 +480,25 @@ def test_old_event_without_scanned_through_still_parses() -> None:
         {"wallet": W, "since": None, "capped": False, "positions": []}
     )
     assert payload.scanned_through is None
+
+
+# --- names (title, outcome) ----------------------------------------------------------
+
+
+def _nameless(p: WalletPosition) -> WalletPosition:
+    return p.model_copy(update={"title": None, "outcome": None})
+
+
+async def test_refetch_that_only_adds_names_is_not_a_new_version() -> None:
+    first = await fetch_wallet(_positions_source(), W, since=None, known={})
+    assert first is not None and first.payload.positions
+    assert all(p.title and p.outcome for p in first.payload.positions)
+    # Rows stored before names existed decode with None; the same rows re-fetched now carry names.
+    known = {p.token_id: _nameless(p) for p in first.payload.positions}
+    again = await fetch_wallet(_positions_source(), W, since=None, known=known)
+    assert again is not None and again.payload.positions == ()
+
+    changed = first.payload.positions[0]
+    known[changed.token_id] = _nameless(changed).model_copy(update={"total_pnl": 1})
+    again = await fetch_wallet(_positions_source(), W, since=None, known=known)
+    assert again is not None and again.payload.positions == (changed,)

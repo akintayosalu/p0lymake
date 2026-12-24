@@ -108,6 +108,12 @@ def _end_date(value: object) -> date | None:
         raise DataApiParseError(f"end_date: expected YYYY-MM-DD, got {value!r}") from exc
 
 
+def _name(row: Row, key: str) -> str | None:
+    """A display name; blank, missing or non-string values give ``None`` (never a bad row)."""
+    value = row.get(key)
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def parse_position(row: Row, *, run: PositionRun) -> WalletPosition:
     """Map one ``/v2/positions`` row. ``run`` is the requested status; the row's own
     ``status`` is ignored (lost rows read ``"REDEEMABLE"``). ``last_event_at`` 0 raises."""
@@ -130,6 +136,8 @@ def parse_position(row: Row, *, run: PositionRun) -> WalletPosition:
             slug=_req(row, "slug"),
             event_slug=_req(row, "event_slug"),
             negative_risk=_req(row, "negative_risk"),
+            title=_name(row, "title"),
+            outcome=_name(row, "outcome"),
         )
     except ValidationError as exc:
         raise DataApiParseError(f"bad position row: {exc}") from exc
@@ -153,6 +161,8 @@ def parse_trade(row: Row) -> WalletTrade:
             at=_epoch(_req(row, "timestamp"), "timestamp"),
             event_slug=_req(row, "event_slug"),
             tx_hash=_req(row, "transaction_hash"),
+            title=_name(row, "title"),
+            outcome=_name(row, "outcome"),
         )
     except ValidationError as exc:
         raise DataApiParseError(f"bad trade row: {exc}") from exc
