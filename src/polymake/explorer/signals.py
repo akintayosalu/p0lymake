@@ -11,7 +11,9 @@ portfolio already claimed the token (an entry intent not blocked or rejected sin
 ``StrategyEngine`` holds it), else ``strategy skip``. An order on a market the engine did not
 know is ``before_discovery`` if the market was discovered later, else ``not_followed_market``.
 Skip reasons come from this checkout's rule code: a rule change that keeps every signal and
-no-signal decision the same cannot show up as a mismatch.
+no-signal decision the same cannot show up as a mismatch. A row is named from the paper
+store's market, else the injected lookup (the explorer's catalog), else the order's own fills
+(Data API title and outcome, else the event slug and ``outcome N``).
 
 ``apply`` takes events in write order and may be called again with only the newer ones. Not
 thread-safe: call ``observe``, ``apply`` and ``view`` under one lock.
@@ -33,6 +35,7 @@ from polymake.events.market import MarketDiscovered, MarketInfo
 from polymake.events.order import OrderFilled, OrderIntent, OrderRejected
 from polymake.events.risk import RiskDecision, RiskDecisionPayload
 from polymake.events.signal import SmartFlowSignal, WalletTradeSeen
+from polymake.explorer.names import market_title, side_name
 
 __all__ = ["GAP", "Followed", "SignalLog"]
 
@@ -43,6 +46,8 @@ GAP = timedelta(minutes=15)
 _Disp = tuple[str, int | None, UUID | None]
 """(disposition, rank, derived signal id)"""
 _NOT_IN_SET: _Disp = ("not_in_set", None, None)
+Names = Callable[[str, str], tuple[str | None, str | None]]
+"""(condition id, token id) -> (market title, outcome name), each ``None`` when unknown."""
 
 _STAGES = (
     "Orders",
@@ -100,6 +105,9 @@ class _Order:
     size: Decimal
     at: datetime
     seen_at: datetime
+    title: str
+    """Readable from the order's fills, for a market named nowhere else."""
+    outcome_name: str
     dispositions: tuple[_Disp, ...]
     """One per following, in following order."""
 
@@ -216,6 +224,7 @@ class SignalLog:
             found[self._slot[name]] = _NOT_IN_SET if disp == _NOT_IN_SET else disp
         self._seen.clear()
         p = e.payload
+        f = p.fills[0]
         self._orders.append(
             _Order(
                 e.event_id,
@@ -227,6 +236,8 @@ class SignalLog:
                 p.size,
                 p.at,
                 p.seen_at,
+                market_title(None, f.event_slug, f.title),
+                side_name(None, f.outcome_index, f.outcome),
                 tuple(found),
             )
         )
@@ -334,6 +345,7 @@ class SignalLog:
         end: datetime | None = None,
         limit: int = 500,
         everyone: bool = False,
+        names: Names | None = None,
     ) -> Json | None:
         """The following's orders, newest first; ``None`` for an unknown following.
 
@@ -376,7 +388,8 @@ class SignalLog:
             "mismatches": mismatches,
             "gaps": self._gaps(),
             "rows": [
-                self._row(o, slot, k, entry, result, flagged) for o, k, entry in chosen[:limit]
+                self._row(o, slot, k, entry, result, flagged, names)
+                for o, k, entry in chosen[:limit]
             ],
         }
 
@@ -388,11 +401,16 @@ class SignalLog:
         entry: UUID | None,
         result: Callable[[UUID], str | None],
         flagged: dict[UUID, str],
+        names: Names | None,
     ) -> Json:
         info = self._markets.get(o.condition_id)
+        title = None if info is None else info.question
         name = None
         if info is not None:
             name = next((x.outcome for x in info.outcomes if x.token_id == o.token_id), None)
+        if (title is None or name is None) and names is not None:
+            known_title, known_name = names(o.condition_id, o.token_id)
+            title, name = title or known_title, name or known_name
         _, rank, signal_id = o.dispositions[slot]
         filled = outcome == "filled" or outcome.startswith("resized:")
         return {
@@ -401,8 +419,8 @@ class SignalLog:
             "rank": rank,
             "condition_id": o.condition_id,
             "token_id": o.token_id,
-            "title": o.condition_id if info is None else info.question,
-            "market_outcome": name or "?",
+            "title": title or o.title,
+            "market_outcome": name or o.outcome_name,
             "kickoff_at": None if info is None else _iso(info.game_start_at),
             "side": o.side,
             "vwap": float(round(o.vwap, 4)),

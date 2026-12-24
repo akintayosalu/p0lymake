@@ -197,8 +197,15 @@ const copiedCell = (b) => (b.copied_by || []).map((c) => `<span class="chip ${c.
 const DEFAULT_NAV = { market: (cid) => switchTab("markets", cid), wallet: (w) => switchTab("wallets", w) };
 const PENDING = "pending: no recorded result, and the stored positions show none, disagree, or show 0.5 (a void is only taken from the recording)";
 const PARTIAL = "partial history: it sold more shares than it bought in the stored trades, so its P&L is not computed";
-const betResult = (b) => `<span class="chip ${esc(b.result)}" title="${esc(SOURCES[b.result_source] || PENDING)}">${esc(b.result)}</span>`
+const EXITED = "The wallet sold its whole position before the result; P&L is from the sale. The side's final outcome is shown for reference.";
+const SIDE = { won: "side won", lost: "side lost", half: "void", pending: "side pending" };
+const betResult = (b) => (b.exited
+  ? `<span class="chip" title="${esc(EXITED + " " + (SOURCES[b.result_source] || PENDING))}">Exited <span class="muted">· ${esc(SIDE[b.result] || b.result)}</span></span>`
+  : `<span class="chip ${esc(b.result)}" title="${esc(SOURCES[b.result_source] || PENDING)}">${esc(b.result)}</span>`)
   + (b.partial ? ` <span class="chip capped" title="${esc(PARTIAL)}">partial history</span>` : "");
+const WL = "won–lost: resolved bets held to the result; exited: resolved bets the wallet sold in full before it (their P&L, from the sale, is in the total)";
+const wl = (r) => `${r.won}–${r.lost}` + (r.exited ? ` <span class="muted">· ${r.exited} exited</span>` : "");
+const heldRate = (r) => r.won + r.lost ? r.won / (r.won + r.lost) : null;
 const setsOf = (scorer) => (state.meta && state.meta.sets[scorer]) || [];
 function fillSets() {
   const sets = setsOf($("scorer").value);
@@ -230,7 +237,7 @@ function showError(e) { $("error").hidden = !e; $("error").textContent = e ? Str
 function table(cols, rows, { key, selected, extra, sk = "list", empty = "Nothing in this range." } = {}) {
   if (!rows.length) return `<div class="empty">${empty}</div>`;
   const s = state.sorts[sk];
-  const head = cols.map((c, i) => `<th class="${c.num ? "num" : ""}" data-col="${i}">${esc(c.h)}${s && s.i === i ? (s.dir > 0 ? " ▲" : " ▼") : ""}</th>`).join("");
+  const head = cols.map((c, i) => `<th class="${c.num ? "num" : ""}" data-col="${i}"${c.title ? ` title="${esc(c.title)}"` : ""}>${esc(c.h)}${s && s.i === i ? (s.dir > 0 ? " ▲" : " ▼") : ""}</th>`).join("");
   const body = rows.map((r, n) => {
     const k = key ? key(r) : n;
     const tds = cols.map((c) => `<td class="${c.num ? "num " : ""}${c.cls ? c.cls(r) : ""}">${c.f(r)}</td>`).join("");
@@ -269,7 +276,7 @@ const walletCols = [
   { h: "Markets", num: true, f: (r) => r.markets, v: (r) => r.markets },
   { h: "Staked", num: true, f: (r) => money(r.cost), v: (r) => r.cost },
   { h: "Recorded", num: true, f: (r) => r.cost ? Math.round(100 * r.recorded_cost / r.cost) + "%" : "–", v: (r) => r.cost ? r.recorded_cost / r.cost : null },
-  { h: "W–L", num: true, f: (r) => r.resolved ? `${r.won}–${r.lost}` : "–", v: (r) => r.resolved ? r.won / r.resolved : null },
+  { h: "W–L", title: WL, num: true, f: (r) => r.resolved ? wl(r) : "–", v: heldRate },
   { h: "P&L (resolved)", num: true, f: (r) => r.resolved ? money(r.pnl, true) : "–", cls: (r) => r.resolved ? cls(r.pnl) : "muted", v: (r) => r.resolved ? r.pnl : null },
   { h: "Return", num: true, f: (r) => pct(r.return), cls: (r) => cls(r.return), v: (r) => r.return },
   { h: "Polymarket P&L", num: true, f: (r) => money(r.pm_pnl, true), cls: (r) => cls(r.pm_pnl), v: (r) => r.pm_pnl },
@@ -351,7 +358,7 @@ const betCols = (withWallet) => [
   { h: "Staked", num: true, f: (b) => money(b.cost), v: (b) => b.cost },
   { h: "Avg buy", num: true, f: (b) => px(b.avg_buy), v: (b) => b.avg_buy },
   { h: "Sold", num: true, f: (b) => b.proceeds ? `${money(b.proceeds)} @ ${px(b.avg_sell)}` : "–", v: (b) => b.proceeds },
-  { h: "Result", f: (b) => betResult(b), v: (b) => b.result },
+  { h: "Result", f: (b) => betResult(b), v: (b) => (b.exited ? "exited " : "") + b.result },
   { h: "Now", num: true, f: (b) => b.price ? priceCell(b.price) : "", v: (b) => b.price ? b.price.value : null },
   { h: "Copied", f: copiedCell, v: (b) => (b.copied_by || []).length || null },
   { h: "P&L", num: true, f: (b) => b.partial ? `<span class="muted" title="${esc(PARTIAL)}">n/a</span>` : money(b.pnl, true), cls: (b) => cls(b.pnl), v: (b) => b.pnl },
@@ -392,7 +399,7 @@ function renderWallet(d, w, nav) {
       ${(w.strategies || []).length ? `<div class="muted">In strategies (each one's newest stored set): ${inStrategies(w)}</div>` : ""}
       <div class="tiles">
         <div class="tile"><div class="k">Bets</div><div class="v">${s.bets}</div></div>
-        <div class="tile"><div class="k">Won–lost</div><div class="v">${s.won}–${s.lost}</div></div>
+        <div class="tile" title="${esc(WL)}"><div class="k">Won–lost</div><div class="v">${wl(s)}</div></div>
         <div class="tile"><div class="k">Staked</div><div class="v">${money(s.cost)}</div></div>
         <div class="tile"><div class="k">P&L (resolved)</div><div class="v ${cls(s.pnl)}">${money(s.pnl, true)}</div></div>
         <div class="tile"><div class="k">Return</div><div class="v ${cls(s.return)}">${pct(s.return)}</div></div>
@@ -407,6 +414,7 @@ function renderWallet(d, w, nav) {
       P&L is ours, to the result: the recording's, else the stored Polymarket positions of every wallet on the market when they agree
       (exactly 1 won, 0 lost; any disagreement or 0.5 stays pending), else Polymarket's Gamma API once it has the market closed, resolved and
       priced exactly 1/0 (looked up for markets shown on a wallet or market page; once found it is kept). A bet that sold more than it bought shows "partial history" and no P&L.
+      A bet sold in full before the result shows "Exited" (with the side's outcome for reference): its P&L is the sale's, and won–lost counts only bets held to the result.
       Polymarket P&L is the Data API's total P&L on the position (blank with no stored position). Click a bet for its fills, a market to see
       who else bet on it. "Now" is the current price of a bet whose market has no result yet: the paper run's book for tokens it holds,
       else a fresh recorder book, else Polymarket's public prices (bid or midpoint, with its age). "Copied" marks bets the paper run copied.</div>`;
@@ -716,7 +724,7 @@ function outcomeChip(r) {
 const sigCols = [
   { h: "Order time", f: (r) => when(r.at), v: (r) => r.at },
   { h: "Wallet", f: signalCell, v: (r) => r.rank },
-  { h: "Market · outcome", f: (r) => nameCell({ ...r, name: r.title + " · " + r.market_outcome, outcome: r.market_outcome }), v: (r) => r.title },
+  { h: "Market · outcome", f: (r) => nameCell({ ...r, name: r.title + " · " + r.market_outcome + " (" + r.condition_id + ")", outcome: r.market_outcome }), v: (r) => r.title },
   { h: "Side", f: (r) => esc(r.side), v: (r) => r.side },
   { h: "VWAP", num: true, f: (r) => px(r.vwap), v: (r) => r.vwap },
   { h: "Notional", num: true, f: (r) => usd(r.notional), v: (r) => r.notional },
@@ -824,7 +832,7 @@ async function strategyWallets(el, name, fetched) {
     { h: "Score", num: true, f: score, v: (x) => x.score },
     { h: "Markets", num: true, f: (x) => x.markets, v: (x) => x.markets },
     { h: "Bets", num: true, f: (x) => x.bets, v: (x) => x.bets },
-    { h: "W–L", num: true, f: (x) => x.resolved ? `${x.won}–${x.lost}` : "–", v: (x) => x.resolved ? x.won / x.resolved : null },
+    { h: "W–L", title: WL, num: true, f: (x) => x.resolved ? wl(x) : "–", v: heldRate },
     { h: "P&L (resolved)", num: true, f: (x) => x.resolved ? money(x.pnl, true) : "–", cls: (x) => x.resolved ? cls(x.pnl) : "muted", v: (x) => x.resolved ? x.pnl : null },
     { h: "Return", num: true, f: (x) => pct(x.return), cls: (x) => cls(x.return), v: (x) => x.return },
     { h: "Last order seen", f: (x) => when(x.last_seen), v: (x) => x.last_seen },
@@ -838,7 +846,7 @@ async function strategyWallets(el, name, fetched) {
       + table(cols, sortRows(cols, r.wallets, "sw"), { sk: "sw", key: (x) => x.wallet, empty: "No wallets: this strategy has no stored wallet set yet." })
       + `<div class="note">The wallets in this strategy's newest stored set${r.max_rank ? `, top ${r.max_rank}` : ""}. Score: the set's ranking value.
         Bets and P&L: the wallet's bets whose first buy is in the window, to the result (as on the Wallets tab): the recording's, else the stored
-        Polymarket positions', else Gamma's for markets already looked up. Last order seen and orders seen: the wallet's orders the paper run polled.
+        Polymarket positions', else Gamma's for markets already looked up; W–L counts bets held to the result, "exited" those sold in full before it. Last order seen and orders seen: the wallet's orders the paper run polled.
         Signals: orders this strategy's rule passed; copied: entries the paper run filled; copied P&L: those trades' realized P&L. Orders, signals and
         copies are all-time, not the window. Wallets that have left the newest set are not listed, so their copies are missing here and the
         Copied totals may not add up to the portfolio's trades. Click a wallet for its bets.</div>`;

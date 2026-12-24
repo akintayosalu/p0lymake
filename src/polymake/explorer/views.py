@@ -10,7 +10,8 @@ Gamma's when it has the market closed, resolved and priced exactly 1/0 (Gamma is
 only through the injected lookup of the live price cache). Names: the recording's, else the
 stored position's title and outcome, else Gamma's, else the slug's. Smart sets are the stored
 ``wallet.smart_set`` events, never rescored here. Plans: docs/plans/explorer.md,
-docs/plans/strategies-explorer.md (Wallets tab revisions, steps W1 and W2).
+docs/plans/strategies-explorer.md (Wallets tab revisions, steps W1 and W2). Won and lost
+count resolved bets held to the result; a bet sold in full before it is ``exited``.
 """
 
 from __future__ import annotations
@@ -272,6 +273,11 @@ class Bet:
         """Sold more than it bought: shares from before the stored history were sold."""
         return self.sold > self.bought
 
+    @property
+    def exited(self) -> bool:
+        """Sold every share it bought (and no more), so its P&L is the sale's."""
+        return self.sold == self.bought
+
     def pnl(self, payout: Decimal | None) -> Decimal | None:
         """Profit to the result: net shares paid out, less cost, plus sale proceeds."""
         if payout is None or self.partial:
@@ -448,6 +454,7 @@ class Explorer:
             "result_source": None if payout is None else card.source,
             "pnl": _money(bet.pnl(payout)),
             "partial": bet.partial,
+            "exited": bet.exited,
             "pm_pnl": None if pos is None else _money(pos.total_pnl),
             "pm_status": None if pos is None else pos.run,
         }
@@ -472,11 +479,13 @@ class Explorer:
         cost = sum((Decimal(str(r["cost"])) for r in done), Decimal(0))
         pnl = sum((Decimal(str(r["pnl"])) for r in done), Decimal(0))
         pm = [Decimal(str(r["pm_pnl"])) for r in rows if r["pm_pnl"] is not None]
+        held = [r for r in done if not r["exited"]]
         return {
             "bets": len(rows),
             "resolved": len(done),
-            "won": sum(1 for r in done if r["result"] == "won"),
-            "lost": sum(1 for r in done if r["result"] == "lost"),
+            "won": sum(1 for r in held if r["result"] == "won"),
+            "lost": sum(1 for r in held if r["result"] == "lost"),
+            "exited": len(done) - len(held),
             "cost": _money(sum((Decimal(str(r["cost"])) for r in rows), Decimal(0))),
             "resolved_cost": _money(cost),
             "pnl": _money(pnl),
