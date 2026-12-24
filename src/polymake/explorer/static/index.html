@@ -736,6 +736,7 @@ async function fetchSignals(name) {
   const q = new URLSearchParams();
   for (const k of ["outcome", "wallet", "from", "to"]) if (sig[k]) q.set(k, sig[k]);
   if (sig.orders === "all") q.set("orders", "all");
+  if (sig.markets === "all") q.set("markets", "all");
   const res = await fetch(`/api/strategy/${encodeURIComponent(name)}/signals?${q}`);
   const body = await res.json();
   if (!res.ok) throw new Error(body.error || res.statusText);
@@ -778,26 +779,29 @@ async function renderSignals(el, name, fetched) {
       <label>Wallet <input id="sgwallet" placeholder="0x…" value="${esc(sig.wallet)}" size="20"></label>
       <label>Seen from <input type="date" id="sgfrom" value="${esc(sig.from)}"></label>
       <label>to (inclusive) <input type="date" id="sgto" value="${esc(sig.to)}"></label>
+      <label title="Our leagues: ${esc(v.leagues.join(", "))}. An order whose league can't be told from its market counts as another market.">Markets · counts include all markets <select id="sgmarkets"><option value="ours">our leagues</option><option value="all" ${sig.markets === "all" ? "selected" : ""}>all markets</option></select></label>
       <button class="primary" id="sgapply">Apply</button>
     </div>
     <h3>Funnel</h3><div class="funnel">${funnel}</div>
     <h3>Outcomes</h3>${counts ? `<table id="sgcounts"><tbody>${counts}</tbody></table>` : `<div class="empty">No orders in this range.</div>`}
     ${mismatch}${unknown}${gaps}
-    <h3>Orders <span style="text-transform:none;letter-spacing:0">· showing ${v.rows.length} of ${v.matched}, newest seen first</span></h3><div id="sgrows"></div>
+    <h3>Orders <span style="text-transform:none;letter-spacing:0">· showing ${v.rows.length} of ${v.matched}, newest seen first${v.markets === "ours" && v.other_markets ? ` · ${v.other_markets} on other markets not listed` : ""}</span></h3><div id="sgrows"></div>
     <div class="note">Rule skips are not stored: they are derived by replaying the stored smart sets, market events and orders through the
       signal engine with this strategy's rule${v.replay_s === null ? "" : ` (${v.replay_s.toFixed(1)} s at load)`}, then joined with the stored signal,
       order intent, risk decision and fill or rejection. Skip reasons come from this checkout's rule code, so a rule change that keeps
-      every signal / no-signal decision the same cannot show up as a mismatch. Counts cover the orders, wallet and dates picked; the outcome filter and the
-      ${v.rows.length} row cap only narrow the table. ${cadence()}.</div>`;
+      every signal / no-signal decision the same cannot show up as a mismatch. Counts cover the orders, wallet and dates picked, on every market; the outcome filter,
+      the markets toggle and the ${v.rows.length} row cap only narrow the table. ${cadence()}.</div>`;
   if (!state.bg) state.sorts.sig = null;
   paperTable($("sgrows"), sigCols, v.rows, "sig", "No orders match.");
   const apply = (outcome) => {
     Object.assign(sig, { orders: $("sgorders").value, outcome: outcome ?? $("sgoutcome").value, wallet: $("sgwallet").value.trim(),
                          from: $("sgfrom").value, to: $("sgto").value });
+    sig.markets = $("sgmarkets").value;
     renderSignals(el, name);
   };
   $("sgapply").onclick = () => apply();
   $("sgorders").onchange = $("sgoutcome").onchange = () => apply();
+  $("sgmarkets").onchange = () => apply();
   el.querySelectorAll("#sgcounts tr[data-k]").forEach((tr) => tr.onclick = () => apply(sig.outcome === tr.dataset.k ? "" : tr.dataset.k));
 }
 // --- wallets and markets in strategy context ------------------------------------------------

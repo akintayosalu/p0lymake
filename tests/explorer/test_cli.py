@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import threading
 from collections.abc import Sequence
 from concurrent.futures import Future
 from datetime import datetime, timedelta
@@ -96,6 +97,7 @@ def _app(
     now: Any = NOW,
     followings: Sequence[dict[str, object]] = F1,
     clock: FixedClock | None = None,
+    live: LivePrices | None = None,
 ) -> App:
     """An app over an empty wallets store and, unless ``events`` is None, a paper store."""
     asyncio.run(_write(tmp / "wallets.sqlite", []))
@@ -110,7 +112,7 @@ def _app(
         }
     )
     wallets = WalletsConfig(store_path=tmp / "wallets.sqlite")
-    app = App(wallets, clock or FixedClock(now), paper)
+    app = App(wallets, clock or FixedClock(now), paper, live=live)
     app.load()
     return app
 
@@ -446,6 +448,16 @@ def test_signals_filters(tmp_path: Path, q: dict[str, str], rows: list[str], tot
     body = cast(dict[str, Any], _signals_app(tmp_path).handle("/api/strategy/f1/signals", q))
     assert [r["outcome"] for r in body["rows"]] == rows
     assert body["total"] == sum(c["n"] for c in body["counts"]) == total
+
+
+@pytest.mark.parametrize(("q", "rows"), [({}, 1), ({"markets": "all"}, 2)])
+def test_signals_list_our_leagues_unless_all_markets(
+    tmp_path: Path, q: dict[str, str], rows: int
+) -> None:
+    dota = order(1, token="tokC", cid="0xdota", slug="dota2-legion1-yes-2026-11-27")
+    app = _app(tmp_path, asyncio.run(stored_run([moneyline(), smart_set(5), dota, order(2)])))
+    body = cast(dict[str, Any], app.handle("/api/strategy/f1/signals", q))
+    assert (len(body["rows"]), body["total"], body["other_markets"]) == (rows, 2, 1)
 
 
 @pytest.mark.parametrize(
@@ -1045,3 +1057,88 @@ def test_views_older_than_the_ttl_are_dropped(tmp_path: Path) -> None:
         live.stop()
     assert (live.cache.market("A"), live.cache.get("A-0")) == (None, None)
     assert live.cache.market("B") is not None
+
+
+class AskedHttp(AnyMarketHttp):
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    async def get(self, url: str, params: Sequence[tuple[str, str]]) -> HttpReply:
+        self.asked += [v for k, v in params if k == "condition_ids"]
+        return await super().get(url, params)
+
+
+@pytest.mark.parametrize(
+    ("live", "name"),
+    [
+        (True, ("Lakers vs. Celtics", "Celtics")),
+        (False, ("NBA · LAL vs BOS · 27 Nov", "outcome 1")),
+    ],
+)
+def test_signals_rows_take_gamma_names_for_markets_named_nowhere_else(
+    tmp_path: Path, live: bool, name: tuple[str, str]
+) -> None:
+    cid = "0x" + "d1" * 32
+    nba = order(1, token=f"{cid}-1", cid=cid, slug="nba-lal-bos-2026-11-27")
+    events = asyncio.run(stored_run([moneyline(), smart_set(5), nba, order(2)]))
+    http = AskedHttp()
+    prices = LivePrices(http, FixedClock(NOW)) if live else None
+    if prices is not None:
+        prices.start()
+    try:
+        app = _app(tmp_path, events, live=prices)
+        rows = cast(dict[str, Any], app.handle(SIGNALS, {}))["rows"]
+    finally:
+        if prices is not None:
+            prices.stop()
+    named = {r["condition_id"]: (r["title"], r["market_outcome"]) for r in rows}
+    assert named == {cid: name, "0xcond1": ("Arsenal vs Chelsea?", "Arsenal")}
+    assert set(http.asked) == ({cid} if live else set())  # the paper store names 0xcond1
+
+
+class BlockingLive(LivePrices):
+    """A ``view`` that waits until ``release``, as a slow Gamma fetch would."""
+
+    def __init__(self) -> None:
+        super().__init__(AnyMarketHttp(), FixedClock(NOW))
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def view(self, markets: Any, tokens: Any, *, wait: float) -> None:
+        self.entered.set()
+        self.release.wait(timeout=10)
+
+
+def test_a_refresh_applies_while_a_signals_request_waits_on_names(tmp_path: Path) -> None:
+    cid = "0x" + "d1" * 32
+    inputs = [
+        moneyline(),
+        smart_set(5),
+        order(1, token=f"{cid}-1", cid=cid, slug="nba-lal-bos-2026-11-27"),
+        order(2),
+        order(3, size="50", seen=T0 - H + M),
+    ]
+    stored = asyncio.run(stored_run(inputs))
+    cut = stored.index(inputs[-1])
+    clock, live = FixedClock(NOW), BlockingLive()
+    live.start()
+    try:
+        app = _app(tmp_path, stored[:cut], clock=clock, live=live)
+        got: dict[str, Any] = {}
+        request = threading.Thread(target=lambda: got.update(body=app.handle(SIGNALS, {})))
+        request.start()
+        assert live.entered.wait(timeout=5)
+        asyncio.run(_write(tmp_path / "paper.sqlite", stored[cut:]))
+        clock.set(NOW + M)
+        refresh = threading.Thread(target=lambda: got.update(refreshed=app.refresh_paper()))
+        refresh.start()
+        refresh.join(timeout=5)
+        assert not refresh.is_alive() and got["refreshed"]
+        assert request.is_alive()  # still waiting on names
+        live.release.set()
+        request.join(timeout=5)
+    finally:
+        live.release.set()
+        live.stop()
+    assert len(got["body"]["rows"]) == 2  # built before the refresh
+    assert len(cast(dict[str, Any], app.handle(SIGNALS, {}))["rows"]) == 3

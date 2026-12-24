@@ -99,6 +99,7 @@ from polymake.store.sqlite import SqliteEventStore
 from polymake.strategy.engine import DEFAULT_PORTFOLIO
 from polymake.wallets.config import WalletsConfig
 from polymake.wallets.history import History, fold
+from polymake.wallets.parse import league_of
 from polymake.wallets.scorers import describe as describe_scorer
 from polymake.wallets_cli import load_config as load_wallets_config
 
@@ -447,10 +448,13 @@ class SignalReplay:
     def __init__(
         self, followings: Sequence[Following], discovery: DiscoveryConfig | None = None
     ) -> None:
+        discovery = discovery or DiscoveryConfig()
         self.log = SignalLog(
             [Followed(f.name or "", f.max_rank, skip_reasons(f.rule)) for f in followings],
             default_portfolio=DEFAULT_PORTFOLIO,
-            not_followed=_not_followed(discovery or DiscoveryConfig()),
+            not_followed=_not_followed(discovery),
+            leagues=[lg.code for lg in discovery.leagues],
+            league_of=league_of,
         )
         self._engine = SignalEngine(followings, observer=self._observe)
 
@@ -916,10 +920,15 @@ class App:
         return detail
 
     def _signals(self, name: str, q: Mapping[str, str]) -> object:
+        unnamed: list[str] = []
         with self._signals_lock:  # a refresh may be applying new events to the replay
-            return self._signals_view(name, q)
+            body = self._signals_view(name, q, unnamed.extend)
+        self._name_rows(cast(list[Json], body["rows"]), unnamed)  # may wait: not under the lock
+        return body
 
-    def _signals_view(self, name: str, q: Mapping[str, str]) -> object:
+    def _signals_view(
+        self, name: str, q: Mapping[str, str], show: Callable[[list[str]], None]
+    ) -> Json:
         paper = self.data.paper
         if paper.book is None:
             raise BadRequest(paper.missing or "no paper store")
@@ -934,19 +943,48 @@ class App:
             end=_instant(q.get("to"), end=True),
             limit=_int(q.get("limit"), 500),
             everyone=q.get("orders") == "all",
+            all_markets=q.get("markets") == "all",
             names=self._names,
+            show=show,
         )
         if view is None:
             raise BadRequest(f"unknown strategy {name!r}")
         return {**view, "loaded_at": self.data.loaded_at.isoformat(), "replay_s": paper.replay_s}
 
     def _names(self, condition_id: str, token_id: str) -> tuple[str | None, str | None]:
-        """A market's title and outcome name from the explorer's catalog, if it has them."""
+        """A market's title and outcome name: the explorer catalog's stored ones, else Gamma's
+        from the live price cache (never a slug guess)."""
         card = self.data.explorer.catalog.card(condition_id)
-        if card is None:
-            return None, None
-        outcome = card.outcome_name(token_id)
-        return card.title, None if outcome == "?" else outcome
+        title = outcome = None
+        if card is not None and (card.recorded or "title" in card.fixed):
+            title = card.title
+        if card is not None and (card.recorded or token_id in card.fixed):
+            outcome = None if (name := card.outcome_name(token_id)) == "?" else name
+        m = None if self._live is None else self._live.cache.market(condition_id)
+        if m is not None:
+            title = title or m.question
+            if outcome is None and m.outcomes is not None and token_id in m.token_ids:
+                i = m.token_ids.index(token_id)
+                outcome = m.outcomes[i] if i < len(m.outcomes) else None
+        return title or None, outcome or None
+
+    def _name_rows(self, rows: list[Json], condition_ids: list[str]) -> None:
+        """Fetch Gamma names for the rows' markets the paper store and the recording do not
+        name, then rename those rows where a stored or Gamma name is now known."""
+        cards = self.data.explorer.catalog
+        want = [c for c in condition_ids if (card := cards.card(c)) is None or not card.recorded]
+        if self._live is None or not want:
+            return
+        self._show(want[:_HOT_MAX], ())
+        fetched = set(want[:_HOT_MAX])
+        for row in rows:
+            if row["condition_id"] not in fetched:
+                continue
+            title, outcome = self._names(cast(str, row["condition_id"]), cast(str, row["token_id"]))
+            if title is not None:
+                row["title"] = title
+            if outcome is not None:
+                row["market_outcome"] = outcome
 
     # --- wallets and markets in strategy context (step W2) ------------------------------
 

@@ -228,7 +228,7 @@ async def test_replay_matches_a_paper_run_across_a_restore(tmp_path: Path) -> No
     [
         (("NBA · LAL vs BOS · 1 Dec", "BOS"), ("NBA · LAL vs BOS · 1 Dec", "BOS")),
         (("NBA · LAL vs BOS · 1 Dec", None), ("NBA · LAL vs BOS · 1 Dec", "outcome 1")),
-        ((None, None), ("Epl ars che", "outcome 1")),  # from the order's own fills
+        ((None, None), ("EPL · ARS vs CHE · 27 Nov", "outcome 1")),  # from the order's fills
     ],
 )
 async def test_an_undiscovered_market_is_named_from_the_catalog_else_its_fills(
@@ -247,3 +247,27 @@ async def test_an_undiscovered_market_is_named_from_the_catalog_else_its_fills(
     assert undiscovered["condition_id"] == "0xother"
     assert asked == [("0xother", "tokC")]  # the paper store's own names come first
     assert discovered["market_outcome"] != "?"
+
+
+DOTA = order(1, token="tokC", cid="0xdota", slug="dota2-legion1-yes-2026-11-27")
+VAGUE = order(3, token="tokE", cid="0xvague", slug="will-x-win-the-cup")  # league unknown
+PROP = order(4, token="tokF", cid="0xprop")  # an undiscovered market in one of our leagues
+
+
+@pytest.mark.parametrize(
+    ("all_markets", "listed", "shown"),
+    [
+        (False, {"0xcond1", "0xprop"}, ["0xprop"]),
+        (True, {"0xcond1", "0xdota", "0xvague", "0xprop"}, ["0xdota", "0xprop", "0xvague"]),
+    ],
+)
+async def test_rows_default_to_our_leagues_while_counts_cover_every_market(
+    all_markets: bool, listed: set[str], shown: list[str]
+) -> None:
+    events = await stored_run([*BASE, DOTA, order(2), VAGUE, PROP])
+    asked: list[list[str]] = []
+    view = await _view(events, all_markets=all_markets, show=asked.append)
+    assert {r["condition_id"] for r in view["rows"]} == listed
+    assert view["total"] == sum(c["n"] for c in view["counts"]) == view["funnel"][0]["n"] == 4
+    assert view["other_markets"] == 2
+    assert asked == [shown]  # the paper store names 0xcond1 itself
