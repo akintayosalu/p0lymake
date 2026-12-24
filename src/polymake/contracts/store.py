@@ -165,6 +165,10 @@ class BookStore(Protocol):
         """
         ...
 
+    async def newest_book_at(self) -> datetime | None:
+        """The newest stored band event's ``ts``; ``None`` when none is stored."""
+        ...
+
     @property
     def book_duplicates(self) -> int:
         """Band events ignored because their key was already stored."""

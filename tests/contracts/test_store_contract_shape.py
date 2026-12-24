@@ -88,6 +88,9 @@ class FakeBookStore:
     async def delete_book_before(self, cutoff: datetime, *, max_rows_per_step: int = 20_000) -> int:
         return 0
 
+    async def newest_book_at(self) -> datetime | None:
+        return None
+
     @property
     def book_duplicates(self) -> int:
         return 0

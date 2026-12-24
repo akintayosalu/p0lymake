@@ -567,6 +567,35 @@ def test_a_store_check_reads_new_and_replaced_recordings_like_a_load(tmp_path: P
     assert same_as_a_load() == "Spurs vs Lakers?"
 
 
+@pytest.mark.parametrize(
+    ("book_ts", "rec_stale"),
+    [
+        # the recording's events were written at T0, 40 min before now, but a book is 5 min old
+        (T0 + 35 * M, False),
+        (T0, True),
+    ],
+)
+def test_the_recording_banner_counts_book_updates(
+    tmp_path: Path, book_ts: datetime, rec_stale: bool
+) -> None:
+    asyncio.run(_write(tmp_path / "wallets.sqlite", []))
+    asyncio.run(_write(tmp_path / "events.sqlite", [make_discovered()]))
+    app = _recorded_app(tmp_path, FixedClock(T0 + 40 * M))
+
+    def notes() -> list[str]:
+        return [n for n in _health(app)["stale"] if n.startswith("recording's")]
+
+    assert notes()
+    asyncio.run(_write(tmp_path / "events.sqlite", [make_band_snapshot(ts=book_ts)]))
+    assert app.refresh_stores()
+    assert bool(notes()) is rec_stale
+    newest = _health(app)["newest"]
+    assert (newest["recording_events"], newest["recording"]) == (
+        T0.isoformat(),
+        book_ts.isoformat(),
+    )
+
+
 def test_a_store_check_reloads_only_a_changed_wallets_store(tmp_path: Path) -> None:
     app = _wallets_app(tmp_path)
     loaded_at = app.data.loaded_at

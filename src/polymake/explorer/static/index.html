@@ -476,7 +476,7 @@ function renderPaperList() {
   el.querySelectorAll(".card[data-k]").forEach((c) => c.onclick = () => openPaper(c.dataset.k));
 }
 
-const signalCell = (r) => r.wallet ? `<a href="#" data-wallet="${esc(r.wallet)}" class="mono">${esc(short(r.wallet))}</a> <span class="muted">#${r.rank ?? "–"}</span>` : "–";
+const signalCell = (r) => r.wallet ? `<a href="#" data-wallet="${esc(r.wallet)}" class="mono" title="The smart wallet whose buy this trade copied (rank #${r.rank ?? "–"} in its set at the time). Opens the wallet.">${esc(short(r.wallet))}</a> <span class="muted">#${r.rank ?? "–"}</span>` : "–";
 const clip = (t, n) => t.length > n ? t.slice(0, n - 1) + "…" : t;
 const nameCell = (r) => `<a href="#" data-market="${esc(r.condition_id)}" title="${esc(r.name)}">${esc(clip(r.title, 44))} · ${esc(r.outcome)}</a>`;
 function plan(x) {
@@ -505,7 +505,7 @@ const posCols = [
   { h: "If sold now", num: true, f: (r) => usd(r.if_sold_now, true), cls: (r) => cls(r.if_sold_now), v: (r) => r.if_sold_now },
   { h: "Realized", num: true, f: (r) => r.realized ? usd(r.realized, true) : "–", cls: (r) => cls(r.realized), v: (r) => r.realized },
   { h: "Exit plan", f: (r) => plan(r.exit_plan) },
-  { h: "Signal", f: signalCell, v: (r) => r.rank },
+  { h: "Copied from", f: signalCell, v: (r) => r.rank },
 ];
 const tradeCols = [
   { h: "Entered", f: (r) => when(r.entered_at), v: (r) => r.entered_at },
@@ -518,7 +518,7 @@ const tradeCols = [
   { h: "Proceeds", num: true, f: (r) => usd(r.proceeds), v: (r) => r.proceeds },
   { h: "Fees", num: true, f: (r) => usd(r.fees), v: (r) => r.fees },
   { h: "P&L", num: true, f: (r) => usd(r.pnl, true), cls: (r) => cls(r.pnl), v: (r) => r.pnl },
-  { h: "Signal", f: signalCell, v: (r) => r.rank },
+  { h: "Copied from", f: signalCell, v: (r) => r.rank },
 ];
 function paperTable(el, cols, rows, sk, empty, nav = DEFAULT_NAV) {
   const draw = () => {
