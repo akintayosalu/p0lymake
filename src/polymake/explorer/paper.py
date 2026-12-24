@@ -138,6 +138,7 @@ class PaperBook:
         self._intents: dict[UUID, OrderIntent] = {}
         self._trades: dict[UUID, _Trade] = {}
         self._days: dict[str, set[date]] = {n: set() for n in names}
+        self._series: dict[str, list[tuple[datetime, Decimal]]] = {n: [] for n in names}
         for e in stored:
             self._apply(e)
 
@@ -147,6 +148,10 @@ class PaperBook:
 
     def open_tokens(self) -> list[str]:
         return sorted({t for book in self._books.values() for t in book.positions})
+
+    def realized_series(self, name: str) -> list[tuple[datetime, Decimal]]:
+        """``(at, cumulative realized)`` after each close (exit fill or settlement)."""
+        return list(self._series.get(name, ()))
 
     # --- fold ------------------------------------------------------------------------------
 
@@ -218,6 +223,7 @@ class PaperBook:
         trade.closes.append(close)
         trade.realized += pnl
         self._days[name].add(e.ts.date())
+        self._series[name].append((e.ts, self._books[name].realized))
         if after is None:
             trade.closed_at = e.ts
 

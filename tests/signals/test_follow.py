@@ -8,9 +8,16 @@ from typing import Any
 
 import pytest
 
-from polymake.contracts.plugins import RuleSkip, SignalProposal, SignalRule, SmartTrade
+from polymake.contracts.plugins import (
+    PluginRef,
+    RuleSkip,
+    SignalProposal,
+    SignalRule,
+    SmartTrade,
+)
 from polymake.events import SetRef, Side, Sport, WalletTrade, WalletTradeSeenPayload
 from polymake.events.market import MarketContext
+from polymake.signals.rules import REGISTRY, UnknownRuleError, describe
 from polymake.signals.rules.follow import RULES, FollowRule
 from tests.conftest import T0
 
@@ -141,3 +148,36 @@ def test_registry_resolves_both_follow_versions(version: str, minimum: Decimal) 
     rule = resolve(PluginRef(kind="signal_rule", definition_id="follow", version=version))
     assert rule.version == version
     assert rule.min_notional == minimum  # type: ignore[attr-defined]
+
+
+BAND = "10\N{EN DASH}90¢"
+
+
+@pytest.mark.parametrize(
+    ("version", "short", "in_text"),
+    [
+        ("1", "Copy pre-kickoff buys ≥ $25", ["10 min", BAND, "two-sided", "repeat", "$25"]),
+        ("2", "Copy pre-kickoff buys ≥ $1,000", ["10 min", BAND, "$1,000"]),
+    ],
+)
+def test_describe_follow(version: str, short: str, in_text: list[str]) -> None:
+    d = describe(PluginRef(kind="signal_rule", definition_id="follow", version=version))
+    assert d.short == short
+    assert all(s in d.text for s in in_text), d.text
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        PluginRef(kind="signal_rule", definition_id="follow", version="9"),
+        PluginRef(kind="wallet_scorer", definition_id="follow", version="1"),
+    ],
+)
+def test_describe_unknown_rule(ref: PluginRef) -> None:
+    with pytest.raises(UnknownRuleError):
+        describe(ref)
+
+
+def test_every_registered_rule_is_described() -> None:
+    for d, v in REGISTRY:
+        assert describe(PluginRef(kind="signal_rule", definition_id=d, version=v)).short

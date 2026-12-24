@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 
-from polymake.contracts.plugins import PluginRef, SignalRule
+from polymake.contracts.plugins import Description, PluginRef, SignalRule
+from polymake.signals.rules.follow import DESCRIPTIONS as _FOLLOW_TEXT
 from polymake.signals.rules.follow import RULES as _FOLLOW
 
-__all__ = ["REGISTRY", "UnknownRuleError", "resolve"]
+__all__ = ["REGISTRY", "UnknownRuleError", "describe", "resolve"]
 
 
 class UnknownRuleError(LookupError):
@@ -15,6 +16,7 @@ class UnknownRuleError(LookupError):
 
 
 REGISTRY: Mapping[tuple[str, str], Callable[[], SignalRule]] = {**_FOLLOW}
+_DESCRIPTIONS: Mapping[tuple[str, str], Description] = {**_FOLLOW_TEXT}
 
 
 def resolve(ref: PluginRef) -> SignalRule:
@@ -23,3 +25,10 @@ def resolve(ref: PluginRef) -> SignalRule:
     if ref.kind != "signal_rule" or factory is None:
         raise UnknownRuleError(f"no signal rule {ref.definition_id}@{ref.version}")
     return factory()
+
+
+def describe(ref: PluginRef) -> Description:
+    text = _DESCRIPTIONS.get((ref.definition_id, ref.version))
+    if ref.kind != "signal_rule" or text is None:
+        raise UnknownRuleError(f"no signal rule {ref.definition_id}@{ref.version}")
+    return text

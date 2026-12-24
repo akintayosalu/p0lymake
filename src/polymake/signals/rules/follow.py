@@ -16,10 +16,16 @@ from datetime import timedelta
 from decimal import Decimal
 from functools import partial
 
-from polymake.contracts.plugins import RuleSkip, SignalProposal, SignalRule, SmartTrade
+from polymake.contracts.plugins import (
+    Description,
+    RuleSkip,
+    SignalProposal,
+    SignalRule,
+    SmartTrade,
+)
 from polymake.events.primitives import Side
 
-__all__ = ["RULES", "FollowRule"]
+__all__ = ["DESCRIPTIONS", "RULES", "FollowRule"]
 
 _MIN_NOTIONAL: Mapping[str, Decimal] = {"1": Decimal(25), "2": Decimal(1000)}
 _MARKET_TYPE = "moneyline"
@@ -88,4 +94,26 @@ class FollowRule:
 
 RULES: Mapping[tuple[str, str], Callable[[], SignalRule]] = {
     ("follow", v): partial(FollowRule, v) for v in _MIN_NOTIONAL
+}
+
+
+def _cents(price: Decimal) -> str:
+    return f"{price * 100:.0f}"
+
+
+def _describe(version: str) -> Description:
+    notional = f"${_MIN_NOTIONAL[version]:,.0f}"
+    minutes = f"{_CUTOFF.total_seconds() / 60:.0f} min"
+    band = f"{_cents(_MIN_PRICE)}\N{EN DASH}{_cents(_MAX_PRICE)}¢"
+    text = (
+        f"Copies a smart wallet's {_MARKET_TYPE} BUY when we see it at least {minutes} before "
+        f"kickoff, its average price is {band} and its size times price is at least {notional}. "
+        "Skips two-sided buys (the wallet already bought another outcome of that market) and "
+        "repeats (this wallet and market already produced a signal)."
+    )
+    return Description(short=f"Copy pre-kickoff buys ≥ {notional}", text=text)
+
+
+DESCRIPTIONS: Mapping[tuple[str, str], Description] = {
+    ("follow", v): _describe(v) for v in _MIN_NOTIONAL
 }

@@ -1,6 +1,7 @@
-"""Stored paper events for the explorer's Paper tab tests: one moneyline, one following.
+"""Stored paper events for the explorer's paper and strategy tests: one moneyline.
 
 Entry ``n`` has its own signal and entry ids; exits and settlements name the entry they close.
+Portfolio ``f1`` follows ``follow@1`` on ``sports_pnl@1``; ``FOLLOWINGS`` adds two more.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from polymake.events.order import (
 from polymake.events.position import PositionSettled, PositionSettledPayload
 from polymake.events.primitives import Component, Side
 from polymake.events.signal import SetRef, SmartFlowSignal, SmartFlowSignalPayload
+from polymake.events.wallet import SmartWalletSet, SmartWalletSetPayload, WalletScore
 from polymake.execution.fees import US_TAKER
 from polymake.explorer.paper import Limits
 from tests.conftest import T0, make_discovered
@@ -31,6 +33,36 @@ H = timedelta(hours=1)
 W1 = "0x" + "1" * 40
 LIMITS = {"f1": Limits(D(10000), 25)}
 DEFAULT = Limits(D(10000), 25)
+
+
+def _following(name: str, rule: str, scorer: str, max_rank: int | None) -> dict[str, object]:
+    sid, sv = scorer.split("@")
+    return {
+        "name": name,
+        "rule": {"definition_id": "follow", "version": rule},
+        "set": {"definition_id": sid, "version": sv},
+        **({} if max_rank is None else {"max_rank": max_rank}),
+    }
+
+
+FOLLOWINGS = [
+    _following("f1", "1", "sports_pnl@1", None),
+    _following("follow1-pnl2-top20", "1", "sports_pnl@2", 20),
+    _following("follow2-pnl1-all", "2", "sports_pnl@1", None),
+]
+"""Paper config ``followings``, in config order."""
+
+
+def smart_set(n: int, *, version: str = "1", as_of: datetime = T0 - 24 * H) -> SmartWalletSet:
+    """A stored ``sports_pnl`` set of ``n`` wallets."""
+    wallets = tuple(
+        WalletScore(wallet=f"0x{i:040x}", score=D(n - i), n_markets=30, capped=False)
+        for i in range(n)
+    )
+    payload = SmartWalletSetPayload(
+        definition_id="sports_pnl", version=version, as_of=as_of, candidates=n, wallets=wallets
+    )
+    return SmartWalletSet(ts=as_of, source=Component.WALLETS, payload=payload)
 
 
 def signal_id(n: int) -> UUID:
@@ -45,7 +77,7 @@ def us_fee(shares: Decimal, price: Decimal) -> Decimal:
     return US_TAKER.fee((FillLevel(price=price, size=shares),))
 
 
-def signal(token: str, n: int, at: datetime) -> SmartFlowSignal:
+def signal(token: str, n: int, at: datetime, following: str = "f1") -> SmartFlowSignal:
     return SmartFlowSignal(
         event_id=signal_id(n),
         ts=at,
@@ -66,7 +98,7 @@ def signal(token: str, n: int, at: datetime) -> SmartFlowSignal:
             trade_vwap=D("0.40"),
             trade_size=D(500),
             seen_at=at,
-            following="f1",
+            following=following,
         ),
     )
 
@@ -79,9 +111,10 @@ def entry(
     token: str = "tokA",
     n: int = 0,
     at: datetime = T0 - 3 * H,
+    portfolio: str = "f1",
 ) -> list[EventBase]:
     """Signal, entry intent (take-profit 0.70) and its fill."""
-    sig = signal(token, n, at)
+    sig = signal(token, n, at, portfolio)
     intent = OrderIntent(
         event_id=entry_id(n),
         ts=at,
@@ -90,7 +123,7 @@ def entry(
         payload=OrderIntentPayload(
             purpose="entry",
             reason="entry",
-            portfolio="f1",
+            portfolio=portfolio,
             strategy_id="fixed",
             strategy_version="2",
             token_id=token,
@@ -140,6 +173,7 @@ def exit_(
     *,
     token: str = "tokA",
     n: int = 0,
+    portfolio: str = "f1",
 ) -> list[EventBase]:
     intent = OrderIntent(
         event_id=UUID(int=100 + k),
@@ -149,7 +183,7 @@ def exit_(
         payload=OrderIntentPayload(
             purpose="exit",
             reason=reason,
-            portfolio="f1",
+            portfolio=portfolio,
             strategy_id="fixed",
             strategy_version="2",
             token_id=token,
@@ -165,13 +199,19 @@ def exit_(
 
 
 def settled(
-    shares: str, payout: str, at: datetime, *, token: str = "tokA", n: int = 0
+    shares: str,
+    payout: str,
+    at: datetime,
+    *,
+    token: str = "tokA",
+    n: int = 0,
+    portfolio: str = "f1",
 ) -> PositionSettled:
     return PositionSettled(
         ts=at,
         source=Component.WATCHERS,
         payload=PositionSettledPayload(
-            portfolio="f1",
+            portfolio=portfolio,
             entry_intent_id=entry_id(n),
             token_id=token,
             condition_id="0xcond1",

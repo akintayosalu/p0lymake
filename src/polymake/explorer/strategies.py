@@ -1,0 +1,140 @@
+"""Read-only strategy views for the explorer's Strategies tab: one per paper following.
+
+Pure. Names and texts are each rule's and scorer's ``describe`` (built from their pinned
+constants; ``polymake.explorer_cli`` looks them up), never free text, so they cannot drift
+from the definitions. The numbers are the portfolio summary ``PaperBook`` gives the Paper tab.
+Plan: docs/plans/strategies-explorer.md.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+
+from polymake.contracts.plugins import Description, PluginRef
+from polymake.events.wallet import SmartWalletSet
+from polymake.explorer.paper import Marks, PaperBook
+
+__all__ = ["StrategySpec", "strategy_detail", "strategy_rows"]
+
+Json = dict[str, object]
+_SUMMARY = (
+    "bankroll",
+    "equity",
+    "realized",
+    "unrealized",
+    "if_sold_now",
+    "unmarked",
+    "fees",
+    "open",
+    "max_open",
+    "closed",
+    "won",
+    "lost",
+)
+
+
+@dataclass(frozen=True)
+class StrategySpec:
+    """A paper following with its rule's and scorer's descriptions."""
+
+    name: str
+    rule_ref: PluginRef
+    set_ref: PluginRef
+    max_rank: int | None
+    rule: Description
+    wallet_set: Description
+
+    @property
+    def set_key(self) -> tuple[str, str]:
+        return (self.set_ref.definition_id, self.set_ref.version)
+
+    @property
+    def cut(self) -> str:
+        return "all" if self.max_rank is None else f"top {self.max_rank}"
+
+    @property
+    def title(self) -> str:
+        return f"{self.rule.short} · {self.wallet_set.short} · {self.cut}"
+
+    @property
+    def text(self) -> str:
+        follows = (
+            "Follows every wallet in the newest set."
+            if self.max_rank is None
+            else f"Follows the top {self.max_rank} wallets of the newest set."
+        )
+        return f"{self.rule.text} {self.wallet_set.text} {follows}"
+
+
+def _newest(sets: Iterable[SmartWalletSet]) -> dict[tuple[str, str], SmartWalletSet]:
+    """The newest set (by ``as_of``; the later written on a tie) of each scorer."""
+    newest: dict[tuple[str, str], SmartWalletSet] = {}
+    for s in sets:
+        key = (s.payload.definition_id, s.payload.version)
+        held = newest.get(key)
+        if held is None or s.payload.as_of >= held.payload.as_of:
+            newest[key] = s
+    return newest
+
+
+def _row(
+    book: PaperBook,
+    marks: Marks,
+    newest: dict[tuple[str, str], SmartWalletSet],
+    spec: StrategySpec,
+) -> Json:
+    s = newest.get(spec.set_key)
+    size = 0 if s is None else len(s.payload.wallets)
+    if spec.max_rank is not None:
+        size = min(size, spec.max_rank)
+    summary = book.summary(spec.name, marks) or {}
+    won, lost = summary.get("won"), summary.get("lost")
+    win_rate = None
+    if isinstance(won, int) and isinstance(lost, int) and won + lost:
+        win_rate = won / (won + lost)
+    return {
+        "name": spec.name,
+        "title": spec.title,
+        "text": spec.text,
+        "rule": f"{spec.rule_ref.definition_id}@{spec.rule_ref.version}",
+        "wallet_set": "@".join(spec.set_key),
+        "max_rank": spec.max_rank,
+        "set_size": size,
+        "set_as_of": None if s is None else s.payload.as_of.isoformat(),
+        "set_note": "no set yet" if s is None else None,
+        **{k: summary.get(k) for k in _SUMMARY},
+        "win_rate": win_rate,
+    }
+
+
+def strategy_rows(
+    book: PaperBook,
+    marks: Marks,
+    sets: Iterable[SmartWalletSet],
+    strategies: Sequence[StrategySpec],
+) -> list[Json]:
+    """One row per strategy, in the given (config) order."""
+    newest = _newest(sets)
+    return [_row(book, marks, newest, spec) for spec in strategies]
+
+
+def strategy_detail(
+    book: PaperBook,
+    marks: Marks,
+    sets: Iterable[SmartWalletSet],
+    spec: StrategySpec,
+) -> Json | None:
+    """The strategy's row plus its realized series, open positions and closed trades."""
+    detail = book.detail(spec.name, marks)
+    if detail is None:
+        return None
+    return {
+        **_row(book, marks, _newest(sets), spec),
+        "series": [
+            {"at": at.isoformat(), "realized": float(round(realized, 2))}
+            for at, realized in book.realized_series(spec.name)
+        ],
+        "positions": detail["positions"],
+        "trades": detail["trades"],
+    }

@@ -9,13 +9,13 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
 
-from polymake.contracts.plugins import ScoringInput
+from polymake.contracts.plugins import Description, ScoringInput
 from polymake.events.wallet import TokenClose, WalletPosition, WalletScore, WalletTrade
 from polymake.wallets.history import known_at
 from polymake.wallets.parse import league_of
-from polymake.wallets.scorers.common import MarketMakerRule, is_market_maker
+from polymake.wallets.scorers.common import MarketMakerRule, is_market_maker, leagues_text
 
-__all__ = ["PreKickoffV1"]
+__all__ = ["DESCRIPTIONS", "PreKickoffV1"]
 
 LEAGUES = frozenset({"nba", "nfl", "epl", "lal", "bun", "sea", "fl1", "ucl"})
 LOOKBACK = timedelta(days=180)
@@ -92,3 +92,17 @@ def _score_wallet(
         return None
     score = mean.quantize(_QUANTUM, rounding=ROUND_HALF_EVEN)
     return WalletScore(wallet=wallet, score=score, n_markets=n, capped=False)
+
+
+DESCRIPTIONS: Mapping[tuple[str, str], Description] = {
+    ("pre_kickoff", "1"): Description(
+        short="wallets that beat the closing price, ranked by average closing-line value",
+        text=(
+            f"Wallets whose pre-kickoff BUYs cover at least {MIN_MARKETS} markets in the last "
+            f"{LOOKBACK.days} days across {leagues_text(LEAGUES)}, beat the closing price by "
+            f"at least {MIN_MEAN_CLV * 100:.0f}¢ on average and in at least "
+            f"{MIN_BEAT_SHARE:.0%} of those markets, and are not market makers "
+            f"({MARKET_MAKER.text()}). Ranked by the average closing-line value."
+        ),
+    )
+}
