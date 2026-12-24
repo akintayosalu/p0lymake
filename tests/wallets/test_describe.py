@@ -48,4 +48,5 @@ def test_describe_unknown_scorer(ref: PluginRef) -> None:
 
 def test_every_registered_scorer_is_described() -> None:
     for d, v in REGISTRY:
-        assert describe(_ref(d, v)).short
+        desc = describe(_ref(d, v))
+        assert desc.short and desc.points

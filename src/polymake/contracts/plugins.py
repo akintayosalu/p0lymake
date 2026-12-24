@@ -53,6 +53,8 @@ class Description:
 
     short: str
     text: str
+    points: tuple[str, ...] = ()
+    """The same definition as a few short bullet points."""
 
 
 @dataclass(frozen=True)

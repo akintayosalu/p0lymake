@@ -180,4 +180,5 @@ def test_describe_unknown_rule(ref: PluginRef) -> None:
 
 def test_every_registered_rule_is_described() -> None:
     for d, v in REGISTRY:
-        assert describe(PluginRef(kind="signal_rule", definition_id=d, version=v)).short
+        desc = describe(PluginRef(kind="signal_rule", definition_id=d, version=v))
+        assert desc.short and desc.points

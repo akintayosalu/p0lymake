@@ -58,6 +58,22 @@ class StrategySpec:
         return f"{self.rule.short} · {self.wallet_set.short} · {self.cut}"
 
     @property
+    def follows(self) -> str:
+        return (
+            "Every wallet in the newest set"
+            if self.max_rank is None
+            else f"The top {self.max_rank} wallets of the newest set"
+        )
+
+    @property
+    def points(self) -> dict[str, tuple[str, ...]]:
+        return {
+            "Copies": self.rule.points,
+            "Smart wallets": self.wallet_set.points,
+            "Follows": (self.follows,),
+        }
+
+    @property
     def text(self) -> str:
         follows = (
             "Follows every wallet in the newest set."
@@ -97,6 +113,7 @@ def _row(
         "name": spec.name,
         "title": spec.title,
         "text": spec.text,
+        "points": spec.points,
         "rule": f"{spec.rule_ref.definition_id}@{spec.rule_ref.version}",
         "wallet_set": "@".join(spec.set_key),
         "max_rank": spec.max_rank,
