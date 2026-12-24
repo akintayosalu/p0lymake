@@ -1,0 +1,39 @@
+# POLYMAKE daily wallets job: fetch, then score (replaces the Mac cron line). Started by
+# polymake-wallets.timer. A fetch that exits 1 (some wallets failed; retried next run) still
+# lets score run. Each step holds the deploy lock shared, so no deploy changes the code under it
+# (a deploy holds it exclusively; a step waits for a running deploy). The lock file is
+# deploy-owned and world-readable, which is all flock needs.
+[Unit]
+Description=POLYMAKE wallets fetch and score
+Documentation=https://github.com/akintayosalu/p0lymake/blob/main/docs/runbook-server.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=polymake
+Group=polymake
+WorkingDirectory=/srv/polymake/app
+Environment=PYTHONUNBUFFERED=1
+ExecStart=-/usr/bin/flock -s /srv/polymake/state/deploy.lock /srv/polymake/app/.venv/bin/polymake-wallets fetch --config /srv/polymake/app/config/server/wallets.toml
+ExecStart=/usr/bin/flock -s /srv/polymake/state/deploy.lock /srv/polymake/app/.venv/bin/polymake-wallets score --config /srv/polymake/app/config/server/wallets.toml
+TimeoutStartSec=3h
+Nice=10
+IOSchedulingClass=idle
+MemoryHigh=2560M
+MemoryMax=3G
+OOMScoreAdjust=500
+# Sandbox: read-only system and code, writable data only.
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/polymake/data
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes

@@ -1,0 +1,23 @@
+# Caddy (built with the caddy-ratelimit module by deploy/setup.sh) in front of the explorer.
+# Adapted from Caddy's own unit (https://github.com/caddyserver/dist, init/caddy.service).
+# DOMAIN comes from the drop-in /etc/systemd/system/caddy.service.d/domain.conf (setup.sh).
+# The Caddyfile turns the admin API off, so there is no reload: restart after a change.
+[Unit]
+Description=Caddy web server (POLYMAKE explorer proxy)
+Documentation=https://caddyserver.com/docs/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=caddy
+Group=caddy
+ExecStart=/usr/local/bin/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+TimeoutStopSec=5s
+LimitNOFILE=1048576
+PrivateTmp=true
+ProtectSystem=full
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

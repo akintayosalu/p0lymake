@@ -477,6 +477,72 @@ Operator direction: one cloud box on AWS, as simple as possible.
    recorder or paper only when their code changed: an outage over 15 min misses orders.
 6. Check: `systemctl status`, `journalctl -u ...`, `/api/health`, and the stale banner.
 
+**Operator picks (2026-12-24):** B1 a (Lightsail), B2 b (8 GB / 160 GB), B3 us-east-1 (the
+probe passed, `docs/polymarket/cloud-access.md` section 0), B4 a (Caddy, `polymake.<domain>`),
+B5 a, B6 a, B7 b, B8 a. Deploys are pull-based (picked after review, replacing an SSH push from
+GitHub Actions): the box polls `main` and deploys a commit once its CI passed. The explorer
+restarts on every deploy, and the recorder and the paper run only when their code changed.
+
+As built (2026-12-24; runbook `docs/runbook-server.md`):
+- R1 is its own PR (`paper-retention`, #145) and merges first; this branch is stacked on it.
+  `config/server/paper.toml` sets `book_retention = "P7D"`, which the paper config refuses
+  without R1.
+- Pull deploy: `polymake-deploy.timer` runs `deploy/deploy.sh --run` as `deploy` every 2 min.
+  - It fetches `origin/main` over public HTTPS (no key or token; it works once the repo is
+    public).
+  - For a new sha, it asks the public check-runs API, without a token, only while the sha is
+    new. It deploys only when there is at least one run and every run is completed `success`
+    (`deploy/ci_status.py`; a cancelled run counts as pending).
+  - `.github/workflows/ci.yml` (new) runs the checks on pushes to `main` and on pull requests,
+    with `uv sync --locked` on Python 3.12 (the server's).
+  - State lives in `/srv/polymake/state`:
+    - `deployed`: the sha the services run.
+    - `status`: the last result and its time.
+    - `skip`: a sha not tried again until removed by hand or replaced by a newer push, so a
+      bad commit can't restart the paper run every 2 min. Reasons: CI failed, precheck failed,
+      uv sync failed 3 ticks in a row (`sync-attempts`), rolled back as unhealthy, or cut off
+      while its services restarted.
+    - `trying`: the sha whose services are being restarted.
+    - `deploy.log`.
+  - A HEAD that differs from `deployed` is put back on `deployed` before any fetch (a failed
+    fetch never leaves an unvetted tree). If it equals `trying`, it is skipped.
+  - No deploy starts while the wallets job runs: each of its steps holds the deploy lock
+    shared (`flock -s`); the deploy takes it exclusively without waiting.
+  - A failed uv sync or precheck goes back to `deployed` and restarts nothing. A failed health
+    check after the restart rolls back and restarts again.
+- Restart policy: `deploy/restart_policy.py` (stdlib only), using `git diff --no-renames`. It
+  restarts a service when any module its entry point imports changed (it parses `src/`, imports
+  inside functions included), or a non-Python file beside one, its server config, or a shared
+  path (events/, contracts/, store/, `pyproject.toml`, `uv.lock`). The recorder and the paper
+  run restart only if they were running before the deploy. A rollback restarts them even if
+  they failed in between.
+- Root installs nothing the deploy user can write.
+  - `setup.sh` runs only from exactly `/root/polymake-setup`, a root-owned clone at a reviewed
+    commit.
+  - It installs units by an explicit name list, from regular root-owned files (no symlinks).
+  - It shows the `git diff` of `deploy/` since the last installed commit and asks before
+    installing; without a terminal it needs `ASSUME_YES=1`.
+  - It creates folders under `/srv/polymake` only if missing, and refuses a symlink there.
+  - A deploy reports a change to units, the Caddyfile or sudoers, but never applies it.
+- The deploy user cannot log in. Sudo allows it exactly `systemctl restart` of the three
+  services. No inbound port beyond 22 (the operator's IP only), 80 and 443, all IPv4.
+- SSH: setup turns password and keyboard-interactive logins off (already off on a stock
+  Lightsail image) and checks the result with `sshd -T`.
+- Setup enables only Caddy. The explorer is enabled in Phase A once the stores are copied. The
+  deploy timer is enabled once the repo is public. The recorder, the paper run and the wallets
+  timer are enabled in Phase B: enabled earlier, a reboot would start a second paper run beside
+  the Mac's.
+- Caddy:
+  - Built as an unprivileged user with xcaddy; xcaddy, Caddy and `caddy-ratelimit` (by commit,
+    no tags) are pinned.
+  - Admin API off: a config change needs a restart.
+  - 120 API and 60 other requests per IP a minute.
+  - GET only, bodies of at most 1 KB, HTTP/1.1 and 2 only (no UDP).
+- uv is installed from its release tarball and checked against a sha256 pinned in `setup.sh`
+  for x86_64 (Lightsail), overridable with `UV_SHA256`. The release's own `.sha256` is checked
+  too; on other architectures it is the only check.
+- `OOMScoreAdjust`: paper and recorder −500, explorer 300, wallets job 500 (plus `MemoryHigh`).
+
 ## 10. Not built
 The `status` command is not changed. Also not built: writes from the UI, controls (kill switch,
 reload in public mode), new strategies, per-following backtest runs, the Polymarket US venue,

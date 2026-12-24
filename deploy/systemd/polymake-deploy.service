@@ -1,0 +1,18 @@
+# POLYMAKE pull deploy (deploy/deploy.sh --run), started every 2 min by polymake-deploy.timer.
+# Fetches origin/main and deploys a new tip once its CI passed; restarts what changed through the
+# three sudo rules in deploy/sudoers.d/polymake-deploy. Log: /srv/polymake/state/deploy.log and
+# journalctl -u polymake-deploy.
+[Unit]
+Description=POLYMAKE deploy of origin/main
+Documentation=https://github.com/akintayosalu/p0lymake/blob/main/docs/runbook-server.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=deploy
+Group=deploy
+WorkingDirectory=/srv/polymake/app
+ExecStart=/srv/polymake/app/deploy/deploy.sh --run
+# Explorer health waits up to 15 min, twice with a rollback.
+TimeoutStartSec=45min

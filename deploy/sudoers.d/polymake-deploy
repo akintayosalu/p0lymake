@@ -1,0 +1,6 @@
+# Installed by deploy/setup.sh as /etc/sudoers.d/polymake-deploy (0440, checked with visudo).
+# The deploy user (deploy/deploy.sh --run, inside polymake-deploy.service) may restart the three
+# POLYMAKE services. Nothing else.
+deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart polymake-explorer.service, \
+    /usr/bin/systemctl restart polymake-recorder.service, \
+    /usr/bin/systemctl restart polymake-paper.service

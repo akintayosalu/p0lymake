@@ -1,0 +1,72 @@
+# Caddy in front of the POLYMAKE explorer (public mode on 127.0.0.1:8765).
+# Installed by deploy/setup.sh as /etc/caddy/Caddyfile. DOMAIN (e.g. polymake.example.com) comes
+# from the caddy unit's drop-in; Caddy gets and renews the TLS certificate itself (ports 80 and
+# 443 must be open). rate_limit needs the github.com/mholt/caddy-ratelimit module, which setup.sh
+# builds in with xcaddy. The explorer has its own gate too: at most 8 API requests at once, 503
+# beyond. Check after an edit: caddy validate --config /etc/caddy/Caddyfile (with DOMAIN set),
+# then systemctl restart caddy (the admin API is off, so there is no reload).
+{
+	# No admin API (it would listen on localhost:2019): change the config by restarting Caddy.
+	admin off
+	order rate_limit before basic_auth
+	servers {
+		# HTTP/1.1 and HTTP/2 only: no UDP 443 to open.
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			read_body 10s
+			write 60s
+			idle 2m
+		}
+	}
+}
+
+{$DOMAIN} {
+	# Per client IP (Caddy is the edge: no CDN in front). Over the limit: 429 with Retry-After.
+	rate_limit {
+		zone api {
+			match {
+				path /api/*
+			}
+			key {remote_host}
+			events 120
+			window 1m
+		}
+		zone page {
+			match {
+				not path /api/*
+			}
+			key {remote_host}
+			events 60
+			window 1m
+		}
+	}
+
+	# The explorer is read-only: GET only, and no request bodies.
+	@write not method GET
+	respond @write 405
+	request_body {
+		max_size 1KB
+	}
+
+	encode zstd gzip
+
+	header Strict-Transport-Security "max-age=31536000"
+
+	reverse_proxy 127.0.0.1:8765 {
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 30s
+		}
+	}
+
+	# The explorer is down or still loading its stores (a minute or more after a restart).
+	handle_errors 502 503 504 {
+		respond "POLYMAKE explorer is starting or busy; try again in a minute." 503
+	}
+
+	log {
+		output stderr
+		format console
+	}
+}

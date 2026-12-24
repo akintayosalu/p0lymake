@@ -1,0 +1,44 @@
+# POLYMAKE explorer in public mode on 127.0.0.1:8765, behind Caddy (deploy/Caddyfile).
+# Opens every store read-only. Loading the wallets store takes a minute or more before it
+# listens. Restarted on every deploy. Exit 2 is a config error: no restart.
+[Unit]
+Description=POLYMAKE explorer (public, read-only)
+Documentation=https://github.com/akintayosalu/p0lymake/blob/main/docs/runbook-server.md
+Wants=network-online.target
+After=network-online.target
+# No start limit: deploys restart it too; RestartSec throttles a crash loop.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=polymake
+Group=polymake
+WorkingDirectory=/srv/polymake/app
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/srv/polymake/app/.venv/bin/polymake-explorer --config /srv/polymake/app/config/server/wallets.toml --paper-config /srv/polymake/app/config/server/paper.toml --public --port 8765 --refresh-seconds 60
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2
+KillSignal=SIGINT
+TimeoutStopSec=30
+MemoryHigh=3G
+MemoryMax=4G
+OOMScoreAdjust=300
+# SQLite readers of a WAL store still write its -shm index, so the data folder stays writable.
+# Sandbox: read-only system and code, writable data only.
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/polymake/data
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

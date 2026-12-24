@@ -128,13 +128,14 @@ def dynamic_import_name(node: ast.AST) -> str | None:
 
 
 def text_files(root: Path, extra_root: Path | None = None) -> list[Path]:
-    """Every text file (any extension) under root; optionally scripts/, .github/, pyproject.toml.
+    """Every text file (any extension) under root; optionally scripts/, deploy/, config/,
+    .github/ and pyproject.toml.
 
     Binary files (NUL byte or non-UTF-8) and __pycache__ are skipped.
     """
     candidates: list[Path] = [p for p in root.rglob("*") if p.is_file()]
     if extra_root is not None:
-        for d in ("scripts", ".github"):
+        for d in ("scripts", "deploy", "config", ".github"):
             base = extra_root / d
             if base.is_dir():
                 candidates += [p for p in base.rglob("*") if p.is_file()]
@@ -644,11 +645,16 @@ def test_neg_live_flag_in_scripts_and_pyproject(tmp_path: Path) -> None:
     (repo / "src" / ROOT_PKG).mkdir(parents=True)
     (repo / "scripts").mkdir()
     (repo / "scripts" / "run.sh").write_text(f"export {LIVE_NEEDLE}=1\n", encoding="utf-8")
+    (repo / "deploy" / "systemd").mkdir(parents=True)
+    unit = repo / "deploy" / "systemd" / "x.service"
+    unit.write_text(f"[Service]\nEnvironment={LIVE_NEEDLE}=1\n", encoding="utf-8")
+    (repo / "config" / "server").mkdir(parents=True)
+    (repo / "config" / "server" / "x.toml").write_text(f"# {LIVE_NEEDLE}\n", encoding="utf-8")
     (repo / "pyproject.toml").write_text(f"# {LIVE_NEEDLE}\n", encoding="utf-8")
     (repo / "docs").mkdir()
     (repo / "docs" / "n.md").write_text(LIVE_NEEDLE, encoding="utf-8")
     v = check_live_flag(repo / "src", repo)
-    assert len(v) == 2, v
+    assert len(v) == 4, v
 
 
 def test_neg_feed_status_in_yaml_under_src(tmp_path: Path) -> None:

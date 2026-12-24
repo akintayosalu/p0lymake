@@ -1,0 +1,41 @@
+# Server paper trading config (deploy/systemd/polymake-paper.service; docs/runbook-server.md).
+# Paper only: no real orders. No credentials belong here. Same keys as config/paper.toml; the
+# followings must match the store copied from the Mac (runbook-server Phase B).
+config_version = 1
+
+wallets_config = "/srv/polymake/app/config/server/wallets.toml"
+
+# setup.sh creates the folder; `run` never does. The lock file and the KILL file live beside it.
+store_path = "/srv/polymake/data/paper/paper.sqlite"
+kill_file = "KILL"
+
+# Band books older than this are deleted hourly (B7). Restore and marks need only recent books.
+book_retention = "P7D"
+
+strategy = { definition_id = "fixed", version = "2" }
+fee = "us"
+tick_seconds = 10
+
+[portfolio]
+bankroll = 10000
+per_market = "0.03"
+per_sport = "0.25"
+total = "0.50"
+max_open = 25
+daily_loss = "0.05"
+
+[[followings]]
+name = "follow1-pnl1-all"
+rule = { definition_id = "follow", version = "1" }
+set = { definition_id = "sports_pnl", version = "1" }
+
+[[followings]]
+name = "follow1-pnl2-top20"
+rule = { definition_id = "follow", version = "1" }
+set = { definition_id = "sports_pnl", version = "2" }
+max_rank = 20
+
+[[followings]]
+name = "follow2-pnl1-all"
+rule = { definition_id = "follow", version = "2" }
+set = { definition_id = "sports_pnl", version = "1" }
