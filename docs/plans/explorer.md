@@ -5,13 +5,13 @@ market and see which smart wallets bet on it. Operator request during the Phase 
 ("we are missing something"); no trading path, nothing written to any store.
 
 ## What it does
-- **Wallets tab.** Pick a wallet set (any configured scorer, e.g. `sports_pnl@2`), the day it
-  is scored as of (in memory, history cut at that midnight UTC, same as the backtest's
-  re-scoring), a rank range, and a trade window. Each wallet shows bets, staked dollars, the
-  share staked in recorded moneylines, won–lost and P&L on resolved bets. Click one for its bets
-  (one bet = a wallet's fills on one outcome in the window): minutes before kickoff, staked,
-  average price, sales, result, P&L to the result, the Data API's all-time position P&L, and
-  every fill.
+- **Wallets tab.** Pick a wallet set (any configured scorer, e.g. `sports_pnl@2`), its stored
+  set (the newest, or an earlier one), a rank range, and a trade window (revised 2026-12-24:
+  `docs/plans/strategies-explorer.md` 7b). Each wallet shows bets, staked dollars, the share
+  staked in recorded moneylines, won–lost and P&L on resolved bets, and Polymarket's P&L. Click
+  one for its bets (one bet = a wallet's fills on one outcome from its first buy on, in the
+  window when that buy is): minutes before kickoff, staked, average price, sales, result, P&L
+  to the result, Polymarket's position P&L, and every fill.
 - **Markets tab.** Every market the picked wallets bet on in the window, with the money split
   by outcome. Click one for each wallet's bet on it. "Include ranked + every other stored
   wallet" widens either tab to all ~1,000 wallets in the wallets store.
@@ -26,11 +26,12 @@ market and see which smart wallets bet on it. Operator request during the Phase 
 
 ## Data and limits
 - Wallet trades and positions come from the wallets store; market names, kickoffs and results
-  from the recording store (moneylines only). Markets outside the recording show their slug,
-  "outcome N", no kickoff and result "pending"; their Data API position P&L still shows.
+  from the recording store (moneylines only). Markets outside the recording are named from
+  their slugs (sides only where the slug shape's outcome order is verified, else "outcome N"),
+  have no kickoff, and take their result from the stored positions when every wallet's agree
+  (section 7b of `docs/plans/strategies-explorer.md`), else "pending".
 - Trades are what `polymake-wallets fetch` stored: about the last week for capped wallets.
-- Loaded once at start (about 40 s); "Reload data" re-reads every store. A wallet set is scored
-  the first time it is asked for (a second or two) and cached.
+- Loaded once at start (about 40 s); "Reload data" re-reads every store. Smart sets are the stored ones, read at load.
 - Paper: the stored events are folded in write order with the shared `Portfolio`
   (`events/portfolio.py`), bankroll and `max_open` from the paper config's settings per
   following, so equity, realized and fees match `polymake-paper status`. Each change in a
@@ -80,7 +81,7 @@ explorer still runs, without kickoffs or results. Deep links: `#wallet=0x…`, `
 `#paper=<portfolio>`.
 
 JSON routes (GET): `/api/meta`, `/api/wallets`, `/api/wallet?wallet=`, `/api/markets`,
-`/api/market?cid=`; filters `scorer`, `as_of`, `rank_from`, `rank_to`, `scope=all`, `start`,
+`/api/market?cid=`; filters `scorer`, `set` (a stored set id; default the newest), `rank_from`, `rank_to`, `scope=all`, `start`,
 `end` (dates, end inclusive), and for markets `q`, `league`, `recorded_only=1`.
 Paper: `/api/paper` (every portfolio's summary, or `available: false` and why), and
 `/api/paper/<portfolio>` or `/api/paper?portfolio=` (summary plus `positions` and `trades`).

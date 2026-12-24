@@ -314,6 +314,39 @@ imports later.
 | X8 | Wallet ids in public mode | **a** short form everywhere, mapped back on the server; **b** full addresses (public on-chain anyway) | **a** (as in `docs/results.md`) |
 | X9 | Prices for markets with no stored book (added 2026-12-24) | **a** paper positions keep the paper run's saved books; recorder books where fresh; public APIs only for the rest; **b** live API prices for everything, paper positions included | **a** (picked by the operator 2026-12-24) |
 
+## 7b. Wallets tab revisions (operator, 2026-12-24)
+Approved 2026-12-24; built before W1/W2 on the existing Wallets and Markets tabs.
+1. **Stored sets, not rescoring.** Each scorer's current set is its newest stored
+   `wallet.smart_set` in the wallets store (by `as_of`, the later written on a tie); a dropdown
+   lists its previous stored sets, newest first, by `as_of` (UTC). The "as of" date picker and
+   in-memory rescoring are gone (rescoring today's pool at past dates gave survivorship bias).
+   Wallets, Markets and the wallet page's ranks all use the selection; a scorer with no stored
+   set shows an empty table with a note. Rank range and "all wallets" stay.
+2. **Results for all markets.** The recording's winner first. Otherwise one verdict per
+   market from every wallet's latest stored position rows: `current_price` exactly 1 votes won,
+   exactly 0 votes lost, from any run. A CLOSED row can hold a frozen pre-result price, so any
+   conflict (two tokens at 1, a token at both 1 and 0) or any 0.5 leaves the market pending;
+   "half" comes only from the recording (voids from positions are not verified). Bets and the
+   Markets tab use the same verdict. Real store, 2026-12-24: of 684,760 latest CLOSED rows,
+   1,328 are not at 0 or 1 and 534 are at 0.5; no market had conflicting votes. A Gamma fallback
+   through `explorer/prices.py` comes when the live-price cache is wired (W2); no network calls
+   until then.
+3. **Whole bets.** A bet is in the date range when its first buy is; every fill from that buy
+   on counts, also after the range (sales before it do not). Tokens with no buy in the range
+   are not bets in it. A bet that sold more than it bought (older shares) shows "partial
+   history" and no P&L of ours. The Markets tab uses the same bets and results.
+4. **Polymarket P&L.** Each bet shows the latest stored position's `total_pnl`, summed per
+   wallet row and in the wallet summary, beside our P&L. No stored position: blank.
+5. **Capped badge.** Wallets whose fetch hit the page cap show "capped" (row and page), with
+   a tooltip that their trade history may be incomplete.
+6. **Wallet page.** A Polymarket profile link beside the id (new tab, `noopener noreferrer`),
+   and "In wallet sets: sports_pnl@1 #12 · sports_pnl@2 —" from the selected stored sets.
+
+Added the same day (operator naming pick c, part a): markets outside the recording are named
+from their slugs ("NBA · LAL vs BOS · 20 Dec · Spread home 3.5"), with side names only for the
+slug shapes whose outcome order the recorded fixtures confirm, else "outcome N"; the raw slug
+shows on hover. The Markets tab gets a one-line description.
+
 ## 8. Risks and open questions
 - **Snapshot frequency** decides how much M1 saves. A busy token with no snapshot for 2 h still
   needs its whole window read. Whether `book` is re-sent mid-stream is open in

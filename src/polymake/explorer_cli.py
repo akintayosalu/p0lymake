@@ -2,7 +2,9 @@
 
 Loads the wallets store and, if it is reachable, the recording store once (both read-only),
 then serves ``explorer/static/index.html`` and a small JSON API on 127.0.0.1 only. Smart
-sets are scored in memory per (scorer, as-of day) on first use and cached. With a paper
+sets are the ``wallet.smart_set`` events stored in the wallets store (the newest per scorer
+by default, or a picked earlier one); nothing is rescored, so no set is built from today's
+wallet pool at a past date. With a paper
 config whose store exists, the paper store is read too, read-only and without its lock (safe
 while ``polymake-paper run`` writes it). Top-level module: it wires wallets scoring and the
 paper config to the explorer views. Plans: docs/plans/explorer.md,
@@ -16,7 +18,6 @@ import asyncio
 import json
 import logging
 import sys
-import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
@@ -27,7 +28,6 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from polymake._cli import ConfigError, SystemClock, configure_stderr_logging
 from polymake.backtest.config import FollowingConfig
-from polymake.backtest.replay import SimClock
 from polymake.contracts.clock import Clock
 from polymake.contracts.plugins import PluginRef
 from polymake.events.base import EventBase
@@ -46,7 +46,15 @@ from polymake.events.wallet import (
 )
 from polymake.explorer.paper import Fee, Limits, Marks, PaperBook
 from polymake.explorer.strategies import StrategySpec, strategy_detail, strategy_rows
-from polymake.explorer.views import Catalog, Explorer, Picked, pick
+from polymake.explorer.views import (
+    Catalog,
+    Explorer,
+    Picked,
+    pick,
+    rank_in,
+    set_json,
+    stored_sets,
+)
 from polymake.paper import MARK_MAX_AGE, fee_model, markets_by_token, sibling, stored_marks
 from polymake.paper_config import PaperConfig
 from polymake.paper_config import load_config as load_paper_config
@@ -54,7 +62,6 @@ from polymake.signals.rules import describe as describe_rule
 from polymake.store.sqlite import SqliteEventStore
 from polymake.wallets.config import WalletsConfig
 from polymake.wallets.history import History, fold
-from polymake.wallets.score import score_all
 from polymake.wallets.scorers import describe as describe_scorer
 from polymake.wallets_cli import load_config as load_wallets_config
 
@@ -104,30 +111,37 @@ class _Loaded:
     recording: bool
     loaded_at: datetime
     paper: _Paper
+    sets: Mapping[str, Sequence[SmartWalletSet]]
+    """Stored smart sets per scorer label, newest first."""
 
 
 def _midnight(d: date) -> datetime:
     return datetime.combine(d, time(), tzinfo=UTC)
 
 
-async def _read(cfg: WalletsConfig, clock: Clock) -> tuple[History, Sequence[EventBase], bool]:
+_Read = tuple[History, list[SmartWalletSet], Sequence[EventBase], bool]
+
+
+async def _read(cfg: WalletsConfig, clock: Clock) -> _Read:
     store = await SqliteEventStore.open_read_only(cfg.store_path, clock=clock)
     try:
-        types = [WalletPositionsFetched, WalletTradesFetched, ClosesResolved]
-        history = fold([se.event async for se in store.replay(types=types)])
+        types = [WalletPositionsFetched, WalletTradesFetched, ClosesResolved, SmartWalletSet]
+        events = [se.event async for se in store.replay(types=types)]
     finally:
         await store.close()
+    history = fold(events)
+    sets = [e for e in events if isinstance(e, SmartWalletSet)]
     path = cfg.recording_store_path
     if path is None or not path.is_file():
         _log.warning("recording store %s not reachable: no recorded markets or results", path)
-        return history, [], False
+        return history, sets, [], False
     rec = await SqliteEventStore.open_read_only(path, clock=clock)
     try:
         types = [MarketDiscovered, MarketLifecycleChanged]
         markets = [se.event async for se in rec.replay(types=types)]
     finally:
         await rec.close()
-    return history, markets, True
+    return history, sets, markets, True
 
 
 def strategy_spec(f: FollowingConfig) -> StrategySpec:
@@ -218,7 +232,7 @@ def _load_paper(cfg: PaperConfig | None, clock: Clock) -> _Paper:
 
 
 class App:
-    """The loaded data, the smart-set cache and the JSON routes."""
+    """The loaded data and the JSON routes."""
 
     def __init__(self, cfg: WalletsConfig, clock: Clock, paper: PaperConfig | None = None) -> None:
         self._cfg = cfg
@@ -227,8 +241,6 @@ class App:
             () if paper is None else tuple(strategy_spec(f) for f in paper.followings)
         )
         self._clock = clock
-        self._lock = threading.Lock()
-        self._sets: dict[tuple[str, date], SmartWalletSet | None] = {}
         self._data: _Loaded | None = None
 
     @property
@@ -237,13 +249,12 @@ class App:
 
     def load(self) -> None:
         began = self._clock.now()
-        history, markets, recording = asyncio.run(_read(self._cfg, self._clock))
+        history, sets, markets, recording = asyncio.run(_read(self._cfg, self._clock))
         catalog = Catalog(markets, history.trades, history.positions)
-        explorer = Explorer(catalog, history.trades, history.positions)
+        explorer = Explorer(catalog, history.trades, history.positions, history.capped)
         paper = _load_paper(self._paper_cfg, self._clock)
-        with self._lock:
-            self._data = _Loaded(history, explorer, recording, self._clock.now(), paper)
-            self._sets.clear()
+        loaded = _Loaded(history, explorer, recording, self._clock.now(), paper, stored_sets(sets))
+        self._data = loaded  # one assignment: a request sees the old or the new state
         _log.info(
             "loaded %d wallets, %d recorded market events, %d paper portfolios in %.1f s",
             len(explorer.wallets),
@@ -258,20 +269,18 @@ class App:
             raise RuntimeError("App.load() has not run")
         return self._data
 
-    def smart(self, label: str, as_of: date) -> SmartWalletSet | None:
-        """The scorer's set cut at ``as_of`` midnight UTC (cached); ``None`` if unknown."""
-        refs = {f"{r.definition_id}@{r.version}": r for r in self._cfg.scorers}
-        ref = refs.get(label)
-        if ref is None:
-            return None
-        key = (label, as_of)
-        with self._lock:
-            if key not in self._sets:
-                at = _midnight(as_of)
-                cfg = self._cfg.model_copy(update={"scorers": (ref,)})
-                (s,) = score_all(self.data.history, cfg, as_of=at, clock=SimClock(at))
-                self._sets[key] = s
-            return self._sets[key]
+    def smart(self, label: str, set_id: str = "") -> SmartWalletSet | None:
+        """The scorer's stored set ``set_id``, else its newest; ``None`` if it has none.
+
+        ``BadRequest`` for a ``set_id`` that is not one of this scorer's stored sets.
+        """
+        found = self.data.sets.get(label, ())
+        if not set_id:
+            return found[0] if found else None
+        chosen = next((s for s in found if str(s.event_id) == set_id), None)
+        if chosen is None:
+            raise BadRequest(f"no stored {label} set {set_id}")
+        return chosen
 
     # --- routes -----------------------------------------------------------------------
 
@@ -283,16 +292,18 @@ class App:
             raise BadRequest("end is before start")
         return _midnight(start), _midnight(end) + _DAY
 
-    def _picked(self, q: Mapping[str, str]) -> list[Picked]:
+    def _label(self, q: Mapping[str, str]) -> str:
         label = q.get("scorer") or self.scorers[0]
         if label not in self.scorers:
             raise BadRequest(f"unknown scorer {label}")
-        today = self._clock.now().date()
-        as_of = min(_date(q.get("as_of"), today), today)
+        return label
+
+    def _picked(self, q: Mapping[str, str]) -> list[Picked]:
+        smart = self.smart(self._label(q), q.get("set", ""))
         rank_from = _int(q.get("rank_from"), 1)
         rank_to = _int(q.get("rank_to"), 50)
         everyone = self.data.explorer.wallets if q.get("scope") == "all" else ()
-        return pick(self.smart(label, as_of), rank_from, rank_to, everyone=everyone)
+        return pick(smart, rank_from, rank_to, everyone=everyone)
 
     def _paper(self, name: str) -> object:
         data = self.data
@@ -358,6 +369,10 @@ class App:
             span = ex.trade_span()
             return {
                 "scorers": self.scorers,
+                "sets": {
+                    label: [set_json(s) for s in self.data.sets.get(label, ())]
+                    for label in self.scorers
+                },
                 "today": self._clock.now().date().isoformat(),
                 "trades_from": None if span is None else span[0].date().isoformat(),
                 "trades_to": None if span is None else span[1].date().isoformat(),
@@ -373,13 +388,14 @@ class App:
             if wallet not in ex.wallets:
                 raise BadRequest(f"unknown wallet {wallet}")
             start, end = self._window(q)
-            today = self._clock.now().date()
-            as_of = min(_date(q.get("as_of"), today), today)
-            ranks: dict[str, int | None] = {}
+            picked = self._label(q)
+            ranks: dict[str, object] = {}
             for label in self.scorers:
-                s = self.smart(label, as_of)
-                ws = [] if s is None else [w.wallet for w in s.payload.wallets]
-                ranks[label] = ws.index(wallet) + 1 if wallet in ws else None
+                s = self.smart(label, q.get("set", "") if label == picked else "")
+                ranks[label] = {
+                    "rank": rank_in(s, wallet),
+                    "as_of": None if s is None else s.payload.as_of.isoformat(),
+                }
             return {**ex.wallet_detail(wallet, start, end), "ranks": ranks}
         if path == "/api/markets":
             start, end = self._window(q)
