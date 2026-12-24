@@ -104,6 +104,15 @@ from that store; lock file; hourly status line (equity, open positions, risk usa
 day and following. Config `config/paper.toml`, runbook `docs/runbook-paper.md`. Paper only:
 the OMS refuses a live venue, and nothing reads `POLYMAKE_LIVE`.
 
+**N1 paper results (`research/paper_run.py`, results finding 8).** After the run, read the paper
+store read-only at a cut-off through the explorer's `PaperBook` (a Decimal view of closed trades
+and open positions) and `polymake-paper status`'s marks (shared with `polymake-explorer` in
+`paper_book.py`). Per following: realized P&L, return on bankroll, closed trades, win rate,
+mean return per position with a market-clustered bootstrap, fees, open positions at bid, and
+positions held on both sides of one game, with their P&L. Compare with `replay_following`
+over the same window (paper strategy, limits, wallets config and tick): entries, overlap on
+token and wallet, and paired returns held to the result. Figure and table in `docs/figures/`.
+
 ### 3.1 Batch 2 outcomes (R1, S1, W1, E1; cross-track review 2026-12-23)
 - **S1**: a portfolio holds a token for the whole run (freed only by a rejection or a blocked
   decision), so there is no re-entry after a take-profit; this keeps `fixed@1` backtest results

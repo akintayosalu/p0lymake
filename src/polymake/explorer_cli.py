@@ -24,7 +24,6 @@ from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping, 
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
-from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
@@ -38,10 +37,10 @@ from polymake.contracts.plugins import PluginRef
 from polymake.contracts.store import StoredEvent
 from polymake.discovery.config import DiscoveryConfig
 from polymake.events.base import EventBase
-from polymake.events.book import BAND_LOOKBACK, BandEvent
+from polymake.events.book import BAND_LOOKBACK
 from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketInfo, MarketLifecycleChanged
-from polymake.events.order import FillLevel, OrderFilled, OrderIntent, OrderRejected
+from polymake.events.order import OrderFilled, OrderIntent, OrderRejected
 from polymake.events.position import PositionSettled
 from polymake.events.risk import RiskDecision
 from polymake.events.signal import SmartFlowSignal, WalletTradeSeen
@@ -53,7 +52,7 @@ from polymake.events.wallet import (
 )
 from polymake.explorer import public
 from polymake.explorer.fresh import SET_MAX_AGE, STORE_MAX_AGE, Refresher, Source, stale
-from polymake.explorer.paper import Fee, Limits, Marks, PaperBook
+from polymake.explorer.paper import Marks, PaperBook
 from polymake.explorer.prices import (
     HttpReply,
     Price,
@@ -84,13 +83,10 @@ from polymake.explorer.views import (
 )
 from polymake.marketdata.price_http import PublicPriceHttp
 from polymake.paper import (
-    MARK_MAX_AGE,
-    fee_model,
     following_of,
     markets_by_token,
-    sibling,
-    stored_marks,
 )
+from polymake.paper_book import paper_book, stored_book_marks
 from polymake.paper_config import PaperConfig
 from polymake.paper_config import load_config as load_paper_config
 from polymake.signals.engine import Disposition, Following, SignalEngine
@@ -201,7 +197,6 @@ def _midnight(d: date) -> datetime:
     return datetime.combine(d, time(), tzinfo=UTC)
 
 
-_CHUNK = timedelta(minutes=15)
 _NEWEST_WITHIN = timedelta(hours=6)
 """How far back the newest event of the paper and recording stores is looked for."""
 _WALLETS_WITHIN = timedelta(days=7)
@@ -295,67 +290,6 @@ def strategy_spec(f: FollowingConfig) -> StrategySpec:
     )
 
 
-def _sell_fee(cfg: PaperConfig) -> Fee:
-    model = fee_model(cfg)
-
-    def fee(shares: Decimal, price: Decimal) -> Decimal:
-        if shares <= 0:
-            return Decimal(0)
-        return model.fee((FillLevel(price=price, size=shares),))
-
-    return fee
-
-
-async def _band(store: SqliteEventStore, token_id: str, now: datetime) -> list[BandEvent]:
-    """What ``stored_marks`` needs of the token's band events in ``[now - BAND_LOOKBACK, now)``.
-
-    ``book_at`` seeds a fresh book at every snapshot, so the events from the newest snapshot on
-    give the same book. Without a snapshot there is no book, and only the newest events count
-    (for the age and the notes): they are looked for 15 min at a time, newest first.
-    """
-    band = [e async for e in store.read_book_from_snapshot(token_id, at=now)]
-    end = now
-    while not band and end > now - BAND_LOOKBACK:
-        start = max(end - _CHUNK, now - BAND_LOOKBACK)
-        band = [e async for e in store.read_book(token_id, start=start, end=end)]
-        end = start
-    return band
-
-
-async def _marks(
-    store: SqliteEventStore,
-    tokens: Sequence[str],
-    markets: Mapping[str, MarketInfo],
-    feed: Sequence[FeedStatus],
-    now: datetime,
-) -> Marks:
-    """``polymake-paper status``'s marks of ``tokens`` (``stored_marks``), as of ``now``."""
-    bands: dict[str, list[BandEvent]] = {}
-
-    async def band(token_id: str | None) -> list[BandEvent]:
-        if token_id is None:
-            return []
-        if token_id not in bands:
-            bands[token_id] = await _band(store, token_id, now)
-        return bands[token_id]
-
-    books: dict[str, tuple[list[BandEvent], list[BandEvent]]] = {}
-    for tok in tokens:
-        info = markets.get(tok)
-        books[tok] = (await band(tok), await band(None if info is None else sibling(info, tok)))
-    found = stored_marks(books, at=now, feed_events=feed)
-    return Marks(
-        as_of=now,
-        max_age=MARK_MAX_AGE,
-        bids=found.bids,
-        marked_at=found.marked_at,
-        newest={
-            tok: max(e.ts for e in (*own, *sib)) for tok, (own, sib) in books.items() if own or sib
-        },
-        notes=found.notes,
-    )
-
-
 async def _read_paper(cfg: PaperConfig, clock: Clock, prev: _Paper | None = None) -> _Paper:
     """The paper store's views. With ``prev``'s book, only the events stored after it are
     folded, into a copy (requests may still be reading ``prev``)."""
@@ -372,13 +306,7 @@ async def _read_paper(cfg: PaperConfig, clock: Clock, prev: _Paper | None = None
             found = await _stored_after(store, _PAPER_TYPES, 0, None) or []
         events = [se.event for se in found]
         if base.book is None:
-            limits = {
-                f.name: Limits(s.bankroll, s.max_open)
-                for f in cfg.followings
-                for s in [cfg.settings_for(f.name)]
-            }
-            default = Limits(cfg.portfolio.bankroll, cfg.portfolio.max_open)
-            book = PaperBook(events, limits, default, _sell_fee(cfg))
+            book = paper_book(cfg, events)
             signals, signals_missing, replay_s = await _replay_signals(cfg, events)
             added: tuple[EventBase, ...] = ()
         else:
@@ -389,7 +317,7 @@ async def _read_paper(cfg: PaperConfig, clock: Clock, prev: _Paper | None = None
             added = tuple(events)
         feed = (*base.feed, *(e for e in events if isinstance(e, FeedStatus)))
         markets = {**base.markets, **markets_by_token(events)}
-        marks = await _marks(store, book.open_tokens(), markets, feed, now)
+        marks = await stored_book_marks(store, book.open_tokens(), markets, feed, now)
         newest_at = await _newest_at(store, now, _NEWEST_WITHIN)
     finally:
         await store.close()
@@ -688,7 +616,7 @@ async def _read_recorder(
     try:
         read = store.replay(start=now - BAND_LOOKBACK, end=now, types=[FeedStatus])
         feed = [se.event async for se in read if isinstance(se.event, FeedStatus)]
-        return await _marks(store, tokens, markets, feed, now)
+        return await stored_book_marks(store, tokens, markets, feed, now)
     finally:
         await store.close()
 
