@@ -27,7 +27,7 @@ from polymake.events.portfolio import Portfolio, Position
 from polymake.events.position import PositionSettled
 from polymake.events.signal import SmartFlowSignal, SmartFlowSignalPayload, WalletTradeSeen
 
-__all__ = ["Copy", "Fee", "Limits", "Marks", "PaperBook", "Seen"]
+__all__ = ["Copy", "Fee", "Held", "Limits", "Marks", "PaperBook", "Seen"]
 
 Json = dict[str, object]
 Fee = Callable[[Decimal, Decimal], Decimal]
@@ -92,6 +92,29 @@ class Copy:
         if not self.closed:
             return "open"
         return "won" if self.realized > 0 else "lost" if self.realized < 0 else "even"
+
+
+@dataclass(frozen=True)
+class Held:
+    """A filled entry in exact money: a closed trade, or an open position."""
+
+    portfolio: str
+    token_id: str
+    condition_id: str
+    event_slug: str | None
+    wallet: str | None
+    opened_at: datetime
+    closed_at: datetime | None
+    shares: Decimal
+    """Every entry share of a closed trade; the open shares of a position."""
+    cost: Decimal
+    """Price paid for ``shares``, fees excluded."""
+    entry_fees: Decimal
+    """Entry fees on ``shares``."""
+    fees: Decimal
+    """Every fee paid on the entry so far: entry fills and exit fills."""
+    realized: Decimal
+    closed_by: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -263,6 +286,47 @@ class PaperBook:
             if positions or trades:
                 out.append({"portfolio": name, "positions": positions, "trades": trades})
         return out
+
+    def held(self, name: str) -> list[Held]:
+        """The portfolio's closed trades, then its open positions."""
+        book = self._books.get(name)
+        if book is None:
+            return []
+        out = [
+            self._held(t, t.shares, t.cost, t.entry_fees, t.closed_at) for t in self._closed(name)
+        ]
+        for p in self._open(book):
+            trade = self._trades.get(p.entry_intent_id)
+            if trade is None:  # every applied entry fill records its trade
+                raise ValueError(f"no trade for the open position {p.entry_intent_id}")
+            out.append(self._held(trade, p.shares, p.cost, p.fees, None))
+        return out
+
+    def _held(
+        self,
+        t: _Trade,
+        shares: Decimal,
+        cost: Decimal,
+        entry_fees: Decimal,
+        closed_at: datetime | None,
+    ) -> Held:
+        sig = None if t.signal_id is None else self._signals.get(t.signal_id)
+        info = self._markets.get(t.intent.condition_id)
+        return Held(
+            portfolio=t.portfolio,
+            token_id=t.intent.token_id,
+            condition_id=t.intent.condition_id,
+            event_slug=None if info is None else info.event_slug,
+            wallet=None if sig is None else sig.wallet,
+            opened_at=t.opened_at,
+            closed_at=closed_at,
+            shares=shares,
+            cost=cost,
+            entry_fees=entry_fees,
+            fees=t.entry_fees + sum((c.fees for c in t.closes), _ZERO),
+            realized=t.realized,
+            closed_by=tuple(_label(c) for c in t.closes),
+        )
 
     def realized_series(self, name: str) -> list[tuple[datetime, Decimal]]:
         """``(at, cumulative realized)`` after each close (exit fill or settlement)."""
