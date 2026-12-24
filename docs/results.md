@@ -58,8 +58,10 @@ The same event flow runs live, in paper trading and in backtests:
 wallet scores → smart sets → signal engine → strategy → risk gate → order manager → position watchers
 ```
 
-- **Smart sets.** Pluggable, versioned scorers rank wallets: `sports_pnl@1` (profit over 180
-  days) and `sports_pnl@2` (profit with the biggest wins trimmed). A "following" picks a set and
+- **Smart sets.** Pluggable, versioned scorers pick wallets with at least 30 sports markets in
+  180 days, ROI of at least 5% and at least $1,000 profit without their single best market (and
+  not market makers). `sports_pnl@1` ranks them by net ROI, `sports_pnl@2` by profit minus their
+  best market. A "following" picks a set and
   a signal rule, for example `follow1-pnl1-all`: one smart wallet buying a moneyline at least 10
   minutes before kickoff.
 - **Backtest.** Smart-wallet trades are replayed at a chosen delay over the recorded order books.
@@ -133,7 +135,7 @@ because each early exit pays the spread and the fee. ([table](figures/calibratio
 
 ![Almost all of the top wallet's profit is in $10k+ bets](figures/top_wallet.png)
 
-The top wallet by trimmed profit, `0x6ac5…4b6e`, made **$2.2M on $39.5M** staked on moneylines
+The top wallet by profit minus its best market, `0x6ac5…4b6e`, made **$2.2M on $39.5M** staked on moneylines
 (+5.6% per dollar), almost all from bets of $10k or more. It was chosen for its profit, so this
 shows where the profit came from, not that it will continue. Whether a follower captures this
 kind of edge is what finding 1 tests for the leaderboard as a whole. ([table](figures/top_wallet.md))
