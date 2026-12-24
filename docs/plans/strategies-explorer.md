@@ -1,6 +1,6 @@
 # Plan: strategies-first explorer (`explorer/`), then always-on hosting
 
-Status: APPROVED 2026-12-24 with the recommended picks: X1 b, X2 b, X3 a, X4 a+d, X5 b, X6 a, X7 b, X8 a (section 7). Part B rows are decided later. Builds on `docs/plans/explorer.md`
+Status: APPROVED 2026-12-24 with the recommended picks: X1 b, X2 b, X3 a, X4 a+d, X5 b, X6 a, X7 b, X8 a; X9 a added 2026-12-24 (section 7). Part B rows are decided later. Builds on `docs/plans/explorer.md`
 and `docs/plans/phase4-paper.md`. Priority (operator, 2026-12-24): **Part A** is a local preview
 on the Mac against the live stores while the paper run keeps going. **Part B** (AWS) comes later
 and does not shape Part A, except that the UI stays read-only and can run behind a proxy.
@@ -214,6 +214,38 @@ Tests:
   signalled and then rejected shows no marker.
 - A market held on both outcomes by one strategy lists two positions.
 
+**L1 `explorer`: live prices for markets we hold no book for (X9 a).** New
+`explorer/prices.py`, a background price cache fed by public Polymarket endpoints
+(`docs/polymarket/market-prices.md`). Price source, in order:
+1. The paper store's own books (`stored_marks`, M1), for tokens the paper run holds. Paper
+   positions always use this, so the UI matches what the paper run trades on.
+2. The recorder's stored books, when fresh (same freshness rule as marks).
+3. Otherwise, the API cache:
+   - Gamma `/markets?condition_ids=` in batches of 100, every 5 min, for every market the UI lists:
+     `outcomePrices`, `bestBid`/`bestAsk` (they refer to `clobTokenIds[0]`), `closed`,
+     `resolutionStatus`.
+   - CLOB batch midpoints (or `/price`; `side=BUY` is the best bid) every 30 s for rows on screen.
+   - A CLOB 404 falls back to Gamma.
+
+Each price carries its source and age. The page shows the state, never a frozen quote:
+- **Live:** the bid or midpoint.
+- **Game over, awaiting resolution:** the price, tagged.
+- **Resolved** (`closed` and `resolutionStatus = "resolved"`): `Won · $1.00` or `Lost · $0.00`.
+  Never show Gamma's frozen `bestBid`/`bestAsk`, and never use `active`.
+- **Void** (0.5/0.5): `Void · $0.50`.
+
+The HTTP client is injected. Requests are read-only GETs and POSTs to public price endpoints
+only, with a generic User-Agent, within the rate limits in `cloud-access.md`.
+
+Tests:
+- Use recorded JSON fixtures and never touch the network.
+- Source order: a paper book wins over the recorder, and the recorder over the API.
+- Gamma's token-0 mapping.
+- A CLOB 404 falls back to Gamma.
+- The resolved, void and awaiting states, parametrised.
+- A failed fetch keeps the last good value and marks it stale.
+- Batches are split at 100 (Gamma) and 500 (CLOB).
+
 **W2 `explorer`: wallet and market pages.**
 - Routes: `/api/strategy/<name>/wallets`. `/api/wallet` and `/api/market` gain the extras.
 - Page: the Smart wallets tab, plus breadcrumbs through wallet and market, carrying the
@@ -245,6 +277,7 @@ Tests:
 | 2 Fast and fresh reads | M1, M2 | ~450 | M1 now; M2 after PR 1 | M1 runs alongside PR 1 |
 | 3 Signals tab | G1, G2, G3 | ~550 | G1, G2 now; G3 after PR 2 | G1 and G2 alongside PRs 1–2 |
 | 4 Wallets and markets in context | W1, W2 | ~650 | W1 after PR 1 | W1 alongside PR 3 |
+| 4b Live prices | L1 | ~450 | now (pure module) | alongside PRs 1–3; wired in with W2 |
 | 5 Public-safe mode | P1 | ~300 | after PR 4 | – |
 
 - PR 1 is the fastest usable preview. It keeps today's mark path, so the first load still takes
@@ -279,6 +312,7 @@ imports later.
 | X6 | Orders listed in Signals | **a** wallets in the following's active set (incl. rank-filtered); **b** every polled order (most are `not_in_set` for some following) | **a**, with an "all" toggle |
 | X7 | Old Paper tab | **a** keep; **b** redirect to Strategies once PR 4 lands | **b** |
 | X8 | Wallet ids in public mode | **a** short form everywhere, mapped back on the server; **b** full addresses (public on-chain anyway) | **a** (as in `docs/results.md`) |
+| X9 | Prices for markets with no stored book (added 2026-12-24) | **a** paper positions keep the paper run's saved books; recorder books where fresh; public APIs only for the rest; **b** live API prices for everything, paper positions included | **a** (picked by the operator 2026-12-24) |
 
 ## 8. Risks and open questions
 - **Snapshot frequency** decides how much M1 saves. A busy token with no snapshot for 2 h still
