@@ -19,6 +19,7 @@ from polymake.events.book import BandSnapshot
 from polymake.events.clock import Tick
 from polymake.events.feed import FeedStatus, FeedStatusKind
 from polymake.events.market import MarketLifecycleChanged
+from polymake.events.marketdata import TradeObserved
 from polymake.events.order import OrderFilled, OrderIntent
 from polymake.events.position import PositionSettled
 from polymake.events.primitives import LifecycleState
@@ -26,7 +27,9 @@ from polymake.events.risk import RiskDecision
 from polymake.events.signal import SmartFlowSignal, WalletTradeSeen
 from polymake.events.wallet import SmartWalletSet
 from polymake.paper_cli import main
+from polymake.store.sqlite import SqliteEventStore
 from polymake.strategy.engine import StrategyEngine
+from tests.conftest import make_band_snapshot, make_trade
 from tests.discovery.service_helpers import NOW, ScriptedGammaSource, read_fixture
 from tests.marketdata.fakes import ScriptedWsTransport, VTime
 from tests.paper.live_rig import (
@@ -41,6 +44,7 @@ from tests.paper.live_rig import (
     resolved_body,
     setup_dirs,
     spy_appends,
+    write_store,
 )
 
 D = Decimal
@@ -129,6 +133,44 @@ async def test_restart_restores_and_never_redispatches_a_stored_order(
     stored = [type(e) for e in await read_store(tmp_path / "paper" / "paper.sqlite")]
     assert (stored.count(WalletTradeSeen), stored.count(SmartWalletSet)) == (1, 1)
     assert "1 open positions subscribed" in caplog.text
+    assert "final: f1 equity=" in caplog.text and "open=1/25" in caplog.text
+
+
+async def test_retention_deletes_only_old_band_books_and_keeps_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await setup_dirs(tmp_path)
+    path = tmp_path / "paper" / "paper.sqlite"
+    first = Rig(config(tmp_path), tmp_path)
+    spy_appends(monkeypatch, first)
+    first.start()
+    await first.until(lambda: has(first, OrderFilled), "entry fill")
+    assert await first.finish() == 0
+    old, recent = NOW - timedelta(days=8), NOW - timedelta(days=6)
+    old_book = make_band_snapshot(ts=old, token_id="tokOld")
+    await write_store(
+        path, [old_book, make_band_snapshot(ts=recent, token_id="tokNew"), make_trade(ts=old)]
+    )
+
+    caplog.set_level(logging.INFO)
+    cfg = config(tmp_path).model_copy(update={"book_retention": timedelta(days=7)})
+    again = Rig(cfg, tmp_path, vt=VTime(NOW + timedelta(minutes=1)))
+    spy_appends(monkeypatch, again)
+    again.start()
+    await again.until(lambda: "retention: deleted 1 book events" in caplog.text, "retention")
+    assert await again.finish() == 0
+
+    store = await SqliteEventStore.open_read_only(path, clock=VTime(NOW))
+    try:
+        kept = {
+            t: len([e async for e in store.read_book(t, start=old, end=NOW + timedelta(days=1))])
+            for t in ("tokOld", "tokNew", TOK)
+        }
+        trades = [se async for se in store.replay(types=[TradeObserved])]
+    finally:
+        await store.close()
+    assert kept["tokOld"] == 0 and kept["tokNew"] == 1 and kept[TOK] > 0
+    assert any(se.event.ts == old for se in trades)
     assert "final: f1 equity=" in caplog.text and "open=1/25" in caplog.text
 
 

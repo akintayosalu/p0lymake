@@ -57,6 +57,7 @@ def test_override_replaces_only_the_keys_it_sets(tmp_path: Path) -> None:
         ({"kill_file": "/tmp/KILL"}, "inside"),
         ({"kill_file": "../KILL"}, "inside"),
         ({"tick_seconds": 0}, "greater than or equal"),
+        ({"book_retention": 3600}, "at least 1 day"),
         ({"marketdata": {"both_books": "neg_risk"}}, "both_books must be"),
         ({"discovery": {"market_types": ["moneyline", "totals"]}}, "lacks discovered types"),
     ],

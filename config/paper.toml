@@ -25,6 +25,10 @@ fee = "us"
 # Seconds between watcher ticks.
 tick_seconds = 10
 
+# Band books older than this are deleted hourly; unset keeps them forever. At least a day, as a
+# string ("P7D"): a bare number means seconds. The always-on server uses "P7D" (plan B7).
+# book_retention = "P7D"
+
 # Optional [discovery] and [marketdata] tables take the recorder's keys (DiscoveryConfig and
 # MarketDataConfig); the defaults are the recorder's, except that market data records both
 # outcomes' books (both_books = "always", also the default inside a

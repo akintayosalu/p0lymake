@@ -16,6 +16,10 @@ tokens (and at startup for restored open positions), and that first quote waits 
 trade events (all of traded markets) go through a bounded buffer to a writer task that appends
 whatever is buffered in one ``append_many``, so a store write never delays a quote.
 
+With ``book_retention`` set, band books older than it are deleted at startup and then every
+``RETENTION_EVERY``, in the store's bounded steps; a failed pass is logged and retried at the next
+one. Restore never reads band books, so retention cannot change it.
+
 Paper only: the engine's Oms refuses a non-paper venue; no credentials; reads no environment.
 
 Plan: docs/plans/phase4-paper.md step P1.
@@ -73,6 +77,7 @@ __all__ = [
     "MIN_CYCLE",
     "REFRESH_EVERY",
     "REPORT_EVERY",
+    "RETENTION_EVERY",
     "START_LOOKBACK",
     "MarketDataStopped",
     "PaperDeps",
@@ -88,6 +93,7 @@ MIN_CYCLE: Final = timedelta(seconds=15)
 """Between the starts of two wallet polls."""
 REFRESH_EVERY: Final = timedelta(minutes=10)
 REPORT_EVERY: Final = timedelta(hours=1)
+RETENTION_EVERY: Final = timedelta(hours=1)
 START_LOOKBACK: Final = timedelta(minutes=15)
 """How far back a wallet's first poll starts."""
 MARKETS_WAIT: Final = timedelta(seconds=60)
@@ -357,6 +363,8 @@ class _Session:
         tasks["market feed"] = asyncio.create_task(self.feed_markets(markets_sub))
         tasks["poller"] = asyncio.create_task(self.poll_loop())
         tasks["ticker"] = asyncio.create_task(self.tick_loop())
+        if self.cfg.book_retention is not None:
+            tasks["retention"] = asyncio.create_task(self.retention_loop(self.cfg.book_retention))
         _log.info(
             "started: followings %s, %d open positions subscribed, tick every %ds",
             ", ".join(self.engine.settings),
@@ -438,6 +446,16 @@ class _Session:
             if not self.tick_pending:
                 self.tick_pending = True
                 self.queue.put_nowait(_TICK)
+
+    async def retention_loop(self, retention: timedelta) -> None:
+        while True:
+            cutoff = self.clock.now() - retention
+            try:
+                deleted = await self.store.delete_book_before(cutoff)
+                _log.info("retention: deleted %d book events before %s", deleted, cutoff)
+            except Exception:
+                _log.exception("retention failed; the next try is in %s", RETENTION_EVERY)
+            await self.deps.sleep(RETENTION_EVERY.total_seconds())
 
     async def poll_loop(self) -> None:
         await _wait_for(self.markets_ready, self.deps.sleep, MARKETS_WAIT.total_seconds())
@@ -577,7 +595,7 @@ class _Session:
         def task(*names: str) -> Sequence[asyncio.Task[None] | None]:
             return [tasks.get(n) for n in names]
 
-        await _finish(task("poller", "ticker"), 0, timeout)
+        await _finish(task("poller", "ticker", "retention"), 0, timeout)
         if self.discovery is not None:
             await self.discovery.stop(timeout)
         await self.markets_bus.close(drain=not forced)

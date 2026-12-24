@@ -457,6 +457,9 @@ Operator direction: one cloud box on AWS, as simple as possible.
 - R1 `paper_run`: hourly retention of band events with `book_retention`, reusing
   `delete_book_before` and refusing durations under 1 day. Test: events older than the cutoff
   are gone, newer ones and non-band events are kept, and restore is unchanged.
+  As built (2026-12-24, its own PR, to merge before the deploy PR): `book_retention` is unset by
+  default. It runs at startup and then every hour (`RETENTION_EVERY`); a failed pass is logged
+  and retried at the next one. Runbook: `docs/runbook-paper.md`, "Book retention".
 - D1 `deploy/`: units with `Restart=on-failure`, `RestartPreventExitStatus=2` (config error or
   refused start) and `TimeoutStopSec=180` (graceful drain), a timer with `Persistent=true`, a
   Caddyfile, and `setup.sh` (user, folders, uv).
