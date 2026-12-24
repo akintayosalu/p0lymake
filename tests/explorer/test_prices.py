@@ -321,10 +321,59 @@ async def test_refresh_cadence() -> None:
     cache = PriceCache(http, clock=clock, sleep=sleep)
     cache.watch([PAUL])
     cache.set_hot([PAUL0])
+    cycles: list[datetime] = []
     with pytest.raises(Stop):
-        await cache.run()
+        await cache.run(before_cycle=lambda: cycles.append(clock.t))
+    assert len(cycles) == 20  # the hook runs first in every cycle
     urls = [(m, u) for m, u, _ in http.calls]
     assert urls.count(("GET", f"{GAMMA_URL}/markets")) == 2  # t = 0, 5 min
     assert urls.count(("POST", f"{CLOB_URL}/midpoints")) == 20  # every 30 s
     assert set(urls) == {("GET", f"{GAMMA_URL}/markets"), ("POST", f"{CLOB_URL}/midpoints")}
     assert set(sleeps) == {30.0}
+
+
+async def test_final_markets_outlive_the_watch_list() -> None:
+    cache, http, _ = await loaded(recorded())
+    cache.watch([])
+    assert cache.market(EPL) is not None  # resolved: a result never goes back to pending
+    assert cache.market(PAUL) is None
+    http.calls.clear()
+    cache.watch([EPL])
+    await cache.refresh_gamma()
+    assert http.calls == []
+
+
+@pytest.mark.parametrize(
+    ("token", "later", "stale"),
+    [
+        (PAUL1, timedelta(minutes=10), False),
+        (PAUL1, timedelta(minutes=11), True),  # Gamma: older than twice its period
+        (EPL0, timedelta(hours=5), False),  # a final payout never ages
+    ],
+)
+async def test_gamma_prices_go_stale_with_age(token: str, later: timedelta, stale: bool) -> None:
+    cache, _, clock = await loaded(recorded())
+    clock.t += later
+    price = cache.get(token)
+    assert price is not None and price.stale is stale
+
+
+@pytest.mark.parametrize(
+    ("held", "later", "stale"),
+    [
+        ({PAUL0}, timedelta(0), False),
+        ({PAUL0}, timedelta(minutes=14), True),  # the book is now 16 min old
+        (set[str](), timedelta(minutes=14), True),  # recorder book, same rule
+    ],
+)
+def test_book_prices_go_stale_with_age(held: set[str], later: timedelta, stale: bool) -> None:
+    books = marks({PAUL0: "0.70"})
+    price = resolve(
+        PAUL0,
+        now=T0 + later,
+        paper=books if held else None,
+        recorder=None if held else books,
+        held=held,
+        cache=None,
+    )
+    assert (price.value, price.stale) == (D("0.70"), stale)

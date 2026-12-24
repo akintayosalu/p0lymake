@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
 
-from polymake.contracts.plugins import Description, ScoringInput
+from polymake.contracts.plugins import Description, ScoreUnit, ScoringInput
 from polymake.events.wallet import WalletPosition, WalletScore
 from polymake.wallets.history import known_at
 from polymake.wallets.parse import league_of
@@ -94,7 +94,7 @@ def _select(rows: Sequence[WalletPosition]) -> tuple[int, Decimal, Decimal] | No
     return n, roi, robust
 
 
-def _describe(ranked_by: str, ranking: str) -> Description:
+def _describe(ranked_by: str, ranking: str, unit: ScoreUnit) -> Description:
     text = (
         f"Wallets with at least {MIN_MARKETS} markets in the last {LOOKBACK.days} days across "
         f"{leagues_text(LEAGUES)}, ROI of at least {MIN_ROI:.0%}, profit minus their best "
@@ -109,14 +109,13 @@ def _describe(ranked_by: str, ranking: str) -> Description:
         f"Not a market maker ({MARKET_MAKER.text()})",
         f"Ranked by {ranking}",
     )
-    return Description(
-        short=f"profitable sports wallets, ranked by {ranked_by}", text=text, points=points
-    )
+    short = f"profitable sports wallets, ranked by {ranked_by}"
+    return Description(short=short, text=text, points=points, unit=unit)
 
 
 DESCRIPTIONS: Mapping[tuple[str, str], Description] = {
-    ("sports_pnl", "1"): _describe("ROI", "ROI (net return per dollar staked)"),
+    ("sports_pnl", "1"): _describe("ROI", "ROI (net return per dollar staked)", "roi"),
     ("sports_pnl", "2"): _describe(
-        "profit minus their best market", "profit minus their single best market"
+        "profit minus their best market", "profit minus their single best market", "usd"
     ),
 }

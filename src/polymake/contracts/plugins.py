@@ -23,11 +23,14 @@ from polymake.events.primitives import ExactDecimal, Side
 from polymake.events.signal import SetRef, SmartFlowSignalPayload, WalletTradeSeenPayload
 from polymake.events.wallet import TokenClose, WalletPosition, WalletScore, WalletTrade
 
+ScoreUnit = Literal["roi", "usd", "price"]
+
 __all__ = [
     "Description",
     "EntryOrder",
     "PluginRef",
     "RuleSkip",
+    "ScoreUnit",
     "ScoringInput",
     "SignalProposal",
     "SignalRule",
@@ -55,6 +58,8 @@ class Description:
     text: str
     points: tuple[str, ...] = ()
     """The same definition as a few short bullet points."""
+    unit: ScoreUnit | None = None
+    """How a scorer's score reads: a return (``roi``), dollars (``usd``) or a price gap."""
 
 
 @dataclass(frozen=True)

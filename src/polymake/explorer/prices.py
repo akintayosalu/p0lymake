@@ -7,6 +7,10 @@ network library. Gamma ``bestBid``/``bestAsk`` describe ``clobTokenIds[0]`` only
 final only when closed, marked resolved (``resolutionStatus`` or ``umaResolutionStatus``) and
 priced exactly 1/0 or 0.5/0.5; ``active`` and a closed market's frozen quotes are never used.
 A token a CLOB batch omits, or a single read 404s, has no book and falls back to Gamma.
+A final Gamma market (resolved or void) is kept after it leaves the watch list and never
+fetched again, so results read through ``market`` only move forward. A price is stale when its
+fetch failed or it is older than its source allows (a book: the marks' ``max_age``; Gamma:
+twice its refresh period; the CLOB: twice its period).
 Plan: docs/plans/strategies-explorer.md step L1 (pick X9 a).
 """
 
@@ -34,7 +38,9 @@ __all__ = [
     "Price",
     "PriceCache",
     "PriceHttp",
+    "final_winner",
     "outcome_states",
+    "price_json",
     "resolve",
 ]
 
@@ -96,6 +102,9 @@ class GammaMarket(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     condition_id: str = Field(alias="conditionId")
+    question: str | None = None
+    outcomes: Json[list[str]] | None = None
+    """Outcome names in ``clobTokenIds`` order."""
     token_ids: Json[list[str]] = Field(alias="clobTokenIds")
     prices: Json[list[Decimal]] = Field(alias="outcomePrices")
     best_bid: Decimal | None = Field(default=None, alias="bestBid")
@@ -120,6 +129,14 @@ def _final_states(m: GammaMarket) -> list[State] | None:
 
 def _is_final(m: GammaMarket) -> bool:
     return m.closed and _final_states(m) is not None
+
+
+def final_winner(m: GammaMarket) -> str | None:
+    """The winning token of a closed, resolved market priced exactly 1/0; a void is none."""
+    states = _final_states(m) if m.closed else None
+    if states is None or "resolved_won" not in states:
+        return None
+    return m.token_ids[states.index("resolved_won")]
 
 
 def outcome_states(m: GammaMarket) -> list[Price]:
@@ -222,6 +239,7 @@ class PriceCache:
         self._gamma: dict[str, _GammaEntry] = {}
         self._token_market: dict[str, tuple[str, int]] = {}
         self._clob: dict[str, _ClobEntry] = {}
+        self._final: dict[str, GammaMarket] = {}
 
     def watch(self, condition_ids: Iterable[str]) -> None:
         """Replace the markets to price from Gamma; dropped markets leave the cache."""
@@ -250,20 +268,29 @@ class PriceCache:
             return self._from_gamma(g, where[1], now)
         return None
 
+    def market(self, condition_id: str) -> GammaMarket | None:
+        """The market as Gamma last returned it (also when that fetch is now stale); a final
+        market also after it is no longer watched."""
+        g = self._gamma.get(condition_id)
+        return self._final.get(condition_id) if g is None else g.market
+
     def closed_price(self, token_id: str, now: datetime | None = None) -> Price | None:
         """Gamma's price when the token's market is closed, else ``None``."""
         price = self.get(token_id, now)
         return price if price is not None and price.state != "live" else None
 
-    @staticmethod
-    def _from_gamma(g: _GammaEntry, index: int, now: datetime) -> Price:
-        return replace(outcome_states(g.market)[index], age=now - g.at, stale=g.stale)
+    def _from_gamma(self, g: _GammaEntry, index: int, now: datetime) -> Price:
+        old = not _is_final(g.market) and now - g.at > 2 * self._gamma_every
+        return replace(outcome_states(g.market)[index], age=now - g.at, stale=g.stale or old)
 
-    async def refresh_gamma(self) -> None:
+    async def refresh_gamma(self, only: Collection[str] | None = None) -> None:
+        """``only``: refresh just these of the watched markets."""
         due = sorted(
             c
             for c in self._watched
-            if (g := self._gamma.get(c)) is None or g.stale or not _is_final(g.market)
+            if (only is None or c in only)
+            and c not in self._final
+            and ((g := self._gamma.get(c)) is None or g.stale or not _is_final(g.market))
         )
         for chunk in _chunks(due, GAMMA_CHUNK):
             params = [("condition_ids", c) for c in chunk]
@@ -282,6 +309,8 @@ class PriceCache:
             now = self._clock.now()
             for m in markets:
                 self._gamma[m.condition_id] = _GammaEntry(m, now)
+                if _is_final(m):
+                    self._final[m.condition_id] = m
                 for i, token in enumerate(m.token_ids):
                     self._token_market[token] = (m.condition_id, i)
             returned = {m.condition_id for m in markets}
@@ -299,10 +328,11 @@ class PriceCache:
             if (old := self._clob.get(token)) is not None:
                 self._clob[token] = replace(old, stale=True)
 
-    async def refresh_clob(self) -> None:
+    async def refresh_clob(self, only: Collection[str] | None = None) -> None:
         """A batch rejected with a 4xx other than 429 is read token by token; a 429, a 5xx,
-        a transport error or a bad body marks the chunk stale until the next cycle."""
-        tokens = sorted(t for t in self._hot if not self._closed(t))
+        a transport error or a bad body marks the chunk stale until the next cycle.
+        ``only``: refresh just these of the hot tokens."""
+        tokens = sorted(t for t in self._hot if (only is None or t in only) and not self._closed(t))
         for chunk in _chunks(tokens, CLOB_CHUNK):
             body = [{"token_id": t} for t in chunk]
             try:
@@ -340,10 +370,13 @@ class PriceCache:
                 return
             self._clob[token] = _ClobEntry(mid, self._clock.now())
 
-    async def run(self) -> None:
-        """Refresh until cancelled: Gamma every ``gamma_every``, the CLOB every ``clob_every``."""
+    async def run(self, before_cycle: Callable[[], None] | None = None) -> None:
+        """Refresh until cancelled: Gamma every ``gamma_every``, the CLOB every ``clob_every``;
+        ``before_cycle`` runs first in every cycle (to prune what is watched)."""
         next_gamma = next_clob = self._clock.now()
         while True:
+            if before_cycle is not None:
+                before_cycle()
             now = self._clock.now()
             if now >= next_gamma:
                 await self._guarded(self.refresh_gamma)
@@ -362,6 +395,17 @@ class PriceCache:
             log.exception("price refresh failed")
 
 
+def price_json(p: Price) -> dict[str, object]:
+    return {
+        "value": None if p.value is None else float(p.value),
+        "state": p.state,
+        "source": p.source,
+        "basis": p.basis,
+        "age_s": None if p.age is None else round(p.age.total_seconds()),
+        "stale": p.stale,
+    }
+
+
 def _rejected(status: int) -> bool:
     return 400 <= status < 500 and status != 429
 
@@ -371,7 +415,10 @@ def _from_marks(marks: Marks, token_id: str, source: Source, now: datetime) -> P
     age = None if at is None else now - at
     if state in ("bid", "no_bid"):
         bid = marks.bids.get(token_id)
-        return Price(value=bid, state="live", source=source, age=age, basis="bid", bid=bid)
+        old = age is not None and age > marks.max_age
+        return Price(
+            value=bid, state="live", source=source, age=age, stale=old, basis="bid", bid=bid
+        )
     return Price(value=None, state="unknown", source=source, age=age, stale=state == "stale")
 
 

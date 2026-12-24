@@ -25,9 +25,9 @@ from polymake.events.market import MarketDiscovered, MarketInfo
 from polymake.events.order import OrderFilled, OrderIntent, OrderIntentPayload
 from polymake.events.portfolio import Portfolio, Position
 from polymake.events.position import PositionSettled
-from polymake.events.signal import SmartFlowSignal, SmartFlowSignalPayload
+from polymake.events.signal import SmartFlowSignal, SmartFlowSignalPayload, WalletTradeSeen
 
-__all__ = ["Fee", "Limits", "Marks", "PaperBook"]
+__all__ = ["Copy", "Fee", "Limits", "Marks", "PaperBook", "Seen"]
 
 Json = dict[str, object]
 Fee = Callable[[Decimal, Decimal], Decimal]
@@ -66,6 +66,32 @@ class Marks:
         if newest is not None and self.as_of - newest > self.max_age:
             return "stale", newest
         return "no_book", newest  # nothing read, or recent events without a valid book
+
+
+@dataclass(frozen=True)
+class Seen:
+    """A wallet's orders in the paper store (``wallet.trade_seen``)."""
+
+    orders: int
+    last: datetime
+
+
+@dataclass(frozen=True)
+class Copy:
+    """A filled entry that copied a wallet's signal."""
+
+    portfolio: str
+    wallet: str
+    token_id: str
+    condition_id: str
+    realized: Decimal
+    closed: bool
+
+    @property
+    def result(self) -> str:
+        if not self.closed:
+            return "open"
+        return "won" if self.realized > 0 else "lost" if self.realized < 0 else "even"
 
 
 @dataclass(frozen=True)
@@ -140,6 +166,7 @@ class PaperBook:
         self._trades: dict[UUID, _Trade] = {}
         self._days: dict[str, set[date]] = {n: set() for n in limits}
         self._series: dict[str, list[tuple[datetime, Decimal]]] = {n: [] for n in limits}
+        self._seen: dict[str, Seen] = {}
         self.extend(events)
 
     def extend(self, events: Iterable[EventBase]) -> None:
@@ -174,6 +201,7 @@ class PaperBook:
         new._trades = {k: replace(t, closes=list(t.closes)) for k, t in self._trades.items()}
         new._days = {n: set(d) for n, d in self._days.items()}
         new._series = {n: list(s) for n, s in self._series.items()}
+        new._seen = dict(self._seen)
         return new
 
     @property
@@ -194,6 +222,48 @@ class PaperBook:
             return "open"
         return "won" if t.realized > 0 else "lost" if t.realized < 0 else "even"
 
+    def seen(self, wallet: str) -> Seen | None:
+        return self._seen.get(wallet)
+
+    def signal_counts(self, name: str) -> dict[str, int]:
+        """Signals per wallet that the following ``name`` emitted."""
+        counts: dict[str, int] = {}
+        for sig in self._signals.values():
+            if sig.following == name:
+                counts[sig.wallet] = counts.get(sig.wallet, 0) + 1
+        return counts
+
+    def copies(self) -> list[Copy]:
+        out: list[Copy] = []
+        for t in self._trades.values():
+            sig = None if t.signal_id is None else self._signals.get(t.signal_id)
+            if sig is not None:
+                out.append(
+                    Copy(
+                        t.portfolio,
+                        sig.wallet,
+                        t.intent.token_id,
+                        t.intent.condition_id,
+                        t.realized,
+                        t.closed_at is not None,
+                    )
+                )
+        return out
+
+    def on_market(self, condition_id: str, marks: Marks) -> list[Json]:
+        """Each portfolio's open positions and closed trades on the market (any outcome)."""
+        out: list[Json] = []
+        for name, book in self._books.items():
+            positions = [
+                self._position(p, marks) for p in self._open(book) if p.condition_id == condition_id
+            ]
+            trades = [
+                self._trade(t) for t in self._closed(name) if t.intent.condition_id == condition_id
+            ]
+            if positions or trades:
+                out.append({"portfolio": name, "positions": positions, "trades": trades})
+        return out
+
     def realized_series(self, name: str) -> list[tuple[datetime, Decimal]]:
         """``(at, cumulative realized)`` after each close (exit fill or settlement)."""
         return list(self._series.get(name, ()))
@@ -208,6 +278,13 @@ class PaperBook:
             self._signals[e.event_id] = e.payload
         elif isinstance(e, OrderIntent):
             self._intents[e.event_id] = e
+        elif isinstance(e, WalletTradeSeen):
+            old = self._seen.get(e.payload.wallet)
+            at = e.payload.seen_at
+            self._seen[e.payload.wallet] = (
+                Seen(1, at) if old is None else Seen(old.orders + 1, max(old.last, at))
+            )
+            return
         name: str | None = None
         token = ""
         if isinstance(e, OrderFilled):

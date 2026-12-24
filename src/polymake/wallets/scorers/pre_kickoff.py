@@ -112,5 +112,6 @@ DESCRIPTIONS: Mapping[tuple[str, str], Description] = {
             f"Not a market maker ({MARKET_MAKER.text()})",
             "Ranked by the average closing-line value",
         ),
+        unit="price",
     )
 }
