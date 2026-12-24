@@ -24,31 +24,30 @@ profit". The platform's verdict ([full report](docs/results.md)):
 - **Consensus and prices:** wallets agreeing on a side do not beat its price, and pre-kickoff
   prices are calibrated across 988 games.
 
-![Selling before kickoff loses about 8.5% after US fees at every delay](docs/figures/backtest_delay.png)
-
 ## Architecture
 
 Live paper trading and backtests run the same event flow. Components talk only through typed
 events on a bus, and every event is written to an append-only store that backtests replay.
 
 ```mermaid
-flowchart LR
-    subgraph Data
-        G[Gamma API] --> D[Discovery]
-        WS[CLOB WebSocket] --> M[Market data]
-        DA[Data API] --> W[Wallet intel<br/>pluggable scorers]
+flowchart TB
+    subgraph Sources["Public data"]
+        direction LR
+        G[Gamma API] ~~~ WS[CLOB WebSocket] ~~~ DA[Data API]
     end
+    G --> D[Discovery]
+    WS --> M[Market data]
+    DA --> W[Wallet intel<br/>pluggable scorers]
     D --> S[Signal engine<br/>pluggable rules]
     M --> S
     W -->|smart sets| S
     S -->|signals| ST[Strategy]
     ST -->|order intents| R[Risk gate]
-    R -->|approved / resized| O[Order manager]
+    R -->|approved or resized| O[Order manager]
     O -->|fills| PW[Position watchers]
-    M -->|books| O
-    M -->|books| PW
-    D & M & S & ST & R & O & PW -.-> E[(Event store)]
-    E -.->|replay| B[Backtest]
+    M -.->|books| O
+    PW --> E[(Event store<br/>every event)]
+    E -->|replay| B[Backtest]
 ```
 
 | Component | What it does |
@@ -125,15 +124,12 @@ Each agent has one job and limited tools ([`.claude/agents/`](.claude/agents/)).
 through files in the repo, not chat, and the operator approves at two gates.
 
 ```mermaid
-flowchart LR
-    RS[Researcher<br/>API facts → docs/polymarket/] --> P
-    P[Planner<br/>small steps → docs/plans/] --> G1{Operator<br/>approves plan}
-    G1 --> T[Tester<br/>tests first, tests/ only]
-    T --> I[Implementer<br/>own git worktree]
-    I --> RV[Reviewer<br/>read-only]
-    RV -->|findings| I
-    RV --> G2{Operator<br/>approves PR}
-    G2 --> C[Commit and merge]
+flowchart TB
+    P[Plan] -->|operator approves| T[Write tests]
+    T --> I[Implement]
+    I --> R[Review]
+    R -->|findings| I
+    R -->|operator approves| M[Merge]
 ```
 
 Why the loop holds up:
