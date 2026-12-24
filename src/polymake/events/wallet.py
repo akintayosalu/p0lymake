@@ -108,6 +108,11 @@ class WalletPosition(BaseModel):
     slug: str
     event_slug: str
     negative_risk: bool
+    title: str | None = None
+    """Data API market ``title``, for display only. ``None`` if blank, and on rows stored
+    before 2026-12-24."""
+    outcome: str | None = None
+    """Data API ``outcome`` name of ``outcome_index``, for display only; ``None`` as ``title``."""
 
 
 class WalletPositionsPayload(BaseModel):
@@ -154,6 +159,11 @@ class WalletTrade(BaseModel):
     """Data API ``timestamp`` (epoch seconds, converted by the adapter)."""
     event_slug: str
     tx_hash: str
+    title: str | None = None
+    """Data API market ``title``, for display only and not in the trade key. ``None`` if
+    blank, and on rows stored before 2026-12-24."""
+    outcome: str | None = None
+    """Data API ``outcome`` name of ``outcome_index``, for display only; ``None`` as ``title``."""
 
 
 class WalletTradesPayload(BaseModel):

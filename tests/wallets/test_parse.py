@@ -241,3 +241,32 @@ def test_gamma_game_slugs_tag_to_their_league(code: str) -> None:
     for slug in games:
         assert league_of(slug) == code
         assert (game_of(slug) or "").startswith(f"{code}-")
+
+
+# --- market and outcome names ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "i", "title", "outcome"),
+    [
+        ("v2_positions_closed_p1.json", 2, "Spurs vs. Cavaliers: O/U 226.5", "Over"),
+        ("v2_trades_user_p1.json", 0, "Nuggets vs. Trail Blazers: O/U 235.5", "Over"),
+    ],
+)
+def test_recorded_rows_carry_title_and_outcome(name: str, i: int, title: str, outcome: str) -> None:
+    row = _row(name, i)
+    got = parse_trade(row) if "trades" in name else parse_position(row, run="CLOSED")
+    assert (got.title, got.outcome) == (title, outcome)
+
+
+@pytest.mark.parametrize("blank", ["", "  ", None, "missing", 0, []])
+@pytest.mark.parametrize("name", ["v2_positions_closed_p1.json", "v2_trades_user_p1.json"])
+def test_blank_missing_or_non_string_names_map_to_none(name: str, blank: object) -> None:
+    row = dict(_row(name))
+    for key in ("title", "outcome"):
+        if blank == "missing":
+            del row[key]
+        else:
+            row[key] = blank
+    got = parse_trade(row) if "trades" in name else parse_position(row, run="CLOSED")
+    assert (got.title, got.outcome) == (None, None)

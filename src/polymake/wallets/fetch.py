@@ -140,6 +140,14 @@ class _Fetched:
     dropped: Counter[str]
 
 
+def _same(stored: WalletPosition | None, fetched: WalletPosition) -> bool:
+    """Equal apart from the display names, so rows stored without names are not re-stored."""
+    if stored is None:
+        return False
+    names = {"title": stored.title, "outcome": stored.outcome}
+    return stored == fetched.model_copy(update=names)
+
+
 async def _fetch(
     source: DataApiSource,
     wallet: str,
@@ -184,7 +192,7 @@ async def _fetch(
         logger.warning("wallet %s: positions fetch failed: %s", wallet, exc)
         return None
     kept, dropped = _keep(best.values(), leagues)
-    new = tuple(p for p in kept if known.get(p.token_id) != p)
+    new = tuple(p for p in kept if not _same(known.get(p.token_id), p))
     scanned = max((p.last_event_at for p in best.values()), default=None)
     payload = WalletPositionsPayload(
         wallet=wallet, since=since, capped=capped, positions=new, scanned_through=scanned
