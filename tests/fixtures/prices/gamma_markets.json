@@ -1,0 +1,53 @@
+[
+ {
+  "conditionId": "0xe5c7522b2b3276c581932298e8e81e3b81aee4013ec8a2f127dbb909dac224ff",
+  "question": "Will Nottingham Forest FC win on 2026-11-27?",
+  "outcomes": "[\"Yes\", \"No\"]",
+  "outcomePrices": "[\"1\", \"0\"]",
+  "clobTokenIds": "[\"68615100462982960959959550956177371734619920837911149223024649424715605846978\", \"94153563293395290101746265182401081323098689227100536223191050545611492694984\"]",
+  "bestBid": 0.999,
+  "bestAsk": 1,
+  "lastTradePrice": 0.999,
+  "active": true,
+  "closed": true,
+  "acceptingOrders": false,
+  "umaResolutionStatus": "resolved",
+  "umaResolutionStatuses": "[\"proposed\", \"proposed\"]",
+  "fallbackResolutionType": "none",
+  "updatedAt": "2026-11-28T22:07:33.683643Z",
+  "closedTime": "2026-11-27 22:10:05+00"
+ },
+ {
+  "conditionId": "0x01b8d057f0c4441b0fe88cca6db150620a000000000000000000000000000000",
+  "question": "Boxing: Jake Paul vs. Cédric Doumbé",
+  "outcomes": "[\"Paul\", \"Doumbé\"]",
+  "outcomePrices": "[\"0.715\", \"0.285\"]",
+  "clobTokenIds": "[\"778850642613670749811392627140203573099833331751499501491304721096778973184\", \"778850642613670749811392627140203573099833331751499501491304721096778973185\"]",
+  "bestBid": 0.71,
+  "bestAsk": 0.72,
+  "lastTradePrice": 0.72,
+  "active": true,
+  "closed": false,
+  "acceptingOrders": true,
+  "resolutionStatus": "active",
+  "umaResolutionStatuses": "[]",
+  "fallbackResolutionType": "equal_split",
+  "updatedAt": "2026-12-24T06:54:05.847211Z"
+ },
+ {
+  "conditionId": "0x0116f66f337a374b464b59599b8098d7e7000000000000000000000000000000",
+  "question": "Liberty vs. New Mexico",
+  "outcomes": "[\"Liberty\", \"New Mexico\"]",
+  "outcomePrices": "[\"0.0005\", \"0.9995\"]",
+  "clobTokenIds": "[\"492884311584984994230272575965400646900505736630471576214406790805226258432\", \"492884311584984994230272575965400646900505736630471576214406790805226258433\"]",
+  "bestAsk": 0.001,
+  "lastTradePrice": 0.011,
+  "active": true,
+  "closed": false,
+  "acceptingOrders": true,
+  "resolutionStatus": "active",
+  "umaResolutionStatuses": "[]",
+  "fallbackResolutionType": "equal_split",
+  "updatedAt": "2026-12-24T06:54:05.847211Z"
+ }
+]

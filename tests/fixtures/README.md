@@ -75,3 +75,14 @@ trade's `at` plus 170 s. `event_id = UUID(int=0x20..0x24)` in that file order, e
 `causation_id` (the fill and the rejection both point at the intent). Values follow the rules: the signal is
 `follow@1` (`strength = size × vwap = 2000 × 0.47 = 940.00`), the intent is `fixed@1` (limit 0.50, size 200.00,
 `exit_at` = kickoff 04:00 − 2 min), and the fill's `requested_size` is the intent's size.
+
+## prices/ (strategies-explorer plan step L1)
+Recorded 2026-12-24 with public, unauthenticated requests (generic User-Agent `polymake/0`).
+- `gamma_markets.json`: `GET https://gamma-api.polymarket.com/markets` with repeated `condition_ids` (one resolved EPL
+  moneyline from `gamma/closed_epl.json` and the open Paul vs. Doumbé market) and `closed=any`, plus the open
+  "Liberty vs. New Mexico" market from a `closed=false` listing. Each market is trimmed to its price and status fields.
+  Verified: repeated `condition_ids` returns both open and closed markets; the resolved market has no
+  `resolutionStatus` but `umaResolutionStatus: "resolved"`, keeps `active: true` and a frozen `bestBid` 0.999; the
+  Liberty market has no `bestBid`.
+- `clob_midpoints.json`: `POST https://clob.polymarket.com/midpoints` for both Paul tokens and the resolved EPL token
+  0. Verified: HTTP 200, and the resolved token is left out of the reply (not an error).
