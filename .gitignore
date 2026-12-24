@@ -20,3 +20,14 @@ data/
 .coverage
 .coverage.*
 htmlcov/
+
+# Operator-local configs and run data (never commit; the repo is public)
+config/*-local.toml
+config/run-recording.toml
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite.lock
+
+# Research script caches (research/README.md)
+research/.cache/
