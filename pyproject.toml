@@ -33,6 +33,14 @@ explore = [
   "ipykernel>=6",
   "matplotlib>=3.8",
 ]
+# research/ only: scripts that regenerate the report's figures and tables (research/README.md).
+# Not a runtime dependency; a default group so strict pyright can check research/ after `uv sync`.
+research = [
+  "matplotlib>=3.8",
+]
+
+[tool.uv]
+default-groups = ["dev", "research"]
 
 [build-system]
 requires = ["hatchling"]
@@ -68,9 +76,14 @@ exclude = ["*.md"]  # ruff 0.17 formats code blocks in Markdown; plans are prose
 select = ["E", "F", "I", "B", "UP", "SIM", "DTZ", "RUF"]  # DTZ flags naive datetimes
 
 [tool.ruff.lint.isort]
-known-first-party = ["polymake", "tests"]
+known-first-party = ["polymake", "research", "tests"]
 
 [tool.pyright]
-include = ["src", "tests"]
+include = ["src", "tests", "research"]
 typeCheckingMode = "strict"
 pythonVersion = "3.11"
+# matplotlib's stubs leave **kwargs untyped, so every plotting call is "partially unknown"
+# under strict; research/ keeps the rest of strict.
+executionEnvironments = [
+  { root = "research", extraPaths = ["src", "."], reportUnknownMemberType = false },
+]

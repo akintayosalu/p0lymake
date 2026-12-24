@@ -2075,6 +2075,7 @@ wheels = [
 name = "polymake"
 version = "0.0.1"
 source = { editable = "." }
+default-groups = ["dev", "research"]
 dependencies = [
     { name = "certifi" },
     { name = "httpx" },
@@ -2094,6 +2095,9 @@ explore = [
     { name = "ipykernel" },
     { name = "matplotlib" },
     { name = "notebook" },
+]
+research = [
+    { name = "matplotlib" },
 ]
 
 [package.metadata]
@@ -2117,6 +2121,7 @@ explore = [
     { name = "matplotlib", specifier = ">=3.8" },
     { name = "notebook", specifier = ">=7" },
 ]
+research = [{ name = "matplotlib", specifier = ">=3.8" }]
 
 [[package]]
 name = "prometheus-client"
