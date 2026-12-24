@@ -125,12 +125,23 @@ through files in the repo, not chat, and the operator approves at two gates.
 
 ```mermaid
 flowchart LR
-    P[Plan] -->|operator approves| T[Write tests]
-    T --> I[Implement]
-    I --> R[Review]
+    RS[Research<br/>researcher agent] --> P[Plan<br/>planner agent]
+    P -->|operator approves| T[Write tests<br/>tester agent]
+    T --> I[Implement<br/>implementer agent]
+    I --> R[Review<br/>reviewer agent]
     R -->|findings| I
     R -->|operator approves| M[Merge]
 ```
+
+- **Researcher:** looks up how the Polymarket APIs and market rules actually work and writes
+  the facts, with sources, to `docs/polymarket/`. It writes notes, never code.
+- **Planner:** turns a feature into small steps, each touching one component, with tests to
+  pass and options for the operator to choose between. It writes the plan, never code.
+- **Tester:** writes the tests for each step before any code exists. It only touches `tests/`.
+- **Implementer:** writes the code until the tests pass, in its own copy of the repo so several
+  can work at once.
+- **Reviewer:** reads the finished change and reports bugs, broken rules and trading risks. It
+  can read but not edit, so it can't fix its own findings away.
 
 Why the loop holds up:
 
