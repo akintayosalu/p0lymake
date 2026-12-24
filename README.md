@@ -125,10 +125,10 @@ through files in the repo, not chat, and the operator approves at two gates.
 
 ```mermaid
 flowchart LR
-    RS[Research<br/>researcher agent] --> P[Plan<br/>planner agent]
-    P -->|operator approves| T[Write tests<br/>tester agent]
-    T --> I[Implement<br/>implementer agent]
-    I --> R[Review<br/>reviewer agent]
+    RS["(research) Researcher agent"] --> P["(plan) Planner agent"]
+    P -->|operator approves| T["(write tests) Tester agent"]
+    T --> I["(implement) Implementer agent"]
+    I --> R["(review) Reviewer agent"]
     R -->|findings| I
     R -->|operator approves| M[Merge]
 ```
