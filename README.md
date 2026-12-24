@@ -124,7 +124,7 @@ Each agent has one job and limited tools ([`.claude/agents/`](.claude/agents/)).
 through files in the repo, not chat, and the operator approves at two gates.
 
 ```mermaid
-flowchart TB
+flowchart LR
     P[Plan] -->|operator approves| T[Write tests]
     T --> I[Implement]
     I --> R[Review]
