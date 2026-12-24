@@ -12,8 +12,9 @@ Plan: docs/plans/explorer.md.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
@@ -125,26 +126,61 @@ class PaperBook:
         default: Limits,
         fee: Fee,
     ) -> None:
-        stored = list(events)
-        names = list(limits)
-        names += sorted(
-            {e.payload.portfolio for e in stored if isinstance(e, OrderIntent)} - set(names)
-        )
-        self._limits = {n: limits.get(n, default) for n in names}
+        self._configured = list(limits)
+        self._limits = dict(limits)
+        self._default = default
         self._fee = fee
-        self._books = {n: Portfolio(n, self._limits[n].bankroll) for n in names}
+        self._books = {n: Portfolio(n, b.bankroll) for n, b in limits.items()}
         self._markets: dict[str, MarketInfo] = {}
+        self._discovered: dict[str, MarketDiscovered] = {}
+        self._orphans: list[PositionSettled] = []
+        """Settlements naming a portfolio before its first intent."""
         self._signals: dict[UUID, SmartFlowSignalPayload] = {}
         self._intents: dict[UUID, OrderIntent] = {}
         self._trades: dict[UUID, _Trade] = {}
-        self._days: dict[str, set[date]] = {n: set() for n in names}
-        self._series: dict[str, list[tuple[datetime, Decimal]]] = {n: [] for n in names}
-        for e in stored:
+        self._days: dict[str, set[date]] = {n: set() for n in limits}
+        self._series: dict[str, list[tuple[datetime, Decimal]]] = {n: [] for n in limits}
+        self.extend(events)
+
+    def extend(self, events: Iterable[EventBase]) -> None:
+        """Fold events stored after those already folded, in write order."""
+        for e in events:
+            if isinstance(e, OrderIntent) and e.payload.portfolio not in self._books:
+                self._add(e.payload.portfolio)
             self._apply(e)
+
+    def _add(self, name: str) -> None:
+        """A portfolio first named by an intent, as if it had seen every event before."""
+        book = Portfolio(name, self._default.bankroll)
+        for e in (*self._discovered.values(), *self._orphans):
+            if not isinstance(e, PositionSettled) or e.payload.portfolio == name:
+                book.apply(e)  # markets for their sport; orphan settlements as anomalies
+        self._limits[name] = self._default
+        self._books[name] = book
+        self._days[name] = set()
+        self._series[name] = []
+
+    def copy(self) -> PaperBook:
+        """A copy to extend while this one is still read; stored events are shared."""
+        new = copy.copy(self)
+        new._configured = list(self._configured)
+        new._limits = dict(self._limits)
+        new._books = {n: copy.deepcopy(b) for n, b in self._books.items()}
+        new._markets = dict(self._markets)
+        new._discovered = dict(self._discovered)
+        new._orphans = list(self._orphans)
+        new._signals = dict(self._signals)
+        new._intents = dict(self._intents)
+        new._trades = {k: replace(t, closes=list(t.closes)) for k, t in self._trades.items()}
+        new._days = {n: set(d) for n, d in self._days.items()}
+        new._series = {n: list(s) for n, s in self._series.items()}
+        return new
 
     @property
     def names(self) -> list[str]:
-        return list(self._books)
+        """The configured portfolios, then the others by name."""
+        others = sorted(set(self._books) - set(self._configured))
+        return [*self._configured, *others]
 
     def open_tokens(self) -> list[str]:
         return sorted({t for book in self._books.values() for t in book.positions})
@@ -158,6 +194,7 @@ class PaperBook:
     def _apply(self, e: EventBase) -> None:
         if isinstance(e, MarketDiscovered):
             self._markets[e.payload.market.condition_id] = e.payload.market
+            self._discovered[e.payload.market.condition_id] = e
         elif isinstance(e, SmartFlowSignal):
             self._signals[e.event_id] = e.payload
         elif isinstance(e, OrderIntent):
@@ -170,6 +207,8 @@ class PaperBook:
             token = e.payload.token_id
         elif isinstance(e, PositionSettled):
             name, token = e.payload.portfolio, e.payload.token_id
+            if name not in self._books:
+                self._orphans.append(e)
         book = self._books.get(name) if name is not None else None
         if book is None:
             for b in self._books.values():

@@ -183,3 +183,34 @@ def test_open_tokens_and_unknown_portfolio() -> None:
     b = book(*entry(), *entry(token="tokB", n=1))
     assert b.open_tokens() == ["tokA", "tokB"]
     assert b.detail("nope", marks()) is None
+
+
+_STREAM: list[EventBase] = [
+    market(),
+    *entry(at=T0 - 5 * H),
+    # settles a portfolio before its first intent: an anomaly there
+    settled("10", "1", T0 - 5 * H, n=2, portfolio="zeta"),
+    *exit_(1, "40", "0.70", "0.58", T0 - 4 * H),
+    *entry(token="tokB", n=1, at=T0 - 3 * H),
+    *entry(n=2, at=T0 - 3 * H, portfolio="zeta"),  # portfolios not in the limits
+    *entry(n=3, at=T0 - 3 * H, portfolio="alpha"),
+    settled("60", "1", T0 - 2 * H),
+    settled("100", "0", T0 - H, token="tokB", n=1),
+]
+
+
+@pytest.mark.parametrize("k", range(len(_STREAM) + 1))
+def test_an_incremental_fold_on_a_copy_equals_one_fold(k: int) -> None:
+    whole = PaperBook(_STREAM, LIMITS, DEFAULT, us_fee)
+    first = PaperBook(_STREAM[:k], LIMITS, DEFAULT, us_fee)
+    m = marks({"tokA": D("0.50")}, {"tokA": T0 - M})
+    kept = [first.detail(n, m) for n in first.names]
+    split = first.copy()
+    split.extend(_STREAM[k:])
+    assert [first.detail(n, m) for n in first.names] == kept  # the copy took the changes
+    assert split.names == whole.names == ["f1", "alpha", "zeta"]
+    for name in whole.names:
+        assert split.detail(name, m) == whole.detail(name, m)
+        assert split.realized_series(name) == whole.realized_series(name)
+    zeta = whole.detail("zeta", m)
+    assert zeta is not None and len(cast(list[str], zeta["anomalies"])) == 1
