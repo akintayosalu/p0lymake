@@ -934,10 +934,19 @@ class App:
             end=_instant(q.get("to"), end=True),
             limit=_int(q.get("limit"), 500),
             everyone=q.get("orders") == "all",
+            names=self._names,
         )
         if view is None:
             raise BadRequest(f"unknown strategy {name!r}")
         return {**view, "loaded_at": self.data.loaded_at.isoformat(), "replay_s": paper.replay_s}
+
+    def _names(self, condition_id: str, token_id: str) -> tuple[str | None, str | None]:
+        """A market's title and outcome name from the explorer's catalog, if it has them."""
+        card = self.data.explorer.catalog.card(condition_id)
+        if card is None:
+            return None, None
+        outcome = card.outcome_name(token_id)
+        return card.title, None if outcome == "?" else outcome
 
     # --- wallets and markets in strategy context (step W2) ------------------------------
 

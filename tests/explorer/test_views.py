@@ -278,6 +278,45 @@ def test_wallet_rows_tally_only_resolved_bets() -> None:
 
 
 @pytest.mark.parametrize(
+    ("sells", "exited", "result", "pnl"),
+    [
+        ([], False, "lost", -40),
+        (["60"], False, "lost", -40 + 42),  # 40 shares still held to the result
+        (["100"], True, "lost", 30),  # sold in full at 0.70 before the side lost
+        (["100", "20"], False, "lost", None),  # sold older shares: partial history
+    ],
+)
+def test_exited_bet_keeps_the_sides_result_and_its_sale_pnl(
+    sells: list[str], exited: bool, result: str, pnl: float | None
+) -> None:
+    trades = [fill(T0 - 10 * M, "0.40")]
+    trades += [fill(T0 - (9 - i) * M, "0.70", s, side=Side.SELL) for i, s in enumerate(sells)]
+    detail = explorer({W1: trades}, resolved("tokB")).wallet_detail(W1, T0 - M * 60, END)
+    (bet,) = detail["bets"]  # type: ignore[misc]
+    assert (bet["exited"], bet["result"], bet["pnl"]) == (exited, result, pnl)
+
+
+def test_tally_counts_won_lost_only_for_bets_held_to_the_result() -> None:
+    """Held tokA (won), exited tokB (lost side), held tokC on another market (lost)."""
+    sell = Side.SELL
+    trades = {
+        W1: [
+            fill(T0 - 9 * M, "0.40"),
+            fill(T0 - 8 * M, "0.40", token="tokB", index=1),
+            fill(T0 - 7 * M, "0.70", token="tokB", index=1, side=sell),
+            fill(T0 - 6 * M, "0.50", token="tokC", cond="0xother", slug="nba-x-y"),
+        ]
+    }
+    positions = {W1: {"tokC": [position("tokC", "0xother", "-50", price="0")]}}
+    ex = explorer(trades, resolved("tokA"), positions)
+    s = ex.wallet_detail(W1, T0 - M * 60, END)["summary"]
+    (row,) = ex.wallet_rows(pick(None, 1, 1, everyone=[W1]), T0 - M * 60, END)
+    for t in (s, row):
+        assert (t["resolved"], t["won"], t["lost"], t["exited"]) == (3, 1, 1, 1)  # type: ignore[index]
+        assert t["pnl"] == 60 + 30 - 50  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
     ("pnls", "expected"),
     [
         ({"tokA": "25", "tokX": "-7.5"}, 17.5),

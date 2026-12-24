@@ -221,3 +221,29 @@ async def test_replay_matches_a_paper_run_across_a_restore(tmp_path: Path) -> No
         }
         assert {UUID(r["signal_id"]) for r in view["rows"] if r["signal_id"]} == ids
         assert m["derived"] == m["stored"] == len(ids) >= 2  # before and after the restore
+
+
+@pytest.mark.parametrize(
+    ("known", "expected"),
+    [
+        (("NBA · LAL vs BOS · 1 Dec", "BOS"), ("NBA · LAL vs BOS · 1 Dec", "BOS")),
+        (("NBA · LAL vs BOS · 1 Dec", None), ("NBA · LAL vs BOS · 1 Dec", "outcome 1")),
+        ((None, None), ("Epl ars che", "outcome 1")),  # from the order's own fills
+    ],
+)
+async def test_an_undiscovered_market_is_named_from_the_catalog_else_its_fills(
+    known: tuple[str | None, str | None], expected: tuple[str, str]
+) -> None:
+    events = await stored_run([*BASE, ORDER_C, order(2)])
+    asked: list[tuple[str, str]] = []
+
+    def names(cid: str, token: str) -> tuple[str | None, str | None]:
+        asked.append((cid, token))
+        return known
+
+    rows = (await _view(events, names=names))["rows"]
+    undiscovered, discovered = rows[1], rows[0]
+    assert (undiscovered["title"], undiscovered["market_outcome"]) == expected
+    assert undiscovered["condition_id"] == "0xother"
+    assert asked == [("0xother", "tokC")]  # the paper store's own names come first
+    assert discovered["market_outcome"] != "?"
