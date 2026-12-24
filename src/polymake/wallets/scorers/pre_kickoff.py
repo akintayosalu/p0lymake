@@ -105,11 +105,12 @@ DESCRIPTIONS: Mapping[tuple[str, str], Description] = {
             f"({MARKET_MAKER.text()}). Ranked by the average closing-line value."
         ),
         points=(
-            f"{MIN_MARKETS}+ markets in {LOOKBACK.days} days across {len(LEAGUES)} leagues",
-            f"Beats the closing price by {MIN_MEAN_CLV * 100:.0f}¢+ on average, "
-            f"in {MIN_BEAT_SHARE:.0%}+ of markets",
-            "No market makers",
-            "Ranked by average closing-line value",
+            f"Pre-kickoff BUYs in at least {MIN_MARKETS} markets in the last {LOOKBACK.days} "
+            f"days across {leagues_text(LEAGUES)}",
+            f"Beat the closing price by at least {MIN_MEAN_CLV * 100:.0f}¢ on average",
+            f"Beat the closing price in at least {MIN_BEAT_SHARE:.0%} of those markets",
+            f"Not a market maker ({MARKET_MAKER.text()})",
+            "Ranked by the average closing-line value",
         ),
     )
 }
