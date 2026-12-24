@@ -4,7 +4,8 @@ Every following is its own paper portfolio. ``portfolio`` holds the defaults for
 a ``[portfolios.<name>]`` table overrides only the keys it sets. Money and fractions are
 TOML strings or integers, never floats. No credentials, nothing read from the environment.
 ``marketdata.both_books`` must be ``"always"``: the first-book wait expects a snapshot for
-every outcome of a subscribed market.
+every outcome of a subscribed market. ``book_retention`` (off by default) is at least a day: a bare
+TOML number is seconds.
 
 Plan: docs/plans/phase4-paper.md step P1.
 """
@@ -12,6 +13,7 @@ Plan: docs/plans/phase4-paper.md step P1.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self, cast
@@ -32,6 +34,7 @@ __all__ = ["PaperConfig", "PortfolioSettings", "load_config"]
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
 _DEFAULT_STORE = Path("/Volumes/poly/polymake-paper/paper.sqlite")
+_MIN_BOOK_RETENTION = timedelta(days=1)
 
 
 def _no_float(value: Any) -> Any:
@@ -98,6 +101,8 @@ class PaperConfig(BaseModel):
     discovery: DiscoveryConfig = DiscoveryConfig()
     marketdata: MarketDataConfig = MarketDataConfig(both_books="always")
     """Only the markets the paper trader trades are subscribed."""
+    book_retention: timedelta | None = None
+    """Band books older than this are deleted hourly; unset keeps them forever."""
 
     @field_validator("wallets_config", "store_path")
     @classmethod
@@ -114,6 +119,15 @@ class PaperConfig(BaseModel):
             return v
         table = cast("Mapping[str, Any]", v)
         return table if "both_books" in table else {**table, "both_books": "always"}
+
+    @field_validator("book_retention")
+    @classmethod
+    def _retention_floor(cls, v: timedelta | None) -> timedelta | None:
+        if v is not None and v < _MIN_BOOK_RETENTION:
+            raise ValueError(
+                f'must be at least 1 day (for example "P7D"; a bare number means seconds), got {v}'
+            )
+        return v
 
     @field_validator("kill_file")
     @classmethod

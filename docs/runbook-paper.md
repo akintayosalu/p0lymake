@@ -109,6 +109,17 @@ It stops with exit 1 (restart it: it resumes from the store) when:
 - a store write fails (for example the drive went away);
 - market data stops on a fatal error, or discovery stops.
 
+## Book retention
+
+`book_retention = "P7D"` in the config deletes band books older than 7 days, at startup and then
+every hour, in small steps while `run` keeps writing. Unset, the default, keeps them forever (the
+always-on server sets `"P7D"`, plan B7). The value must be at least a day. Write it as a
+string: a bare number means seconds. Positions, orders, fills and the other events are never
+deleted, and restore doesn't read books, so a restart restores the same portfolios. `status` and
+the explorer mark from the last 2 h of books only. The file does not shrink: freed space is
+reused. Each pass logs `retention: deleted N book events before <cutoff>`, and a failed one is
+logged and retried an hour later.
+
 ## The hourly line
 
 One line per portfolio, then one summary line (and a `final:` set at shutdown):
