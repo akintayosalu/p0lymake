@@ -23,6 +23,7 @@ import pytest
 
 from polymake.contracts.store import STORE_LOGGER_NAME
 from polymake.events import BandDelta, BandSnapshot, TradeObserved
+from polymake.events.base import EventBase
 from polymake.events.book import BandBook, BandEvent
 from polymake.events.registry import dump_event
 from tests.conftest import (
@@ -273,6 +274,34 @@ async def test_unknown_token_yields_nothing_and_registers_nothing(store: FullSto
 
 async def test_empty_store_read_book_is_empty(store: FullStore) -> None:
     assert await read(store) == []
+
+
+@pytest.mark.parametrize(
+    ("events", "purge", "newest"),
+    [
+        ([], False, None),
+        ([make_trade()], False, None),
+        (
+            [
+                make_band_snapshot(ts=t(5)),
+                make_band_delta(ts=t(9), local_seq=2, token_id="tokB"),
+                make_band_snapshot(ts=t(7), local_seq=3),
+            ],
+            False,
+            t(9),
+        ),
+        # tokens stay registered after retention purges their books
+        ([make_band_snapshot(ts=t(5))], True, None),
+    ],
+)
+async def test_newest_book_at_is_the_newest_band_event_across_tokens(
+    store: FullStore, events: list[EventBase], purge: bool, newest: datetime | None
+) -> None:
+    if events:
+        await store.append_many(events)
+    if purge:
+        await store.delete_book_before(t(50))
+    assert await store.newest_book_at() == newest
 
 
 async def test_read_book_after_close_raises(store: FullStore) -> None:

@@ -370,6 +370,12 @@ _BOOK_NTH_OLD = (
     "SELECT ts_us, run_no, local_seq FROM book_event WHERE token_no = ? AND ts_us < ?"
     " ORDER BY ts_us, run_no, local_seq LIMIT 1 OFFSET ?"
 )
+# ``newest_book_at``: one primary-key seek of ``book_event`` per stored token (the
+# ``max`` of a ``token_no`` prefix), never a scan; purged tokens add a seek that finds none.
+_NEWEST_BOOK = (
+    "SELECT max((SELECT max(e.ts_us) FROM book_event AS e WHERE e.token_no = t.token_no))"
+    " FROM book_token AS t"
+)
 _DELETE_BOOK_BEFORE = tuple(
     f"DELETE FROM {table} WHERE token_no = ? AND ts_us < ?"
     for table in ("book_level", "book_event")
@@ -703,6 +709,10 @@ class _Db:
         ).fetchone()
         return None if row is None else (int(row[0]), str(row[1]))
 
+    def newest_book_us(self) -> int | None:
+        row = self.con.execute(_NEWEST_BOOK).fetchone()
+        return None if row is None or row[0] is None else int(row[0])
+
     def newest_snapshot_us(self, *, token_no: int, start_us: int, end_us: int) -> int | None:
         row = self.con.execute(_NEWEST_SNAPSHOT, (token_no, start_us, end_us)).fetchone()
         return None if row is None else int(row[0])
@@ -1028,6 +1038,10 @@ class SqliteEventStore:
             total += deleted
         logger.debug("deleted %d band events before %s", total, cutoff.isoformat())
         return total
+
+    async def newest_book_at(self) -> datetime | None:
+        us = await self._run(self._db.newest_book_us)
+        return None if us is None else from_us(us)
 
     async def last_seq(self) -> int:
         return await self._run(self._db.last_seq)

@@ -316,6 +316,11 @@ class MemoryEventStore:
         logger.debug("deleted %d band events before %s", total, cutoff.isoformat())
         return total
 
+    async def newest_book_at(self) -> datetime | None:
+        self._check_open()
+        newest = [b.events[b.keys[-1]].ts for b in self._books.values() if b.keys]
+        return max(newest, default=None)
+
     async def last_seq(self) -> int:
         return len(self._rows)
 

@@ -174,6 +174,9 @@ class _Seen:
     """The newest market event read; a check reads only those after it."""
     recording_id: UUID | None = None
     recording_at: datetime | None = None
+    """When the recording's newest event was written."""
+    recording_book_at: datetime | None = None
+    """The recording's newest band book event (the recorder writes those most often)."""
 
 
 @dataclass(frozen=True)
@@ -249,7 +252,7 @@ async def _read_recording(cfg: WalletsConfig, clock: Clock, seen: _Seen) -> tupl
     path = cfg.recording_store_path
     if path is None or not path.is_file():
         _log.warning("recording store %s not reachable: no recorded markets or results", path)
-        return replace(seen, recording_at=None), False
+        return replace(seen, recording_at=None, recording_book_at=None), False
     now = clock.now()
     rec = await SqliteEventStore.open_read_only(path, clock=clock)
     try:
@@ -259,10 +262,11 @@ async def _read_recording(cfg: WalletsConfig, clock: Clock, seen: _Seen) -> tupl
             seen = replace(seen, markets=(), recording_seq=0, recording_id=None)
             found = await _stored_after(rec, _MARKET_TYPES, 0, None) or []
         at = await _newest_at(rec, now, _NEWEST_WITHIN)
+        book_at = await rec.newest_book_at()
     finally:
         await rec.close()
     if not found:
-        return replace(seen, recording_at=at), True
+        return replace(seen, recording_at=at, recording_book_at=book_at), True
     # a stable sort by ts keeps replay's (ts, seq) order across reads
     markets = sorted((*seen.markets, *(se.event for se in found)), key=lambda e: e.ts)
     last = found[-1]
@@ -272,6 +276,7 @@ async def _read_recording(cfg: WalletsConfig, clock: Clock, seen: _Seen) -> tupl
         recording_seq=last.seq,
         recording_id=last.event.event_id,
         recording_at=at,
+        recording_book_at=book_at,
     ), True
 
 
@@ -785,10 +790,12 @@ class App:
             hint = "Quiet markets can do this; if it lasts, check `polymake-paper run`."
             label = "paper store's newest event or open-position book"
             sources.append(Source(label, paper_at, STORE_MAX_AGE, hint))
+        seen = data.seen
+        rec_at = max((t for t in (seen.recording_at, seen.recording_book_at) if t), default=None)
         if self._cfg.recording_store_path is not None:
-            rec_at = data.seen.recording_at
-            hint = "Is the recorder running?"
-            sources.append(Source("recording's newest event", rec_at, STORE_MAX_AGE, hint))
+            hint = "Quiet markets can do this; if it lasts, check the recorder."
+            label = "recording's newest event or book update"
+            sources.append(Source(label, rec_at, STORE_MAX_AGE, hint))
         hint = "Did the daily polymake-wallets score run?"
         sources.append(Source("newest smart set (as of)", newest_set, SET_MAX_AGE, hint))
 
@@ -809,7 +816,8 @@ class App:
             "newest": {
                 "paper": iso(paper_at),
                 "paper_events": iso(paper.newest_at),
-                "recording": iso(data.seen.recording_at),
+                "recording": iso(rec_at),
+                "recording_events": iso(seen.recording_at),
                 "wallets": iso(data.seen.wallets_at),
                 "smart_set_as_of": iso(newest_set),
             },
