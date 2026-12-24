@@ -101,7 +101,16 @@ def _describe(ranked_by: str, ranking: str) -> Description:
         f"market of at least ${MIN_ROBUST_PNL:,.0f}, and not a market maker "
         f"({MARKET_MAKER.text()}). Ranked by {ranking}."
     )
-    return Description(short=f"profitable sports wallets, ranked by {ranked_by}", text=text)
+    points = (
+        f"{MIN_MARKETS}+ markets in {LOOKBACK.days} days across {len(LEAGUES)} leagues",
+        f"ROI at least {MIN_ROI:.0%}",
+        f"Profit without their best market at least ${MIN_ROBUST_PNL:,.0f}",
+        "No market makers",
+        f"Ranked by {ranked_by}",
+    )
+    return Description(
+        short=f"profitable sports wallets, ranked by {ranked_by}", text=text, points=points
+    )
 
 
 DESCRIPTIONS: Mapping[tuple[str, str], Description] = {

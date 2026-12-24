@@ -111,7 +111,13 @@ def _describe(version: str) -> Description:
         "Skips two-sided buys (the wallet already bought another outcome of that market) and "
         "repeats (this wallet and market already produced a signal)."
     )
-    return Description(short=f"Copy pre-kickoff buys ≥ {notional}", text=text)
+    points = (
+        f"{_MARKET_TYPE.capitalize()} buys only",
+        f"Seen at least {minutes} before kickoff",
+        f"Price {band}, size at least {notional}",
+        "Skips two-sided buys and repeats",
+    )
+    return Description(short=f"Copy pre-kickoff buys ≥ {notional}", text=text, points=points)
 
 
 DESCRIPTIONS: Mapping[tuple[str, str], Description] = {

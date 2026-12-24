@@ -104,5 +104,12 @@ DESCRIPTIONS: Mapping[tuple[str, str], Description] = {
             f"{MIN_BEAT_SHARE:.0%} of those markets, and are not market makers "
             f"({MARKET_MAKER.text()}). Ranked by the average closing-line value."
         ),
+        points=(
+            f"{MIN_MARKETS}+ markets in {LOOKBACK.days} days across {len(LEAGUES)} leagues",
+            f"Beats the closing price by {MIN_MEAN_CLV * 100:.0f}¢+ on average, "
+            f"in {MIN_BEAT_SHARE:.0%}+ of markets",
+            "No market makers",
+            "Ranked by average closing-line value",
+        ),
     )
 }

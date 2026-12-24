@@ -93,6 +93,9 @@
   .strat:hover { background: var(--hover); }
   .strat .name { font-weight: 650; font-size: 14px; }
   .strat .text { color: var(--muted); font-size: 12px; margin: 3px 0 8px; max-width: 1100px; }
+  .points { display: flex; flex-wrap: wrap; gap: 6px 36px; margin: 6px 0 4px; font-size: 12px; }
+  .points .k { color: var(--muted); font-weight: 600; text-transform: uppercase; font-size: 11px; }
+  .points ul { margin: 2px 0 0; padding-left: 16px; } .points li { margin: 1px 0; }
   .strat .figs { display: grid; grid-template-columns: repeat(8, minmax(80px, max-content)); gap: 4px 22px; }
   .strat .k { font-size: 11px; color: var(--muted); } .strat .v { font-weight: 600; font-variant-numeric: tabular-nums; }
   .about { color: var(--muted); font-size: 12px; max-width: 1100px; margin: 2px 0 0; }
@@ -559,8 +562,7 @@ async function listStrategies() {
     }
     const fig = (k, v, c) => `<div><div class="k">${k}</div><div class="v ${c || ""}">${v}</div></div>`;
     const cards = p.strategies.map((r) => `<div class="strat" data-k="${esc(r.name)}">
-        <div class="name">${esc(r.title)}</div>
-        <div class="text">${esc(r.text)}</div>
+        <div class="name" title="${esc(r.text)}">${esc(r.title)}</div>
         <div class="figs">
           ${fig("Wallets", setSize(r))}
           ${fig("Equity", usd(r.equity))}
@@ -599,7 +601,7 @@ async function openStrategy(name, sub) {
     const tabs = SUBTABS.map(([k, label]) => `<a href="${hashOf(name, k)}" class="${k === sub ? "on" : ""}">${label}</a>`).join("");
     el.innerHTML = `<div class="crumbs"><a href="#strategies">Strategies</a> › <b>${esc(s.title)}</b></div>
       <h2>${esc(s.title)}</h2>
-      <p class="about">${esc(s.text)}</p>
+      <div class="about points" title="${esc(s.text)}">${Object.entries(s.points || {}).map(([k, xs]) => `<div><div class="k">${esc(k)}</div><ul>${xs.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`).join("")}</div>
       <div class="note" style="margin-top:4px">${esc(s.rule)} · ${esc(s.wallet_set)} · ${s.max_rank ? "top " + s.max_rank : "all"} · portfolio <span class="mono">${esc(s.name)}</span>
         · wallet set ${s.set_as_of ? "as of " + when(s.set_as_of) + " UTC" : '<span class="muted">not stored yet</span>'}</div>
       <div class="tiles">
