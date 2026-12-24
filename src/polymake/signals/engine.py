@@ -2,7 +2,8 @@
 
 Lookahead: a set counts for an order only if ``as_of <= order.at - SET_LAG``, and the
 market context a rule sees is what discovery events applied so far say (handlers get
-events in ``ts`` order). Every order ends in exactly one disposition per following.
+events in ``ts`` order). Every order ends in exactly one disposition per following; an
+optional observer sees each one (the explorer derives rule skips this way, as none is stored).
 
 Plan: docs/plans/phase3-signals.md step G1.
 """
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
 from typing import Annotated
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -33,7 +35,7 @@ from polymake.events.signal import (
 from polymake.events.wallet import SmartWalletSet
 from polymake.signals.rules import resolve
 
-__all__ = ["SET_LAG", "Following", "SignalEngine"]
+__all__ = ["SET_LAG", "Disposition", "Following", "SignalEngine"]
 
 SET_LAG = timedelta(seconds=300)
 
@@ -52,6 +54,19 @@ class Following(BaseModel):
 
 
 @dataclass(frozen=True)
+class Disposition:
+    """What one following made of one order: ``signal``, ``not_in_set``, ``rank_filtered``,
+    ``unknown_market`` or ``rule:<reason>``."""
+
+    following: Following
+    order_id: UUID
+    disposition: str
+    signal_id: UUID | None
+    rank: int | None
+    """The wallet's rank in the active set; ``None`` when not in it."""
+
+
+@dataclass(frozen=True)
 class _Set:
     ref: SetRef
     members: dict[str, tuple[int, Decimal]]
@@ -64,6 +79,7 @@ class SignalEngine:
         followings: Iterable[Following],
         *,
         rules: Callable[[PluginRef], SignalRule] = resolve,
+        observer: Callable[[Disposition], None] | None = None,
     ) -> None:
         self._followings = tuple(followings)
         if len(set(self._followings)) != len(self._followings):
@@ -71,6 +87,7 @@ class SignalEngine:
         self._rules = {f: rules(f.rule) for f in self._followings}
         self._sets: dict[tuple[str, str], list[_Set]] = {}
         self._markets = MarketIndex()
+        self._observer = observer
         self.counts: dict[Following, Counter[str]] = {f: Counter() for f in self._followings}
 
     @property
@@ -100,30 +117,38 @@ class SignalEngine:
 
     def _on_order(self, event: WalletTradeSeen) -> list[EventBase]:
         out: list[EventBase] = []
+        seen: list[Disposition] = []
         for f in self._followings:
-            disposition, signal = self._evaluate(f, event)
+            disposition, rank, signal = self._evaluate(f, event)
             self.counts[f][disposition] += 1
             if signal is not None:
                 out.append(signal)
+            sid = None if signal is None else signal.event_id
+            seen.append(Disposition(f, event.event_id, disposition, sid, rank))
+        if self._observer is not None:  # after every following, so it cannot cut one short
+            for d in seen:
+                self._observer(d)
         return out
 
-    def _evaluate(self, f: Following, event: WalletTradeSeen) -> tuple[str, SmartFlowSignal | None]:
+    def _evaluate(
+        self, f: Following, event: WalletTradeSeen
+    ) -> tuple[str, int | None, SmartFlowSignal | None]:
         order = event.payload
         active = self._active_set(f.set_key, order)
         member = None if active is None else active.members.get(order.wallet)
         if active is None or member is None:
-            return "not_in_set", None
+            return "not_in_set", None, None
         rank, score = member
         if f.max_rank is not None and rank > f.max_rank:
-            return "rank_filtered", None
+            return "rank_filtered", rank, None
         market = self._markets.context(order.condition_id)
         if market is None:
-            return "unknown_market", None
+            return "unknown_market", rank, None
         rule = self._rules[f]
         trade = SmartTrade(order=order, set_ref=active.ref, score=score, rank=rank, market=market)
         result = rule.evaluate(trade)
         if isinstance(result, RuleSkip):
-            return f"rule:{result.reason}", None
+            return f"rule:{result.reason}", rank, None
         payload = SmartFlowSignalPayload(
             rule_id=rule.definition_id,
             rule_version=rule.version,
@@ -154,4 +179,4 @@ class SignalEngine:
             causation_id=event.event_id,
             payload=payload,
         )
-        return "signal", signal
+        return "signal", rank, signal

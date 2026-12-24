@@ -41,7 +41,17 @@ from tests.conftest import (
     make_discovered,
     make_lifecycle,
 )
-from tests.explorer.paper_events import FOLLOWINGS, entry, exit_, market, settled, smart_set
+from tests.explorer.paper_events import (
+    FOLLOWINGS,
+    entry,
+    exit_,
+    market,
+    moneyline,
+    order,
+    settled,
+    smart_set,
+    stored_run,
+)
 
 H = timedelta(hours=1)
 M = timedelta(minutes=1)
@@ -383,6 +393,58 @@ def test_the_paper_banner_counts_open_position_books(
     assert health["newest"]["paper_events"] == T0.isoformat()
 
 
+# --- signals tab ---------------------------------------------------------------------------
+
+
+def _signals_app(tmp: Path) -> App:
+    """f1 saw 3 small orders, 2 outside the price band and 1 it signalled (not entered)."""
+    small = [order(n, size="50", seen=T0 - 3 * H + n * M) for n in range(3)]
+    band = [order(n, price="0.95", seen=T0 - 2 * H + n * M) for n in range(3, 5)]
+    inputs = [moneyline(), smart_set(5), *small, *band, order(5, seen=T0 - H)]
+    return _app(tmp, asyncio.run(stored_run(inputs)))
+
+
+def test_signals_funnel_counts_are_the_rows(tmp_path: Path) -> None:
+    body = cast(dict[str, Any], _signals_app(tmp_path).handle("/api/strategy/f1/signals", {}))
+    counts = {c["outcome"]: c["n"] for c in body["counts"]}
+    assert counts == {"rule:small": 3, "rule:price_band": 2, "strategy skip": 1}
+    assert body["total"] == len(body["rows"]) == sum(counts.values()) == body["funnel"][0]["n"]
+    assert [f["n"] for f in body["funnel"]] == [6, 6, 6, 1, 0, 0, 0]
+    assert body["rows"][0]["outcome"] == "strategy skip"  # newest first
+    assert body["mismatches"]["derived_not_stored"] == body["mismatches"]["stored_not_derived"] == 0
+
+
+@pytest.mark.parametrize(
+    ("q", "rows", "total"),
+    [
+        ({"outcome": "rule:small"}, ["rule:small"] * 3, 6),
+        ({"limit": "2"}, ["strategy skip", "rule:price_band"], 6),
+        (
+            {"from": (T0 - 2 * H).isoformat()},
+            ["strategy skip", "rule:price_band", "rule:price_band"],
+            3,
+        ),
+        ({"to": "2026-11-26"}, [], 0),
+        ({"wallet": "0x" + "9" * 40}, [], 0),
+    ],
+)
+def test_signals_filters(tmp_path: Path, q: dict[str, str], rows: list[str], total: int) -> None:
+    body = cast(dict[str, Any], _signals_app(tmp_path).handle("/api/strategy/f1/signals", q))
+    assert [r["outcome"] for r in body["rows"]] == rows
+    assert body["total"] == sum(c["n"] for c in body["counts"]) == total
+
+
+@pytest.mark.parametrize(
+    ("name", "q"),
+    [("nope", {}), ("f1", {"limit": "0"}), ("f1", {"from": "yesterday"})],
+)
+def test_signals_unknown_strategy_or_bad_query(
+    tmp_path: Path, name: str, q: dict[str, str]
+) -> None:
+    with pytest.raises(BadRequest):
+        _signals_app(tmp_path).handle(f"/api/strategy/{name}/signals", q)
+
+
 # --- wallet sets come from the wallets store, as stored -------------------------------------
 
 W1, W2, W3, W4 = ("0x" + c * 40 for c in "1234")
@@ -564,3 +626,57 @@ def test_wallet_detail_ranks_in_the_selected_sets(
     assert detail["capped"] is capped
     row = cast(list[dict[str, Any]], app.handle("/api/wallets", {"scope": "all"}))
     assert {r["wallet"]: r["capped"] for r in row}[wallet] is capped
+
+
+SIGNALS = "/api/strategy/f1/signals"
+SIGNAL_INPUTS = [
+    moneyline(),
+    smart_set(5),
+    order(1, size="50", seen=T0 - 3 * H),
+    order(2, seen=T0 - 2 * H),
+    order(3, price="0.95", seen=T0 - 2 * H + M),
+    order(4, smart_set(5).payload.wallets[1].wallet, seen=T0 - H),
+]
+
+
+def _signals_body(app: App, q: dict[str, str] | None = None) -> dict[str, Any]:
+    body = cast(dict[str, Any], app.handle(SIGNALS, {"orders": "all", **(q or {})}))
+    return {k: v for k, v in body.items() if k not in ("loaded_at", "replay_s")}
+
+
+def test_a_refresh_feeds_new_orders_to_the_signal_replay(tmp_path: Path) -> None:
+    stored = asyncio.run(stored_run(SIGNAL_INPUTS))
+    cut = stored.index(SIGNAL_INPUTS[4])  # orders 1-2 (and order 2's signal) at load
+    clock = FixedClock(NOW)
+    app = _app(tmp_path, stored[:cut], clock=clock)
+    replay = app.data.paper.signals
+    assert _signals_body(app)["total"] == 2
+    version = _health(app)["paper"]["version"]
+
+    asyncio.run(_write(tmp_path / "paper.sqlite", stored[cut:]))
+    clock.set(NOW + M)
+    assert app.refresh_paper()
+
+    assert app.data.paper.signals is replay  # the same engine, fed only the new events
+    assert _health(app)["paper"]["version"] == version + 1
+    fresh = _app(tmp_path, [], clock=FixedClock(NOW + M))
+    for q in ({}, {"outcome": "strategy skip"}):
+        assert _signals_body(app, q) == _signals_body(fresh, q)
+    assert _signals_body(app)["total"] == 4
+
+
+def test_a_replaced_paper_store_rebuilds_the_signal_replay(tmp_path: Path) -> None:
+    clock = FixedClock(NOW)
+    app = _app(tmp_path, asyncio.run(stored_run(SIGNAL_INPUTS[:3])), clock=clock)
+    replay = app.data.paper.signals
+    for f in tmp_path.glob("paper.sqlite*"):
+        f.unlink()
+    # another run's store, with more events, so its seqs pass the old ones
+    other = [*SIGNAL_INPUTS[:2], *(order(10 + n, size="50", seen=T0 - H + n * M) for n in range(4))]
+    asyncio.run(_write(tmp_path / "paper.sqlite", asyncio.run(stored_run(other))))
+    clock.set(NOW + M)
+    assert app.refresh_paper()
+
+    assert app.data.paper.signals is not replay
+    assert _signals_body(app) == _signals_body(_app(tmp_path, [], clock=FixedClock(NOW + M)))
+    assert {c["outcome"]: c["n"] for c in _signals_body(app)["counts"]} == {"rule:small": 4}

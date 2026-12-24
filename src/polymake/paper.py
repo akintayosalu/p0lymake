@@ -54,6 +54,7 @@ __all__ = [
     "fee_model",
     "fetch_marks",
     "file_kill_switch",
+    "following_of",
     "format_status",
     "markets_by_token",
     "open_tokens",
@@ -75,7 +76,7 @@ def fee_model(cfg: PaperConfig) -> FeeModel:
     return base if cfg.fee_theta is None else FeeModel(cfg.fee_theta, base.places)
 
 
-def _following(f: FollowingConfig) -> Following:
+def following_of(f: FollowingConfig) -> Following:
     return Following(
         rule=PluginRef(kind="signal_rule", **f.rule.model_dump()),
         set_key=(f.set.definition_id, f.set.version),
@@ -191,7 +192,7 @@ def build(
     )
     return PaperEngine(
         settings,
-        signals=SignalEngine(_following(f) for f in cfg.followings),
+        signals=SignalEngine(following_of(f) for f in cfg.followings),
         strategy=strategy,
         risk=risk,
         oms=Oms(SimulatedVenue(quotes, clock), fees=fee_model(cfg), gated=True),

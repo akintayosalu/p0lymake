@@ -113,6 +113,14 @@
   .chart .tip { position: absolute; pointer-events: none; background: var(--panel); color: var(--ink); border: 1px solid var(--line);
                 border-radius: 6px; padding: 5px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.12); white-space: nowrap; }
   .chart .tip .d { color: var(--muted); font-size: 11px; }
+  .sigbar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: end; margin: 10px 0 4px; }
+  .sigbar label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
+  .funnel { display: grid; grid-template-columns: max-content 260px max-content; gap: 3px 10px; align-items: center; margin: 6px 0; }
+  .funnel .fbar { height: 10px; background: var(--chip); border-radius: 5px; overflow: hidden; }
+  .funnel .fbar span { display: block; height: 100%; background: var(--accent); }
+  .funnel b { font-variant-numeric: tabular-nums; }
+  .chip.copied { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+  .chip.warn { background: color-mix(in srgb, #e08a2c 22%, transparent); }
 </style>
 </head>
 <body>
@@ -605,6 +613,9 @@ async function openStrategy(name, sub) {
       if (!now || now.name !== name) return;  // the user moved on while it loaded
       state.strategy = fetched;
     }
+    if (sub === "signals") sigFor(name);
+    // fetched before the page is redrawn, so a background re-render shows no placeholder
+    const signals = sub === "signals" ? await fetchSignals(name).catch((e) => e) : undefined;
     const s = state.strategy;
     const tile = (k, v, c) => `<div class="tile"><div class="k">${k}</div><div class="v ${c || ""}">${v}</div></div>`;
     const tabs = SUBTABS.map(([k, label]) => `<a href="${hashOf(name, k)}" class="${k === sub ? "on" : ""}">${label}</a>`).join("");
@@ -626,6 +637,7 @@ async function openStrategy(name, sub) {
       <div class="subtabs">${tabs}</div>
       <div id="sbody"></div>`;
     const body = $("sbody");
+    if (sub === "signals") { await renderSignals(body, name, signals); return; }
     if (sub !== "portfolio") {
       body.innerHTML = `<div class="empty">Coming next: ${sub === "wallets" ? "the wallets this strategy follows, with their rank and copied trades" : "every smart-wallet order this strategy saw, and what happened to it"}.</div>`;
       return;
@@ -646,6 +658,95 @@ async function openStrategy(name, sub) {
     if (!now || now.name !== name) return;
     el.innerHTML = `<div class="crumbs"><a href="#strategies">Strategies</a> › ${esc(name)}</div><div class="err">${esc(e.message)}</div>`;
   }
+}
+
+// --- strategy signals: every order the paper run saw, and what this strategy made of it ------
+const sig = { name: null, outcome: "", wallet: "", from: "", to: "", orders: "set" };
+function outcomeChip(r) {
+  const o = r.outcome, copied = o === "filled" || o.startsWith("resized:");
+  const c = copied ? (r.result === "won" || r.result === "lost" ? r.result : "copied")
+    : /^(blocked|rejected|mismatch|pending)/.test(o) ? "warn" : "";
+  const flag = r.mismatch ? ` <span class="stale" title="${esc(r.mismatch)}">mismatch</span>` : "";
+  return `<span class="chip ${c}" title="${esc(r.label)}">${esc(o + (r.result ? " · " + r.result : ""))}</span>${flag}`;
+}
+const sigCols = [
+  { h: "Order time", f: (r) => when(r.at), v: (r) => r.at },
+  { h: "Wallet", f: signalCell, v: (r) => r.rank },
+  { h: "Market · outcome", f: (r) => nameCell({ ...r, name: r.title + " · " + r.market_outcome, outcome: r.market_outcome }), v: (r) => r.title },
+  { h: "Side", f: (r) => esc(r.side), v: (r) => r.side },
+  { h: "VWAP", num: true, f: (r) => px(r.vwap), v: (r) => r.vwap },
+  { h: "Notional", num: true, f: (r) => usd(r.notional), v: (r) => r.notional },
+  { h: "Seen", f: (r) => `<span title="${esc(r.seen_at)}">${when(r.seen_at)}</span>`, v: (r) => r.seen_at },
+  { h: "Lag", num: true, f: (r) => age(r.lag_s), v: (r) => r.lag_s },
+  { h: "Outcome", f: outcomeChip, v: (r) => r.outcome },
+];
+async function fetchSignals(name) {
+  const q = new URLSearchParams();
+  for (const k of ["outcome", "wallet", "from", "to"]) if (sig[k]) q.set(k, sig[k]);
+  if (sig.orders === "all") q.set("orders", "all");
+  const res = await fetch(`/api/strategy/${encodeURIComponent(name)}/signals?${q}`);
+  const body = await res.json();
+  if (!res.ok) throw new Error(body.error || res.statusText);
+  return body;
+}
+function sigFor(name) {
+  if (sig.name !== name) Object.assign(sig, { name, outcome: "", wallet: "", from: "", to: "", orders: "set" });
+}
+// ``fetched``: the view (or the Error) already fetched for these filters.
+async function renderSignals(el, name, fetched) {
+  sigFor(name);
+  let v = fetched;
+  if (v === undefined) {
+    if (!state.bg) el.innerHTML = `<div class="empty">loading…</div>`;
+    try { v = await fetchSignals(name); } catch (e) { v = e; }
+  }
+  if (v instanceof Error) { el.innerHTML = `<div class="err">${esc(v.message)}</div>`; return; }
+  const now = strategyHash(location.hash);
+  if (!now || now.name !== name || now.sub !== "signals") return;
+  const top = v.funnel.length ? v.funnel[0].n : 0;
+  const funnel = v.funnel.map((f) => `<span class="k">${esc(f.stage)}</span>
+    <span class="fbar"><span style="width:${top ? (100 * f.n / top).toFixed(1) : 0}%"></span></span><b>${f.n}</b>`).join("");
+  const counts = v.counts.map((c) => `<tr data-k="${esc(c.outcome)}" class="${sig.outcome === c.outcome ? "sel" : ""}">
+    <td>${outcomeChip({ outcome: c.outcome, label: c.label, result: null })}</td><td class="num">${c.n}</td><td class="muted">${esc(c.label)}</td></tr>`).join("");
+  const m = v.mismatches;
+  const ids = m.examples.map((x) => `<li class="mono">signal ${esc(x.signal_id)} · order ${esc(x.order_id ?? "?")}</li>`).join("");
+  const mismatch = m.derived_not_stored || m.stored_not_derived
+    ? `<div class="err" style="padding:6px 0">Replay mismatch: ${m.derived_not_stored} derived signal(s) not stored, ${m.stored_not_derived} stored signal(s) not derived
+        (${m.derived} derived, ${m.stored} stored). Rows involved carry a "mismatch" flag.<ul class="notes">${ids}</ul></div>`
+    : `<div class="note">The replay derived the same ${m.stored} signal id(s) the paper run stored for this strategy.</div>`;
+  const unknown = `<div class="${m.unknown_followings ? "err" : "note"}" style="padding:2px 0">Stored signals for unknown followings (renamed, removed or unnamed; not checked): ${m.unknown_followings}</div>`;
+  const gaps = v.gaps.length
+    ? `<div class="note">${v.gaps.length} gap(s) of over 15 min with no stored order (the paper run may have been down; orders placed then were never seen). Newest:
+        ${v.gaps.slice(0, 5).map((g) => `${when(g.from)} → ${when(g.to)} UTC (${g.minutes} min)`).map(esc).join(" · ")}</div>` : "";
+  const listed = v.counts.some((c) => c.outcome === sig.outcome) || !sig.outcome ? v.counts : [...v.counts, { outcome: sig.outcome, n: 0 }];
+  const opts = [`<option value="">all outcomes</option>`, ...listed.map((c) => `<option value="${esc(c.outcome)}" ${c.outcome === sig.outcome ? "selected" : ""}>${esc(c.outcome)} (${c.n})</option>`)];
+  el.innerHTML = `<div class="sigbar">
+      <label>Orders <select id="sgorders"><option value="set">by wallets in this strategy's set</option><option value="all" ${sig.orders === "all" ? "selected" : ""}>every polled order</option></select></label>
+      <label>Outcome <select id="sgoutcome">${opts.join("")}</select></label>
+      <label>Wallet <input id="sgwallet" placeholder="0x…" value="${esc(sig.wallet)}" size="20"></label>
+      <label>Seen from <input type="date" id="sgfrom" value="${esc(sig.from)}"></label>
+      <label>to (inclusive) <input type="date" id="sgto" value="${esc(sig.to)}"></label>
+      <button class="primary" id="sgapply">Apply</button>
+    </div>
+    <h3>Funnel</h3><div class="funnel">${funnel}</div>
+    <h3>Outcomes</h3>${counts ? `<table id="sgcounts"><tbody>${counts}</tbody></table>` : `<div class="empty">No orders in this range.</div>`}
+    ${mismatch}${unknown}${gaps}
+    <h3>Orders <span style="text-transform:none;letter-spacing:0">· showing ${v.rows.length} of ${v.matched}, newest seen first</span></h3><div id="sgrows"></div>
+    <div class="note">Rule skips are not stored: they are derived by replaying the stored smart sets, market events and orders through the
+      signal engine with this strategy's rule${v.replay_s === null ? "" : ` (${v.replay_s.toFixed(1)} s at load)`}, then joined with the stored signal,
+      order intent, risk decision and fill or rejection. Skip reasons come from this checkout's rule code, so a rule change that keeps
+      every signal / no-signal decision the same cannot show up as a mismatch. Counts cover the orders, wallet and dates picked; the outcome filter and the
+      ${v.rows.length} row cap only narrow the table. ${cadence()}.</div>`;
+  if (!state.bg) state.sorts.sig = null;
+  paperTable($("sgrows"), sigCols, v.rows, "sig", "No orders match.");
+  const apply = (outcome) => {
+    Object.assign(sig, { orders: $("sgorders").value, outcome: outcome ?? $("sgoutcome").value, wallet: $("sgwallet").value.trim(),
+                         from: $("sgfrom").value, to: $("sgto").value });
+    renderSignals(el, name);
+  };
+  $("sgapply").onclick = () => apply();
+  $("sgorders").onchange = $("sgoutcome").onchange = () => apply();
+  el.querySelectorAll("#sgcounts tr[data-k]").forEach((tr) => tr.onclick = () => apply(sig.outcome === tr.dataset.k ? "" : tr.dataset.k));
 }
 
 // Inline SVG step chart of cumulative realized P&L: one series, one y-axis, a zero line.

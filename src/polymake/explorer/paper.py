@@ -185,6 +185,15 @@ class PaperBook:
     def open_tokens(self) -> list[str]:
         return sorted({t for book in self._books.values() for t in book.positions})
 
+    def entry_result(self, entry_id: UUID) -> str | None:
+        """``open``, ``won``, ``lost`` or ``even`` for an entry that filled, else ``None``."""
+        t = self._trades.get(entry_id)
+        if t is None:
+            return None
+        if t.closed_at is None:
+            return "open"
+        return "won" if t.realized > 0 else "lost" if t.realized < 0 else "even"
+
     def realized_series(self, name: str) -> list[tuple[datetime, Decimal]]:
         """``(at, cumulative realized)`` after each close (exit fill or settlement)."""
         return list(self._series.get(name, ()))

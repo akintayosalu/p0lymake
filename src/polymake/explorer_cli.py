@@ -19,7 +19,8 @@ import json
 import logging
 import sys
 import threading
-from collections.abc import Mapping, Sequence
+import time as _time
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -33,6 +34,7 @@ from polymake.backtest.config import FollowingConfig
 from polymake.contracts.clock import Clock
 from polymake.contracts.plugins import PluginRef
 from polymake.contracts.store import StoredEvent
+from polymake.discovery.config import DiscoveryConfig
 from polymake.events.base import EventBase
 from polymake.events.book import BAND_LOOKBACK, BandEvent
 from polymake.events.feed import FeedStatus
@@ -40,7 +42,7 @@ from polymake.events.market import MarketDiscovered, MarketInfo, MarketLifecycle
 from polymake.events.order import FillLevel, OrderFilled, OrderIntent, OrderRejected
 from polymake.events.position import PositionSettled
 from polymake.events.risk import RiskDecision
-from polymake.events.signal import SmartFlowSignal
+from polymake.events.signal import SmartFlowSignal, WalletTradeSeen
 from polymake.events.wallet import (
     ClosesResolved,
     SmartWalletSet,
@@ -49,6 +51,7 @@ from polymake.events.wallet import (
 )
 from polymake.explorer.fresh import SET_MAX_AGE, STORE_MAX_AGE, Refresher, Source, stale
 from polymake.explorer.paper import Fee, Limits, Marks, PaperBook
+from polymake.explorer.signals import Followed, SignalLog
 from polymake.explorer.strategies import StrategySpec, strategy_detail, strategy_rows
 from polymake.explorer.views import (
     Catalog,
@@ -59,17 +62,27 @@ from polymake.explorer.views import (
     set_json,
     stored_sets,
 )
-from polymake.paper import MARK_MAX_AGE, fee_model, markets_by_token, sibling, stored_marks
+from polymake.paper import (
+    MARK_MAX_AGE,
+    fee_model,
+    following_of,
+    markets_by_token,
+    sibling,
+    stored_marks,
+)
 from polymake.paper_config import PaperConfig
 from polymake.paper_config import load_config as load_paper_config
+from polymake.signals.engine import Disposition, Following, SignalEngine
 from polymake.signals.rules import describe as describe_rule
+from polymake.signals.rules import skip_reasons
 from polymake.store.sqlite import SqliteEventStore
+from polymake.strategy.engine import DEFAULT_PORTFOLIO
 from polymake.wallets.config import WalletsConfig
 from polymake.wallets.history import History, fold
 from polymake.wallets.scorers import describe as describe_scorer
 from polymake.wallets_cli import load_config as load_wallets_config
 
-__all__ = ["App", "BadRequest", "main", "strategy_spec"]
+__all__ = ["App", "BadRequest", "SignalReplay", "main", "strategy_spec"]
 
 _log = logging.getLogger(__name__)
 _DAY = timedelta(days=1)
@@ -91,6 +104,9 @@ _PAPER_TYPES: tuple[type[EventBase], ...] = (
     PositionSettled,
     FeedStatus,
     SmartWalletSet,
+    # the Signals tab's replay inputs (with the smart sets and market discoveries)
+    WalletTradeSeen,
+    MarketLifecycleChanged,
 )
 
 
@@ -115,6 +131,11 @@ class _Paper:
     version: int = 0
     """Goes up when what the page shows changes (not with the marks' ages alone)."""
     view: tuple[object, ...] = ()
+    signals: SignalReplay | None = None
+    signals_missing: str | None = None
+    replay_s: float | None = None
+    added: tuple[EventBase, ...] = ()
+    """The events an incremental read folded, for ``refresh_paper`` to give ``signals``."""
 
 
 _NO_PAPER = _Paper(None, "no paper config (--paper-config)", None, False)
@@ -330,9 +351,14 @@ async def _read_paper(cfg: PaperConfig, clock: Clock, prev: _Paper | None = None
             }
             default = Limits(cfg.portfolio.bankroll, cfg.portfolio.max_open)
             book = PaperBook(events, limits, default, _sell_fee(cfg))
+            signals, signals_missing, replay_s = await _replay_signals(cfg, events)
+            added: tuple[EventBase, ...] = ()
         else:
             book = base.book[0].copy()
             book.extend(events)
+            # the shared replay takes ``added`` in ``refresh_paper``, under its lock
+            signals, signals_missing, replay_s = base.signals, base.signals_missing, base.replay_s
+            added = tuple(events)
         feed = (*base.feed, *(e for e in events if isinstance(e, FeedStatus)))
         markets = {**base.markets, **markets_by_token(events)}
         marks = await _marks(store, book.open_tokens(), markets, feed, now)
@@ -356,7 +382,78 @@ async def _read_paper(cfg: PaperConfig, clock: Clock, prev: _Paper | None = None
         newest_at=newest_at,
         version=version if prev is not None and prev.view == view else version + 1,
         view=view,
+        signals=signals,
+        signals_missing=signals_missing,
+        replay_s=replay_s,
+        added=added,
     )
+
+
+def _advance_signals(prev: _Paper, paper: _Paper) -> _Paper:
+    """``paper`` with an incremental read's events applied to the replay it shares with
+    ``prev``; hold the app's signals lock (the replay is not thread-safe)."""
+    if paper.signals is None or paper.signals is not prev.signals or not paper.added:
+        return replace(paper, added=())
+    try:
+        asyncio.run(paper.signals.apply(paper.added))
+    except Exception as e:
+        _log.exception("signal replay failed")
+        missing = f"signal replay failed: {e}"
+        return replace(paper, signals=None, signals_missing=missing, added=())
+    return replace(paper, added=())
+
+
+def _not_followed(d: DiscoveryConfig) -> str:
+    types = " or ".join(sorted(d.market_types))
+    leagues = ", ".join(lg.code for lg in d.leagues)
+    return (
+        "not a market the paper run follows (it only discovers "
+        f"{types} markets in its leagues: {leagues})"
+    )
+
+
+class SignalReplay:
+    """Stored paper events through a fresh ``SignalEngine`` into the Signals tab's log.
+
+    ``apply`` takes events in write order and may be called again with only newer ones.
+    """
+
+    def __init__(
+        self, followings: Sequence[Following], discovery: DiscoveryConfig | None = None
+    ) -> None:
+        self.log = SignalLog(
+            [Followed(f.name or "", f.max_rank, skip_reasons(f.rule)) for f in followings],
+            default_portfolio=DEFAULT_PORTFOLIO,
+            not_followed=_not_followed(discovery or DiscoveryConfig()),
+        )
+        self._engine = SignalEngine(followings, observer=self._observe)
+
+    def _observe(self, d: Disposition) -> None:
+        name = d.following.name or ""
+        self.log.observe(name, d.order_id, d.disposition, d.signal_id, d.rank)
+
+    async def apply(self, events: Iterable[EventBase]) -> None:
+        accepts = self._engine.accepts
+        for e in events:
+            if isinstance(e, accepts):
+                await self._engine.handle(e)
+            self.log.apply((e,))
+
+
+async def _replay_signals(
+    cfg: PaperConfig, events: Sequence[EventBase]
+) -> tuple[SignalReplay | None, str | None, float | None]:
+    """The stored orders replayed through the config's followings; on failure, why not."""
+    began = _time.perf_counter()
+    try:
+        replay = SignalReplay([following_of(f) for f in cfg.followings], cfg.discovery)
+        await replay.apply(events)
+    except Exception as e:
+        _log.exception("signal replay failed")
+        return None, f"signal replay failed: {e}", None
+    took = _time.perf_counter() - began
+    _log.info("replayed %d stored orders for the Signals tab in %.1f s", replay.log.orders, took)
+    return replay, None, took
 
 
 def _load_paper(cfg: PaperConfig | None, clock: Clock) -> _Paper:
@@ -396,6 +493,8 @@ class App:
         self._data: _Loaded | None = None
         self._lock = threading.Lock()
         """Held by whatever builds a new state (load, refreshes); requests never take it."""
+        self._signals_lock = threading.Lock()
+        """Held across a signal replay's ``apply`` and the swap, and by Signals requests."""
         self._failed: dict[str, datetime] = {}
         """When each refresh job last failed, until it next succeeds."""
 
@@ -454,7 +553,9 @@ class App:
             except Exception:
                 self._failure("paper refresh")
                 return False
-            self._data = replace(data, paper=paper, refreshed_at=self._clock.now())
+            with self._signals_lock:
+                paper = _advance_signals(data.paper, paper)
+                self._data = replace(data, paper=paper, refreshed_at=self._clock.now())
             self._failed.pop("paper refresh", None)
         return True
 
@@ -632,10 +733,37 @@ class App:
             raise BadRequest(f"unknown strategy {name!r}")
         return detail
 
+    def _signals(self, name: str, q: Mapping[str, str]) -> object:
+        with self._signals_lock:  # a refresh may be applying new events to the replay
+            return self._signals_view(name, q)
+
+    def _signals_view(self, name: str, q: Mapping[str, str]) -> object:
+        paper = self.data.paper
+        if paper.book is None:
+            raise BadRequest(paper.missing or "no paper store")
+        if paper.signals is None:
+            raise BadRequest(paper.signals_missing or "no signal replay")
+        view = paper.signals.log.view(
+            name,
+            result=paper.book[0].entry_result,
+            outcome=q.get("outcome", ""),
+            wallet=q.get("wallet", ""),
+            start=_instant(q.get("from"), end=False),
+            end=_instant(q.get("to"), end=True),
+            limit=_int(q.get("limit"), 500),
+            everyone=q.get("orders") == "all",
+        )
+        if view is None:
+            raise BadRequest(f"unknown strategy {name!r}")
+        return {**view, "loaded_at": self.data.loaded_at.isoformat(), "replay_s": paper.replay_s}
+
     def handle(self, path: str, q: Mapping[str, str]) -> object:
         """The JSON body for a GET on ``path``; ``KeyError`` for an unknown route."""
         if path == "/api/health":
             return self._health()
+        name, sub, tail = path.removeprefix("/api/strategy/").rpartition("/")
+        if path.startswith("/api/strategy/") and sub and tail == "signals":
+            return self._signals(unquote(name), q)
         if path == "/api/strategies":
             return self._strategy(None)
         if path.startswith("/api/strategy/"):
@@ -703,6 +831,19 @@ def _date(text: str | None, default: date) -> date:
         return date.fromisoformat(text)
     except ValueError as e:
         raise BadRequest(f"bad date {text!r}") from e
+
+
+def _instant(text: str | None, *, end: bool) -> datetime | None:
+    """A date (its midnight UTC, the next one for an ``end``) or an ISO time (UTC if naive)."""
+    if not text:
+        return None
+    try:
+        if len(text) == 10:
+            return _midnight(date.fromisoformat(text)) + (_DAY if end else timedelta(0))
+        at = datetime.fromisoformat(text)
+    except ValueError as e:
+        raise BadRequest(f"bad time {text!r}") from e
+    return at if at.tzinfo is not None else at.replace(tzinfo=UTC)
 
 
 def _int(text: str | None, default: int) -> int:
