@@ -717,7 +717,12 @@ async function openStrategy(name, sub) {
 }
 
 // --- strategy signals: every order the paper run saw, and what this strategy made of it ------
-const sig = { name: null, outcome: "", wallet: "", from: "", to: "", orders: "set" };
+// Default range: the last 7 days (UTC), today included.
+const lastWeek = () => {
+  const day = (d) => new Date(Date.now() - d * 864e5).toISOString().slice(0, 10);
+  return { from: day(6), to: day(0) };
+};
+const sig = { name: null, outcome: "", wallet: "", ...lastWeek(), orders: "set" };
 function outcomeChip(r) {
   const o = r.outcome, copied = o === "filled" || o.startsWith("resized:");
   const c = copied ? (r.result === "won" || r.result === "lost" ? r.result : "copied")
@@ -747,7 +752,7 @@ async function fetchSignals(name) {
   return body;
 }
 function sigFor(name) {
-  if (sig.name !== name) Object.assign(sig, { name, outcome: "", wallet: "", from: "", to: "", orders: "set" });
+  if (sig.name !== name) Object.assign(sig, { name, outcome: "", wallet: "", ...lastWeek(), orders: "set" });
 }
 // ``fetched``: the view (or the Error) already fetched for these filters.
 async function renderSignals(el, name, fetched) {
@@ -781,7 +786,7 @@ async function renderSignals(el, name, fetched) {
       <label ${isPublic() ? "hidden" : ""}>Orders <select id="sgorders"><option value="set">by wallets in this strategy's set</option><option value="all" ${sig.orders === "all" ? "selected" : ""}>every polled order</option></select></label>
       <label>Outcome <select id="sgoutcome">${opts.join("")}</select></label>
       <label>Wallet <input id="sgwallet" placeholder="0x…" value="${esc(sig.wallet)}" size="20"></label>
-      <label>Seen from <input type="date" id="sgfrom" value="${esc(sig.from)}"></label>
+      <label title="Default: the last 7 days (UTC), today included. Clear both dates and Apply for all time.">Seen from <input type="date" id="sgfrom" value="${esc(sig.from)}"></label>
       <label>to (inclusive) <input type="date" id="sgto" value="${esc(sig.to)}"></label>
       <label title="Our leagues: ${esc(v.leagues.join(", "))}. An order whose league can't be told from its market counts as another market.">Markets · counts include all markets <select id="sgmarkets"><option value="ours">our leagues</option><option value="all" ${sig.markets === "all" ? "selected" : ""}>all markets</option></select></label>
       <button class="primary" id="sgapply">Apply</button>
