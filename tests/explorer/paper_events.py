@@ -371,3 +371,45 @@ def chain(
         return [intent, decision, rejection]
     fill = filled(intent.event_id, str(approved), "0.40", "0", Side.BUY, sig.ts, p.token_id)
     return [intent, decision, fill]
+
+
+def rejected(token: str, n: int, at: datetime, portfolio: str = "f1") -> list[EventBase]:
+    """A signal and entry intent the venue rejected (no fill)."""
+    sig, intent, _ = entry(token=token, n=n, at=at, portfolio=portfolio)
+    return [
+        sig,
+        intent,
+        OrderRejected(
+            ts=at,
+            source=Component.EXECUTION,
+            payload=OrderRejectedPayload(
+                intent_id=intent.event_id, venue="simulated", token_id=token, reason="no_book"
+            ),
+        ),
+    ]
+
+
+def seen(wallet: str, at: datetime, token: str = "tokA") -> WalletTradeSeen:
+    trade = WalletTrade(
+        token_id=token,
+        condition_id="0xcond1",
+        outcome_index=0,
+        side=Side.BUY,
+        price=D("0.40"),
+        size=D(100),
+        at=at,
+        event_slug="epl-ars-che",
+        tx_hash=f"0x{at.timestamp():.0f}",
+    )
+    payload = WalletTradeSeenPayload(wallet=wallet, fills=(trade,), seen_at=at)
+    return WalletTradeSeen(ts=at, source=Component.WALLETS, payload=payload)
+
+
+def set_with(wallet: str, rank: int, version: str = "1") -> SmartWalletSet:
+    """``smart_set(30)`` with ``wallet`` at ``rank``."""
+    s = smart_set(30, version=version)
+    wallets = list(s.payload.wallets)
+    score = wallets[rank - 1].score
+    wallets[rank - 1] = WalletScore(wallet=wallet, score=score, n_markets=40, capped=False)
+    payload = s.payload.model_copy(update={"wallets": tuple(wallets)})
+    return SmartWalletSet(ts=s.ts, source=s.source, payload=payload)

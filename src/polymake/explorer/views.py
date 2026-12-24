@@ -5,15 +5,18 @@ these as JSON. A bet is one wallet's fills on one token from its first buy on; i
 the trade window holding that buy. A result is the recording's, else one verdict per market
 from every wallet's latest stored positions: ``current_price`` exactly 1 is a vote for won and
 exactly 0 for lost, from any run (a CLOSED row may hold a frozen pre-result price, so any
-conflict, or any 0.5, leaves the market pending; "half" comes only from the recording).
-Smart sets are the stored ``wallet.smart_set`` events, never rescored here. Plans:
-docs/plans/explorer.md, docs/plans/strategies-explorer.md (Wallets tab revisions).
+conflict, or any 0.5, leaves the market pending; "half" comes only from the recording), else
+Gamma's when it has the market closed, resolved and priced exactly 1/0 (Gamma is consulted
+only through the injected lookup of the live price cache). Names: the recording's, else the
+stored position's title and outcome, else Gamma's, else the slug's. Smart sets are the stored
+``wallet.smart_set`` events, never rescored here. Plans: docs/plans/explorer.md,
+docs/plans/strategies-explorer.md (Wallets tab revisions, steps W1 and W2).
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
@@ -24,6 +27,7 @@ from polymake.events.market import MarketDiscovered, MarketIndex
 from polymake.events.primitives import Side
 from polymake.events.wallet import SmartWalletSet, WalletPosition, WalletTrade
 from polymake.explorer.names import market_title, side_name
+from polymake.explorer.prices import GammaMarket, Price, final_winner, price_json
 
 __all__ = [
     "Bet",
@@ -38,6 +42,7 @@ __all__ = [
     "set_json",
     "stored_sets",
     "verdicts",
+    "with_gamma",
 ]
 
 Json = dict[str, object]
@@ -45,7 +50,9 @@ Positions = Mapping[str, Mapping[str, Sequence[WalletPosition]]]
 """wallet -> token_id -> every stored version, oldest first."""
 
 _HALF = Decimal("0.5")
-ResultSource = Literal["recording", "polymarket"]
+ResultSource = Literal["recording", "polymarket", "gamma"]
+Quote = Callable[[str], Price]
+"""The current display price of a token."""
 
 
 @dataclass(frozen=True)
@@ -98,6 +105,9 @@ class MarketCard:
     """Tokens known lost while the winner is unknown (positions only)."""
     slug: str = ""
     """The raw Polymarket slug (the market's, else its event's) behind an unrecorded card."""
+    fixed: frozenset[str] = frozenset()
+    """``"title"`` and the token ids whose names came from a stored position (Gamma keeps
+    them)."""
 
     def payout(self, token_id: str) -> Decimal | None:
         if self.winner is None:
@@ -114,6 +124,27 @@ def _prefix(event_slug: str) -> str:
     return event_slug.split("-", 1)[0]
 
 
+def with_gamma(card: MarketCard, m: GammaMarket | None) -> MarketCard:
+    """The card with Gamma's names (unrecorded markets, where no stored name) and, while it
+    has no result, Gamma's winner; a winner the positions call lost is ignored."""
+    if m is None or m.condition_id != card.condition_id:
+        return card
+    if not card.recorded:
+        names = dict(card.outcomes)
+        if m.outcomes is not None and len(m.outcomes) == len(m.token_ids):
+            names |= {t: n for t, n in zip(m.token_ids, m.outcomes, strict=True) if n}
+        stored = {t: n for t, n in card.outcomes if t in card.fixed}
+        order = [*m.token_ids, *(t for t, _ in card.outcomes if t not in m.token_ids)]
+        title = card.title if "title" in card.fixed or not m.question else m.question
+        outcomes = tuple((t, stored.get(t) or names.get(t, "?")) for t in order)
+        card = replace(card, title=title, outcomes=outcomes)
+    won = final_winner(m)
+    if card.winner is None and won is not None and won not in card.lost:
+        lost = frozenset(t for t in m.token_ids if t != won)
+        card = replace(card, winner=won, lost=lost, source="gamma")
+    return card
+
+
 class Catalog:
     """Every market seen in the recording or in any wallet's trades and positions."""
 
@@ -122,7 +153,9 @@ class Catalog:
         market_events: Iterable[EventBase],
         trades: Mapping[str, Sequence[WalletTrade]],
         positions: Positions,
+        gamma: Callable[[str], GammaMarket | None] | None = None,
     ) -> None:
+        self._gamma = gamma
         index = MarketIndex()
         found: dict[str, MarketDiscovered] = {}
         for e in market_events:
@@ -149,11 +182,17 @@ class Catalog:
         # (market slug, or None when only trades name it, which carry the event slug only)
         slugs: dict[str, tuple[str | None, str]] = {}
         tokens: dict[str, dict[int, str]] = defaultdict(dict)
+        titles: dict[str, str] = {}
+        sides: dict[str, str] = {}
         for by_token in positions.values():
             for versions in by_token.values():
                 p = versions[-1]
                 slugs.setdefault(p.condition_id, (p.slug, p.event_slug))
                 tokens[p.condition_id][p.outcome_index] = p.token_id
+                if p.title:
+                    titles.setdefault(p.condition_id, p.title)
+                if p.outcome:
+                    sides.setdefault(p.token_id, p.outcome)
         for ts in trades.values():
             for t in ts:
                 slugs.setdefault(t.condition_id, (None, t.event_slug))
@@ -161,17 +200,22 @@ class Catalog:
         for cid, (slug, event_slug) in slugs.items():
             if cid in self._cards:
                 continue
+            fixed = {tok for tok in tokens[cid].values() if tok in sides}
             self._cards[cid] = MarketCard(
                 condition_id=cid,
-                title=market_title(slug, event_slug),
+                title=market_title(slug, event_slug, titles.get(cid)),
                 event_slug=event_slug,
                 league=_prefix(event_slug),
                 market_type=None,
                 kickoff_at=None,
-                outcomes=tuple((tok, side_name(slug, i)) for i, tok in sorted(tokens[cid].items())),
+                outcomes=tuple(
+                    (tok, side_name(slug, i, sides.get(tok)))
+                    for i, tok in sorted(tokens[cid].items())
+                ),
                 winner=None,
                 recorded=False,
                 slug=slug or event_slug,
+                fixed=frozenset(fixed | ({"title"} if cid in titles else set())),
             )
         for cid, v in verdicts(positions).items():
             card = self._cards.get(cid)
@@ -179,7 +223,10 @@ class Catalog:
                 self._cards[cid] = replace(card, winner=v.winner, lost=v.lost, source="polymarket")
 
     def card(self, condition_id: str) -> MarketCard | None:
-        return self._cards.get(condition_id)
+        card = self._cards.get(condition_id)
+        if card is None or self._gamma is None:
+            return card
+        return with_gamma(card, self._gamma(condition_id))
 
     def leagues(self) -> list[str]:
         return sorted({c.league for c in self._cards.values() if c.league})
@@ -350,8 +397,18 @@ class Explorer:
         ats = [t.at for ts in self._trades.values() for t in ts]
         return (min(ats), max(ats)) if ats else None
 
-    def _bets(self, wallet: str, start: datetime, end: datetime) -> list[Bet]:
+    def bets(self, wallet: str, start: datetime, end: datetime) -> list[Bet]:
         return bets_of(wallet, self._trades.get(wallet, ()), start, end)
+
+    def market_bets(
+        self, picked: Sequence[Picked], start: datetime, end: datetime
+    ) -> dict[str, list[tuple[Picked, Bet]]]:
+        """The picked wallets' bets in the window, by market."""
+        by_market: dict[str, list[tuple[Picked, Bet]]] = defaultdict(list)
+        for p in picked:
+            for b in self.bets(p.wallet, start, end):
+                by_market[b.condition_id].append((p, b))
+        return by_market
 
     def _card(self, bet: Bet) -> MarketCard:
         card = self.catalog.card(bet.condition_id)
@@ -359,7 +416,8 @@ class Explorer:
             raise KeyError(bet.condition_id)
         return card
 
-    def bet_json(self, bet: Bet, *, fills: bool) -> Json:
+    def bet_json(self, bet: Bet, *, fills: bool, quote: Quote | None = None) -> Json:
+        """``quote``: add the token's current price while the result is unknown."""
         card = self._card(bet)
         versions = self._positions.get(bet.wallet, {}).get(bet.token_id, ())
         pos = versions[-1] if versions else None
@@ -393,6 +451,8 @@ class Explorer:
             "pm_pnl": None if pos is None else _money(pos.total_pnl),
             "pm_status": None if pos is None else pos.run,
         }
+        if quote is not None:
+            out["price"] = None if payout is not None else price_json(quote(bet.token_id))
         if fills:
             out["fills"] = [
                 {
@@ -427,7 +487,7 @@ class Explorer:
     def wallet_rows(self, picked: Sequence[Picked], start: datetime, end: datetime) -> list[Json]:
         out: list[Json] = []
         for p in picked:
-            rows = [self.bet_json(b, fills=False) for b in self._bets(p.wallet, start, end)]
+            rows = [self.bet_json(b, fills=False) for b in self.bets(p.wallet, start, end)]
             recorded = sum((Decimal(str(r["cost"])) for r in rows if r["recorded"]), Decimal(0))
             tally = self._tally(rows)
             out.append(
@@ -444,23 +504,16 @@ class Explorer:
             )
         return out
 
-    def wallet_detail(self, wallet: str, start: datetime, end: datetime) -> Json:
-        rows = [self.bet_json(b, fills=True) for b in self._bets(wallet, start, end)]
+    def wallet_detail(
+        self, wallet: str, start: datetime, end: datetime, quote: Quote | None = None
+    ) -> Json:
+        rows = [self.bet_json(b, fills=True, quote=quote) for b in self.bets(wallet, start, end)]
         return {
             "wallet": wallet,
             "capped": wallet in self._capped,
             "summary": self._tally(rows),
             "bets": rows,
         }
-
-    def _market_bets(
-        self, picked: Sequence[Picked], start: datetime, end: datetime
-    ) -> dict[str, list[tuple[Picked, Bet]]]:
-        by_market: dict[str, list[tuple[Picked, Bet]]] = defaultdict(list)
-        for p in picked:
-            for b in self._bets(p.wallet, start, end):
-                by_market[b.condition_id].append((p, b))
-        return by_market
 
     def market_rows(
         self,
@@ -474,7 +527,7 @@ class Explorer:
     ) -> list[Json]:
         q = query.strip().lower()
         out: list[Json] = []
-        for cid, pairs in self._market_bets(picked, start, end).items():
+        for cid, pairs in self.market_bets(picked, start, end).items():
             card = self.catalog.card(cid)
             if card is None or (recorded_only and not card.recorded):
                 continue
@@ -513,15 +566,20 @@ class Explorer:
         return out
 
     def market_detail(
-        self, condition_id: str, picked: Sequence[Picked], start: datetime, end: datetime
+        self,
+        condition_id: str,
+        picked: Sequence[Picked],
+        start: datetime,
+        end: datetime,
+        quote: Quote | None = None,
     ) -> Json | None:
         card = self.catalog.card(condition_id)
         if card is None:
             return None
-        pairs = self._market_bets(picked, start, end).get(condition_id, [])
+        pairs = self.market_bets(picked, start, end).get(condition_id, [])
         bets: list[Json] = []
         for p, b in sorted(pairs, key=lambda pb: -pb[1].cost):
-            bets.append({"rank": p.rank, **self.bet_json(b, fills=True)})
+            bets.append({"rank": p.rank, **self.bet_json(b, fills=True, quote=quote)})
         return {
             "condition_id": condition_id,
             "title": card.title,
@@ -532,7 +590,13 @@ class Explorer:
             "recorded": card.recorded,
             "kickoff_at": _iso(card.kickoff_at),
             "outcomes": [
-                {"token_id": t, "name": n, "won": card.payout(t) == 1} for t, n in card.outcomes
+                {
+                    "token_id": t,
+                    "name": n,
+                    "won": card.payout(t) == 1,
+                    "price": None if quote is None else price_json(quote(t)),
+                }
+                for t, n in card.outcomes
             ],
             "winner": card.winner,
             "result": _market_result(card),

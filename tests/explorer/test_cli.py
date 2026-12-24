@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from collections.abc import Sequence
+from concurrent.futures import Future
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -13,6 +15,7 @@ from uuid import UUID
 
 import pytest
 
+from polymake import explorer_cli
 from polymake.contracts.plugins import PluginRef
 from polymake.events.base import EventBase
 from polymake.events.book import BAND_LOOKBACK, BandEvent
@@ -27,7 +30,14 @@ from polymake.events.wallet import (
     WalletTradesFetched,
     WalletTradesPayload,
 )
-from polymake.explorer_cli import App, BadRequest
+from polymake.explorer.prices import CLOB_URL, GAMMA_URL, HttpReply
+from polymake.explorer_cli import (
+    App,
+    BadRequest,
+    LivePrices,
+    _parser,  # pyright: ignore[reportPrivateUsage]
+    build_live,
+)
 from polymake.paper import StoredMarks, stored_marks
 from polymake.paper_config import PaperConfig
 from polymake.store.sqlite import SqliteEventStore
@@ -48,6 +58,9 @@ from tests.explorer.paper_events import (
     market,
     moneyline,
     order,
+    rejected,
+    seen,
+    set_with,
     settled,
     smart_set,
     stored_run,
@@ -55,6 +68,7 @@ from tests.explorer.paper_events import (
 
 H = timedelta(hours=1)
 M = timedelta(minutes=1)
+S = timedelta(seconds=1)
 NOW = T0 + 30 * M
 
 
@@ -680,3 +694,325 @@ def test_a_replaced_paper_store_rebuilds_the_signal_replay(tmp_path: Path) -> No
     assert app.data.paper.signals is not replay
     assert _signals_body(app) == _signals_body(_app(tmp_path, [], clock=FixedClock(NOW + M)))
     assert {c["outcome"]: c["n"] for c in _signals_body(app)["counts"]} == {"rule:small": 4}
+
+
+# --- wallets and markets in strategy context (W2) -------------------------------------------
+
+STRATEGY_PAPER: list[EventBase] = [
+    market(),
+    set_with(W1, 3, "1"),
+    smart_set(30, version="2"),
+    seen(W1, NOW - 50 * M),
+    *entry(at=NOW - 50 * M),
+    settled("100", "1", NOW - 10 * M),  # f1 copied W1's tokA buy and won 58.33
+    *rejected("tokB", 1, NOW - 40 * M),  # signalled, not filled
+    *entry(token="tokB", n=2, at=NOW - 45 * M, portfolio="follow2-pnl1-all"),
+]
+
+
+def _context_app(
+    tmp: Path,
+    wallet_events: Sequence[EventBase] = (trades_of(W1), trades_of(W2)),
+    live: LivePrices | None = None,
+) -> App:
+    asyncio.run(_write(tmp / "wallets.sqlite", wallet_events))
+    asyncio.run(_write(tmp / "paper.sqlite", STRATEGY_PAPER))
+    paper = PaperConfig.model_validate(
+        {
+            "wallets_config": str(tmp / "wallets.toml"),
+            "store_path": str(tmp / "paper.sqlite"),
+            "followings": FOLLOWINGS,
+            "portfolio": {"bankroll": 5000, "max_open": 10},
+        }
+    )
+    cfg = WalletsConfig(store_path=tmp / "wallets.sqlite", scorers=(PNL1, PNL2))
+    app = App(cfg, FixedClock(NOW), paper, live=live)
+    app.load()
+    return app
+
+
+def test_strategy_wallets_route(tmp_path: Path) -> None:
+    app = _context_app(tmp_path)
+    body = cast(dict[str, Any], app.handle("/api/strategy/f1/wallets", {}))
+    rows = {r["wallet"]: r for r in body["wallets"]}
+    assert len(rows) == 30
+    w = rows[W1]
+    keys = ("rank", "score_unit", "bets", "orders_seen", "signals", "copied", "copied_pnl")
+    assert {k: w[k] for k in keys} == {
+        "rank": 3,
+        "score_unit": "roi",
+        "bets": 1,
+        "orders_seen": 1,
+        "signals": 2,
+        "copied": 1,
+        "copied_pnl": 58.33,
+    }
+    assert w["last_seen"] == (NOW - 50 * M).isoformat()
+    top20 = cast(dict[str, Any], app.handle("/api/strategy/follow1-pnl2-top20/wallets", {}))
+    assert (len(top20["wallets"]), top20["wallets"][0]["score_unit"]) == (20, "usd")
+    with pytest.raises(BadRequest, match="unknown strategy"):
+        app.handle("/api/strategy/nope/wallets", {})
+
+
+def test_wallet_route_in_strategy_context(tmp_path: Path) -> None:
+    app = _context_app(tmp_path)
+    w = cast(dict[str, Any], app.handle("/api/wallet", {"wallet": W1, "strategy": "f1"}))
+    context = w["context"]
+    assert (context["name"], context["rank"], context["included"]) == ("f1", 3, True)
+    assert [(s["name"], s["rank"], s["included"]) for s in w["strategies"]] == [
+        ("f1", 3, True),
+        ("follow1-pnl2-top20", None, False),
+        ("follow2-pnl1-all", 3, True),
+    ]
+    (bet,) = w["bets"]
+    assert bet["copied_by"] == [{"strategy": "f1", "result": "won", "pnl": 58.33}]
+    # no live prices and no book: the open bet has a price entry, unknown
+    assert (bet["price"]["state"], bet["price"]["source"]) == ("unknown", None)
+    plain = cast(dict[str, Any], app.handle("/api/wallet", {"wallet": W2}))
+    assert (plain["context"], plain["bets"][0]["copied_by"]) == (None, [])
+    for q in ({"wallet": W2, "strategy": "f1"}, {"wallet": W1, "strategy": "nope"}):
+        with pytest.raises(BadRequest):
+            app.handle("/api/wallet", q)
+
+
+def test_market_route_lists_every_strategys_paper_trades(tmp_path: Path) -> None:
+    app = _context_app(tmp_path)
+    m = cast(dict[str, Any], app.handle("/api/market", {"cid": "0xcond1", "strategy": "f1"}))
+    held = {x["portfolio"]: x for x in m["paper"]}
+    assert [t["closed_by"] for t in held["f1"]["trades"]] == [["settled won"]]
+    (pos,) = held["follow2-pnl1-all"]["positions"]
+    assert (pos["outcome"], pos["price"]["source"]) == ("Chelsea", "paper")
+    assert [b["wallet"] for b in m["bets"]] == [W1]  # W2 is not followed by f1
+    assert all("price" in o for o in m["outcomes"])
+    everyone = cast(dict[str, Any], app.handle("/api/market", {"cid": "0xcond1", "scope": "all"}))
+    assert {b["wallet"] for b in everyone["bets"]} == {W1, W2}
+
+
+# --- live prices --------------------------------------------------------------------------
+
+C9 = "0x" + "c9" * 32
+LAKERS = {
+    "conditionId": C9,
+    "question": "Lakers vs. Celtics",
+    "outcomes": '["Lakers", "Celtics"]',
+    "clobTokenIds": '["t0", "t1"]',
+    "outcomePrices": '["0.6", "0.4"]',
+    "closed": False,
+    "resolutionStatus": "active",
+}
+
+
+class FakePriceHttp:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    async def get(self, url: str, params: Sequence[tuple[str, str]]) -> HttpReply:
+        self.calls.append(("GET", url))
+        assert url == f"{GAMMA_URL}/markets"
+        return HttpReply(200, json.dumps([LAKERS]))
+
+    async def post(self, url: str, body: object) -> HttpReply:
+        self.calls.append(("POST", url))
+        assert url == f"{CLOB_URL}/midpoints"
+        return HttpReply(200, '{"t0": "0.62", "t1": "0.38"}')
+
+
+def lakers_trade() -> WalletTradesFetched:
+    trade = WalletTrade(
+        token_id="t0",
+        condition_id=C9,
+        outcome_index=0,
+        side=Side.BUY,
+        price=Decimal("0.55"),
+        size=Decimal(100),
+        at=NOW - H,
+        event_slug="nba-lal-bos-2026-12-01",
+        tx_hash="0xc9",
+    )
+    payload = WalletTradesPayload(wallet=W1, since=None, capped=False, trades=(trade,))
+    return WalletTradesFetched(ts=NOW, source=Component.WALLETS, payload=payload)
+
+
+def test_live_prices_name_and_price_an_unrecorded_market(tmp_path: Path) -> None:
+    http = FakePriceHttp()
+    live = LivePrices(http, FixedClock(NOW))
+    live.start()
+    try:
+        app = _context_app(tmp_path, [lakers_trade()], live)
+        m = cast(dict[str, Any], app.handle("/api/market", {"cid": C9}))
+        w = cast(dict[str, Any], app.handle("/api/wallet", {"wallet": W1}))
+    finally:
+        live.stop()
+    assert m["title"] == "Lakers vs. Celtics"
+    got = [(o["name"], o["price"]["value"], o["price"]["source"]) for o in m["outcomes"]]
+    assert got == [("Lakers", 0.62, "clob"), ("Celtics", 0.38, "clob")]
+    (bet,) = w["bets"]
+    assert (bet["title"], bet["outcome"]) == ("Lakers vs. Celtics", "Lakers")
+    assert (bet["price"]["value"], bet["price"]["basis"]) == (0.62, "mid")
+    assert set(http.calls) == {("GET", f"{GAMMA_URL}/markets"), ("POST", f"{CLOB_URL}/midpoints")}
+
+
+def test_no_live_prices_builds_no_client_and_uses_slug_names(tmp_path: Path) -> None:
+    assert _parser().parse_args(["--config", "x", "--no-live-prices"]).live_prices is False
+    assert _parser().parse_args(["--config", "x"]).live_prices is True
+    assert build_live(False, FixedClock(NOW)) is None
+    app = _context_app(tmp_path, [lakers_trade()])
+    m = cast(dict[str, Any], app.handle("/api/market", {"cid": C9}))
+    assert m["title"] == "NBA · LAL vs BOS · 1 Dec"
+    assert [o["price"]["state"] for o in m["outcomes"]] == ["unknown"]
+
+
+# --- recorder books as a price source -------------------------------------------------------
+
+
+def trade_on(token: str, index: int) -> WalletTradesFetched:
+    trade = WalletTrade(
+        token_id=token,
+        condition_id="0xcond1",
+        outcome_index=index,
+        side=Side.BUY,
+        price=Decimal("0.40"),
+        size=Decimal(100),
+        at=NOW - H,
+        event_slug="epl-ars-che",
+        tx_hash="0x" + token,
+    )
+    payload = WalletTradesPayload(wallet=W1, since=None, capped=False, trades=(trade,))
+    return WalletTradesFetched(ts=NOW, source=Component.WALLETS, payload=payload)
+
+
+def _books_app(tmp: Path, books: Sequence[EventBase]) -> App:
+    """W1 bet on both outcomes of the recorded 0xcond1 (no result yet); no paper store."""
+    asyncio.run(_write(tmp / "wallets.sqlite", [trade_on("tokA", 0), trade_on("tokB", 1)]))
+    asyncio.run(_write(tmp / "rec.sqlite", [market(), *books]))
+    cfg = WalletsConfig(store_path=tmp / "wallets.sqlite", recording_store_path=tmp / "rec.sqlite")
+    app = App(cfg, FixedClock(NOW))
+    app.load()
+    return app
+
+
+def _prices(app: App) -> dict[str, tuple[Any, Any]]:
+    bets = cast(dict[str, Any], app.handle("/api/wallet", {"wallet": W1}))["bets"]
+    return {b["token_id"]: (b["price"]["source"], b["price"]["value"]) for b in bets}
+
+
+A_BOOK = make_band_snapshot(ts=NOW - 5 * M)  # best bid 0.50, best ask 0.52
+B_BOOK = make_band_snapshot(
+    ts=NOW - 5 * M, token_id="tokB", bids=(("0.3", "10"),), asks=(("0.35", "10"),)
+)
+NONE = (None, None)
+
+
+@pytest.mark.parametrize(
+    ("books", "cap", "expected"),
+    [
+        ([A_BOOK, B_BOOK], 20, {"tokA": ("recorder", 0.5), "tokB": ("recorder", 0.3)}),
+        # tokB has no book of its own: 1 - tokA's best ask
+        ([A_BOOK], 20, {"tokA": ("recorder", 0.5), "tokB": ("recorder", 0.48)}),
+        # only the first token (sorted) is read past the cap
+        ([A_BOOK], 1, {"tokA": ("recorder", 0.5), "tokB": NONE}),
+        # no snapshot in the last 2 h: no recorder book
+        ([make_band_snapshot(ts=NOW - 3 * H)], 20, {"tokA": NONE, "tokB": NONE}),
+    ],
+)
+def test_recorder_books_price_open_bets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    books: list[EventBase],
+    cap: int,
+    expected: dict[str, tuple[Any, Any]],
+) -> None:
+    monkeypatch.setattr(explorer_cli, "_RECORDER_MAX", cap)
+    assert _prices(_books_app(tmp_path, books)) == expected
+
+
+def test_recorder_marks_are_reused_for_30_s(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _books_app(tmp_path, [make_band_snapshot(ts=NOW - 5 * M)])
+    reads: list[datetime] = []
+    real = explorer_cli._read_recorder  # pyright: ignore[reportPrivateUsage]
+
+    async def counted(path: Path, tokens: Any, markets: Any, now: datetime, clock: Any) -> Any:
+        reads.append(now)
+        return await real(path, tokens, markets, now, clock)
+
+    monkeypatch.setattr(explorer_cli, "_read_recorder", counted)
+    clock = cast(FixedClock, app._clock)  # pyright: ignore[reportPrivateUsage]
+    _prices(app)
+    clock.set(NOW + 30 * S)
+    _prices(app)
+    clock.set(NOW + 31 * S)
+    _prices(app)
+    assert reads == [NOW, NOW + 31 * S]
+
+
+# --- live price views -----------------------------------------------------------------------
+
+
+class AnyMarketHttp:
+    """Gamma knows every asked market (open, tokens ``<cid>-0``/``-1``); the CLOB quotes all."""
+
+    async def get(self, url: str, params: Sequence[tuple[str, str]]) -> HttpReply:
+        cids = [v for k, v in params if k == "condition_ids"]
+        body = [
+            {**LAKERS, "conditionId": c, "clobTokenIds": json.dumps([f"{c}-0", f"{c}-1"])}
+            for c in cids
+        ]
+        return HttpReply(200, json.dumps(body))
+
+    async def post(self, url: str, body: object) -> HttpReply:
+        tokens = [cast(dict[str, str], item)["token_id"] for item in cast(list[object], body)]
+        return HttpReply(200, json.dumps(dict.fromkeys(tokens, "0.5")))
+
+
+class HeldBack(LivePrices):
+    """Holds submitted work until ``flush``, which runs it in reverse order."""
+
+    def __init__(self, clock: FixedClock) -> None:
+        super().__init__(AnyMarketHttp(), clock)
+        self.hold = True
+        self.held: list[Any] = []
+
+    def _submit(self, work: Any) -> Any:
+        if not self.hold:
+            return super()._submit(work)
+        self.held.append(work)
+        return Future[None]()
+
+    def flush(self) -> None:
+        self.hold = False
+        for work in reversed(self.held):
+            super()._submit(work).result(timeout=5)
+
+
+def test_interleaved_views_keep_both_pages(tmp_path: Path) -> None:
+    live = HeldBack(FixedClock(NOW))
+    live.view(["A"], ["A-0"], wait=0)
+    live.view(["B"], ["B-0"], wait=0)
+    live.hold = False
+    live.start()
+    try:
+        live.flush()
+        prices = {t: live.cache.get(t) for t in ("A-0", "B-0")}
+    finally:
+        live.stop()
+    assert live.cache.market("A") is not None and live.cache.market("B") is not None
+    assert {t: None if p is None else p.source for t, p in prices.items()} == {
+        "A-0": "clob",
+        "B-0": "clob",
+    }
+
+
+def test_views_older_than_the_ttl_are_dropped(tmp_path: Path) -> None:
+    clock = FixedClock(NOW)
+    live = LivePrices(AnyMarketHttp(), clock)
+    live.start()
+    try:
+        live.view(["A"], ["A-0"], wait=5)
+        clock.set(NOW + 16 * M)
+        live.view(["B"], ["B-0"], wait=5)
+    finally:
+        live.stop()
+    assert (live.cache.market("A"), live.cache.get("A-0")) == (None, None)
+    assert live.cache.market("B") is not None

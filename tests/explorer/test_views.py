@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
@@ -17,6 +18,7 @@ from polymake.events.wallet import (
     WalletScore,
     WalletTrade,
 )
+from polymake.explorer.prices import GammaMarket
 from polymake.explorer.views import Catalog, Explorer, bets_of, pick, stored_sets
 from tests.conftest import T0, make_discovered, make_lifecycle
 
@@ -398,3 +400,88 @@ def test_market_roll_up_and_filters() -> None:
         (2, W2, "Chelsea", "lost"),
     ]
     assert ex.market_detail("0xnope", picked, *window) is None
+
+
+# --- Gamma fallback for results and names (W2, X9 a) ---------------------------------------
+
+
+def gamma(
+    prices: tuple[str, str] = ("1", "0"),
+    *,
+    closed: bool = True,
+    status: str | None = "resolved",
+    cond: str = "0xc2",
+    tokens: tuple[str, str] = ("t0", "t1"),
+) -> GammaMarket:
+    return GammaMarket.model_validate(
+        {
+            "conditionId": cond,
+            "question": "Lakers vs. Celtics",
+            "outcomes": '["Lakers", "Celtics"]',
+            "clobTokenIds": json.dumps(list(tokens)),
+            "outcomePrices": json.dumps(list(prices)),
+            "closed": closed,
+            "resolutionStatus": status,
+        }
+    )
+
+
+def unrecorded(*prices: str | None) -> dict[str, Any]:
+    """Wallet positions on 0xc2 (``None``: no position on that outcome)."""
+    rows = {
+        f"t{i}": [position(f"t{i}", "0xc2", "0", index=i, price=p)]
+        for i, p in enumerate(prices)
+        if p is not None
+    }
+    return {W1: rows}
+
+
+@pytest.mark.parametrize(
+    ("positions", "market", "winner", "source"),
+    [
+        # the positions' verdict comes before Gamma
+        (unrecorded("0", "1"), gamma(("1", "0")), "t1", "polymarket"),
+        (unrecorded("0.6", None), gamma(("1", "0")), "t0", "gamma"),
+        (unrecorded("0.6", None), gamma(("0", "1")), "t1", "gamma"),
+        # Gamma counts only closed, resolved and exactly 1/0; a void stays pending
+        (unrecorded("0.6", None), gamma(("0.5", "0.5")), None, None),
+        (unrecorded("0.6", None), gamma(("1", "0"), status="active"), None, None),
+        (unrecorded("0.6", None), gamma(("0.97", "0.03"), closed=False), None, None),
+        # a Gamma winner the positions call lost is ignored
+        (unrecorded("0", None), gamma(("1", "0")), None, "polymarket"),
+        (unrecorded("0.6", None), None, None, None),
+    ],
+)
+def test_gamma_is_the_result_after_recording_and_positions(
+    positions: dict[str, Any], market: GammaMarket | None, winner: str | None, source: str | None
+) -> None:
+    card = Catalog([], {}, positions, lambda cid: market).card("0xc2")
+    assert card is not None
+    assert (card.winner, card.source) == (winner, source)
+
+
+def test_gamma_never_overrides_a_recorded_result_or_name() -> None:
+    market = gamma(("0", "1"), cond="0xcond1", tokens=("tokA", "tokB"))
+    card = Catalog(resolved("tokA"), {}, {}, lambda cid: market).card("0xcond1")
+    assert card is not None
+    assert (card.winner, card.source, card.title) == ("tokA", "recording", "Arsenal vs Chelsea?")
+    assert card.outcomes == (("tokA", "Arsenal"), ("tokB", "Chelsea"))
+
+
+@pytest.mark.parametrize(
+    ("stored", "market", "title", "sides"),
+    [
+        (False, None, "NBA · LAL vs BOS · 1 Dec · Spread home 3.5", ["Home"]),
+        (False, gamma(("0.6", "0.4"), closed=False), "Lakers vs. Celtics", ["Lakers", "Celtics"]),
+        (True, gamma(("0.6", "0.4"), closed=False), "Stored title", ["Stored side", "Celtics"]),
+    ],
+)
+def test_names_stored_then_gamma_then_slug(
+    stored: bool, market: GammaMarket | None, title: str, sides: list[str]
+) -> None:
+    p = position("t0", "0xc2", "0", price="0.6")
+    if stored:
+        p = p.model_copy(update={"title": "Stored title", "outcome": "Stored side"})
+    card = Catalog([], {}, {W1: {"t0": [p]}}, lambda cid: market).card("0xc2")
+    assert card is not None
+    assert (card.title, [n for _, n in card.outcomes]) == (title, sides)

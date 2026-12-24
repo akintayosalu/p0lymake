@@ -15,9 +15,20 @@ from decimal import Decimal
 
 from polymake.contracts.plugins import Description, PluginRef
 from polymake.events.wallet import SmartWalletSet
-from polymake.explorer.paper import Marks, PaperBook
+from polymake.explorer.paper import Copy, Marks, PaperBook
+from polymake.explorer.views import Explorer, Picked, pick, rank_in
 
-__all__ = ["DayPoint", "StrategySpec", "daily_series", "strategy_detail", "strategy_rows"]
+__all__ = [
+    "DayPoint",
+    "StrategySpec",
+    "copied_by",
+    "daily_series",
+    "followed",
+    "strategy_detail",
+    "strategy_rows",
+    "strategy_wallets",
+    "wallet_strategies",
+]
 
 Json = dict[str, object]
 _SUMMARY = (
@@ -190,3 +201,73 @@ def strategy_detail(
         "positions": detail["positions"],
         "trades": detail["trades"],
     }
+
+
+# --- wallets in strategy context (step W1) ------------------------------------------------
+
+
+def followed(spec: StrategySpec, sets: Iterable[SmartWalletSet]) -> list[Picked]:
+    """The wallets the strategy follows: its scorer's newest stored set, cut at ``max_rank``."""
+    s = _newest(sets).get(spec.set_key)
+    cut = spec.max_rank if spec.max_rank is not None else 1_000_000
+    return pick(s, 1, cut)
+
+
+def strategy_wallets(
+    explorer: Explorer,
+    book: PaperBook,
+    sets: Iterable[SmartWalletSet],
+    spec: StrategySpec,
+    start: datetime,
+    end: datetime,
+) -> list[Json]:
+    """One row per followed wallet: its window tally, what the paper run saw of it, and what
+    this strategy signalled and copied."""
+    picked = followed(spec, sets)
+    signals = book.signal_counts(spec.name)
+    copies: dict[str, list[Copy]] = {}
+    for c in book.copies():
+        if c.portfolio == spec.name:
+            copies.setdefault(c.wallet, []).append(c)
+    unit = spec.wallet_set.unit or "raw"
+    rows: list[Json] = []
+    for p, row in zip(picked, explorer.wallet_rows(picked, start, end), strict=True):
+        seen = book.seen(p.wallet)
+        mine = copies.get(p.wallet, [])
+        rows.append(
+            {
+                **row,
+                "score": None if p.score is None else float(p.score),
+                "score_unit": unit,
+                "orders_seen": 0 if seen is None else seen.orders,
+                "last_seen": None if seen is None else seen.last.isoformat(),
+                "signals": signals.get(p.wallet, 0),
+                "copied": len(mine),
+                "copied_pnl": float(round(sum((c.realized for c in mine), Decimal(0)), 2)),
+            }
+        )
+    return rows
+
+
+def wallet_strategies(
+    wallet: str, sets: Iterable[SmartWalletSet], strategies: Sequence[StrategySpec]
+) -> list[Json]:
+    """The wallet's rank in each strategy's newest set, and whether the strategy follows it."""
+    newest = _newest(sets)
+    out: list[Json] = []
+    for spec in strategies:
+        rank = rank_in(newest.get(spec.set_key), wallet)
+        included = rank is not None and (spec.max_rank is None or rank <= spec.max_rank)
+        out.append({"name": spec.name, "title": spec.title, "rank": rank, "included": included})
+    return out
+
+
+def copied_by(book: PaperBook, wallet: str) -> dict[str, list[Json]]:
+    """token id -> the strategies whose paper run filled a copy of this wallet's buy."""
+    out: dict[str, list[Json]] = {}
+    for c in book.copies():
+        if c.wallet == wallet:
+            out.setdefault(c.token_id, []).append(
+                {"strategy": c.portfolio, "result": c.result, "pnl": float(round(c.realized, 2))}
+            )
+    return out

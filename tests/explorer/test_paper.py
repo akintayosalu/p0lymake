@@ -214,3 +214,18 @@ def test_an_incremental_fold_on_a_copy_equals_one_fold(k: int) -> None:
         assert split.realized_series(name) == whole.realized_series(name)
     zeta = whole.detail("zeta", m)
     assert zeta is not None and len(cast(list[str], zeta["anomalies"])) == 1
+
+
+def test_a_market_held_on_both_outcomes_lists_two_positions() -> None:
+    b = book(
+        *entry(at=T0 - 3 * H),
+        *entry(token="tokB", n=1, at=T0 - 2 * H),
+        *entry(token="tokB", n=2, at=T0 - 5 * H, portfolio="other"),
+        settled("100", "0", T0 - H, token="tokB", n=2, portfolio="other"),
+    )
+    found = {x["portfolio"]: x for x in b.on_market("0xcond1", marks({"tokA": D("0.45")}))}
+    assert [p["outcome"] for p in rows(found["f1"], "positions")] == ["Arsenal", "Chelsea"]
+    assert [p["mark"] for p in rows(found["f1"], "positions")] == [0.45, None]
+    assert rows(found["f1"], "trades") == []
+    assert [t["closed_by"] for t in rows(found["other"], "trades")] == [["settled lost"]]
+    assert b.on_market("0xother", marks()) == []

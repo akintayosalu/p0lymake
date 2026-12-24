@@ -10,17 +10,30 @@ from polymake.backtest.config import FollowingConfig
 from polymake.events.base import EventBase
 from polymake.events.wallet import SmartWalletSet
 from polymake.explorer.paper import Limits, Marks, PaperBook
-from polymake.explorer.strategies import StrategySpec, strategy_detail, strategy_rows
+from polymake.explorer.strategies import (
+    StrategySpec,
+    copied_by,
+    followed,
+    strategy_detail,
+    strategy_rows,
+    strategy_wallets,
+    wallet_strategies,
+)
+from polymake.explorer.views import Catalog, Explorer
 from polymake.explorer_cli import strategy_spec
 from tests.conftest import T0
 from tests.explorer.paper_events import (
     DEFAULT,
     FOLLOWINGS,
+    W1,
     D,
     H,
     entry,
     exit_,
     market,
+    rejected,
+    seen,
+    set_with,
     settled,
     smart_set,
     us_fee,
@@ -142,3 +155,58 @@ def test_daily_series_groups_closes_by_utc_day() -> None:
     days = [(d.day.day, d.pnl, d.cumulative, d.closes) for d in daily_series(series)]
     assert days == [(23, 10, 10, 1), (24, 15, 25, 2), (26, -5, 20, 1)]
     assert daily_series([]) == []
+
+
+# --- wallets in strategy context (W1) -------------------------------------------------------
+
+RANK25 = f"0x{24:040x}"
+
+
+def test_a_rank_25_wallet_is_in_the_all_strategy_but_not_the_top_20() -> None:
+    sets = [smart_set(30, version="1"), smart_set(30, version="2")]
+    ranks = {r["name"]: (r["rank"], r["included"]) for r in wallet_strategies(RANK25, sets, SPECS)}
+    assert ranks == {F1.name: (25, True), TOP20.name: (25, False), F2.name: (25, True)}
+    assert RANK25 in {p.wallet for p in followed(F1, sets)}
+    assert RANK25 not in {p.wallet for p in followed(TOP20, sets)}
+    assert len(followed(TOP20, sets)) == 20
+
+
+def test_copied_by_marks_only_filled_copies_with_their_result() -> None:
+    book = _book(
+        *entry(fees="0", at=T0 - 5 * H),
+        settled("100", "1", T0 - H),  # won: +60
+        *rejected("tokB", 1, T0 - 4 * H),  # signalled, then no_book: not copied
+        *entry(fees="0", token="tokB", n=2, at=T0 - 3 * H, portfolio=F2.name),  # still open
+    )
+    assert copied_by(book, W1) == {
+        "tokA": [{"strategy": "f1", "result": "won", "pnl": 60.0}],
+        "tokB": [{"strategy": F2.name, "result": "open", "pnl": 0.0}],
+    }
+    assert copied_by(book, RANK25) == {}
+
+
+def test_smart_wallet_rows_count_orders_signals_and_copies() -> None:
+    book = _book(
+        seen(W1, T0 - 6 * H),
+        seen(W1, T0 - 2 * H),
+        *entry(fees="0", at=T0 - 5 * H),
+        *exit_(1, "100", "0.50", "0", T0 - 4 * H),  # +10
+        *rejected("tokB", 1, T0 - 3 * H),
+    )
+    ex = Explorer(Catalog([], {}, {}), {}, {})
+    sets = [set_with(W1, 3, "1"), set_with(W1, 3, "2")]
+    rows = {r["wallet"]: r for r in strategy_wallets(ex, book, sets, F1, T0 - 24 * H, T0)}
+    assert len(rows) == 30
+    w = rows[W1]
+    got = {k: w[k] for k in ("rank", "score", "score_unit", "orders_seen", "last_seen")}
+    assert got == {
+        "rank": 3,
+        "score": 28.0,
+        "score_unit": "roi",
+        "orders_seen": 2,
+        "last_seen": (T0 - 2 * H).isoformat(),
+    }
+    assert (w["signals"], w["copied"], w["copied_pnl"]) == (2, 1, 10.0)
+    assert rows[RANK25]["signals"] == rows[RANK25]["orders_seen"] == 0
+    top20 = strategy_wallets(ex, book, sets, TOP20, T0 - 24 * H, T0)
+    assert (len(top20), top20[2]["score_unit"], top20[2]["signals"]) == (20, "usd", 0)
