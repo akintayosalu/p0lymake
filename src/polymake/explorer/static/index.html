@@ -416,7 +416,7 @@ function renderPaperList() {
       </div></div>`).join("");
   el.innerHTML = `<div class="lede">Paper trading runs each strategy live against a simulated venue: when a followed wallet makes a qualifying buy, the strategy buys too, filling at the live order book's prices with the exchange's taker fee, but no real order is sent. Each strategy has its own portfolio and risk limits.</div>`
     + `<div class="subbar"><span class="count">${p.portfolios.length} portfolios · kill switch ${p.kill ? '<b class="lost">ON</b>' : "off"}</span></div>`
-    + (cards ? `<div class="cards">${cards}</div>` : `<div class="empty">No portfolios.</div>`);
+    + `<h3>Strategies</h3>` + (cards ? `<div class="cards">${cards}</div>` : `<div class="empty">No portfolios.</div>`);
   el.querySelectorAll(".card[data-k]").forEach((c) => c.onclick = () => openPaper(c.dataset.k));
 }
 
