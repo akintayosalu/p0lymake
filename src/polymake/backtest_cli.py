@@ -85,9 +85,11 @@ __all__ = [
     "LIMITS_OFF",
     "Job",
     "RecordedQuoteSource",
+    "SingleRun",
     "load_job",
     "main",
     "portfolio_risk",
+    "replay_following",
     "smart_sets",
 ]
 
@@ -319,6 +321,111 @@ async def _one_run(
     )
 
 
+@dataclass(frozen=True)
+class _Prepared:
+    """Everything one replay needs, read once from both stores."""
+
+    start: datetime
+    end: datetime
+    rec_last: datetime | None
+    trades: Mapping[str, Sequence[WalletTrade]]
+    markets: MarketIndex
+    quotes: RecordedQuoteSource
+    inputs: Sequence[EventBase]
+
+
+async def _prepare(
+    job: Job,
+    rec: SqliteEventStore,
+    history: History,
+    last_fetch: datetime | None,
+    now: datetime,
+) -> _Prepared | None:
+    """The window, smart sets, trades, quotes and inputs; ``None`` for an empty window."""
+    market_types = [MarketDiscovered, MarketLifecycleChanged]
+    market_events = [se.event async for se in rec.replay(types=market_types)]
+    feed = [
+        se.event async for se in rec.replay(types=[FeedStatus]) if isinstance(se.event, FeedStatus)
+    ]
+    rec_last = await _last_event_at(rec, now)
+    start = job.cfg.start or await _first_event_at(rec)
+    end = job.cfg.end or _default_end(rec_last, last_fetch)
+    _log.info(
+        "window [%s, %s); recording's last event %s, last wallets fetch %s",
+        start,
+        end,
+        rec_last,
+        last_fetch,
+    )
+    if start is None or end is None or start >= end:
+        _log.error("empty window: start %s, end %s", start, end)
+        return None
+    if last_fetch is not None and end > last_fetch:
+        _log.warning(
+            "end %s is after the last wallets fetch: orders after %s are missing",
+            end,
+            last_fetch,
+        )
+    sets = smart_sets(history, job.wallets, job.scorers, start=start, end=end)
+    smart = sorted({w.wallet for s in sets for w in s.payload.wallets})
+    trades: Mapping[str, Sequence[WalletTrade]] = {
+        w: history.trades[w] for w in smart if w in history.trades
+    }
+    _log.info("%d sets, %d smart wallets, %d with trades", len(sets), len(smart), len(trades))
+    markets = MarketIndex()
+    for e in market_events:
+        markets.apply(e)
+    quotes = RecordedQuoteSource(rec, markets, feed, now=now)
+    every = timedelta(seconds=job.cfg.tick_seconds)
+    clock_ticks = ticks(market_events, start=start, end=end, every=every)
+    inputs: list[EventBase] = [*sets, *market_events, *clock_ticks]
+    return _Prepared(start, end, rec_last, trades, markets, quotes, inputs)
+
+
+@dataclass(frozen=True)
+class SingleRun:
+    result: RunResult
+    markets: MarketIndex
+    """The final market state (outcomes included)."""
+    start: datetime
+    end: datetime
+
+
+async def replay_following(
+    job: Job,
+    name: str,
+    delay_s: int,
+    *,
+    history: History,
+    last_fetch: datetime | None,
+    clock: Clock,
+) -> SingleRun | None:
+    """One configured following at one delay, exactly as the command runs it (same window,
+    smart sets, ticks and flow); the recording store is opened read-only. ``None`` for an
+    empty window."""
+    following = dict(job.followings)[name]
+    rec = await SqliteEventStore.open_read_only(job.cfg.recording_store_path, clock=clock)
+    try:
+        prep = await _prepare(job, rec, history, last_fetch, clock.now())
+        if prep is None:
+            return None
+        delay = timedelta(seconds=delay_s)
+        orders = orders_seen(prep.trades, delay=delay, start=prep.start, end=prep.end)
+        result = await _one_run(
+            name,
+            following,
+            delay_s,
+            prep.inputs,
+            orders,
+            job=job,
+            quotes=prep.quotes,
+            start=prep.start,
+        )
+    finally:
+        await rec.close()
+    return SingleRun(result, prep.markets, prep.start, prep.end)
+
+
 async def _backtest(job: Job, *, clock: Clock) -> int:
     began = monotonic()
     now = clock.now()
@@ -327,67 +434,31 @@ async def _backtest(job: Job, *, clock: Clock) -> int:
     _log.info("recording store %s (read-only)", rec_path)
     rec = await SqliteEventStore.open_read_only(rec_path, clock=clock)
     try:
-        market_types = [MarketDiscovered, MarketLifecycleChanged]
-        market_events = [se.event async for se in rec.replay(types=market_types)]
-        feed = [
-            se.event
-            async for se in rec.replay(types=[FeedStatus])
-            if isinstance(se.event, FeedStatus)
-        ]
-        rec_last = await _last_event_at(rec, now)
-        start = job.cfg.start or await _first_event_at(rec)
-        end = job.cfg.end or _default_end(rec_last, last_fetch)
-        _log.info(
-            "window [%s, %s); recording's last event %s, last wallets fetch %s",
-            start,
-            end,
-            rec_last,
-            last_fetch,
-        )
-        if start is None or end is None or start >= end:
-            _log.error("empty window: start %s, end %s", start, end)
+        prep = await _prepare(job, rec, history, last_fetch, now)
+        if prep is None:
             return 1
-        if last_fetch is not None and end > last_fetch:
-            _log.warning(
-                "end %s is after the last wallets fetch: orders after %s are missing",
-                end,
-                last_fetch,
-            )
-        sets = smart_sets(history, job.wallets, job.scorers, start=start, end=end)
-        smart = sorted({w.wallet for s in sets for w in s.payload.wallets})
-        trades: Mapping[str, Sequence[WalletTrade]] = {
-            w: history.trades[w] for w in smart if w in history.trades
-        }
-        _log.info("%d sets, %d smart wallets, %d with trades", len(sets), len(smart), len(trades))
-        markets = MarketIndex()
-        for e in market_events:
-            markets.apply(e)
-        quotes = RecordedQuoteSource(rec, markets, feed, now=now)
-        every = timedelta(seconds=job.cfg.tick_seconds)
-        clock_ticks = ticks(market_events, start=start, end=end, every=every)
-        inputs: list[EventBase] = [*sets, *market_events, *clock_ticks]
         results: list[RunResult] = []
         for delay_s in job.cfg.delays:
             delay = timedelta(seconds=delay_s)
-            orders = orders_seen(trades, delay=delay, start=start, end=end)
+            orders = orders_seen(prep.trades, delay=delay, start=prep.start, end=prep.end)
             for name, following in job.followings:
                 results.append(
                     await _one_run(
                         name,
                         following,
                         delay_s,
-                        inputs,
+                        prep.inputs,
                         orders,
                         job=job,
-                        quotes=quotes,
-                        start=start,
+                        quotes=prep.quotes,
+                        start=prep.start,
                     )
                 )
     finally:
         await rec.close()
-    rows = [row for r in results for row in ledger(r, markets)]
-    if rec_last is not None:
-        pending = sum(1 for r in rows if r.exit_at is not None and r.exit_at > rec_last)
+    rows = [row for r in results for row in ledger(r, prep.markets)]
+    if prep.rec_last is not None:
+        pending = sum(1 for r in rows if r.exit_at is not None and r.exit_at > prep.rec_last)
         _log.info("%d pending exits, game not played yet in the recording", pending)
     print(format_report(summarise(rows), [funnel(r) for r in results]), end="")
     if job.cfg.csv is not None:

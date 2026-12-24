@@ -19,7 +19,8 @@ from uuid import UUID
 
 import pytest
 
-from polymake.backtest_cli import load_job, main
+from polymake.backtest.report import ledger
+from polymake.backtest_cli import SingleRun, load_job, main, replay_following
 from polymake.events import (
     Component,
     EventBase,
@@ -39,6 +40,7 @@ from polymake.events.wallet import (
     WalletTradesPayload,
 )
 from polymake.store.sqlite import SqliteEventStore
+from polymake.wallets.history import fold
 from tests.conftest import FixedClock, make_band_snapshot
 from tests.wallets.test_sports_pnl import pos
 
@@ -238,6 +240,31 @@ def test_backtest_fills_at_recorded_quotes_and_reports_gaps(
     # 4. Neither store changed.
     after = [(_last_seq(p), hashlib.sha256(p.read_bytes()).digest()) for p in stores]
     assert after == before
+
+
+def test_replay_following_matches_the_command(tmp_path: Path, stores: tuple[Path, Path]) -> None:
+    cfg = _config(tmp_path)
+    assert main(["--config", str(cfg)], clock=FixedClock(NOW)) == 0
+    command = [r for r in csv.DictReader((tmp_path / "ledger.csv").open()) if r["delay_s"] == "170"]
+    job = load_job(cfg)
+
+    async def one() -> SingleRun | None:
+        store = await SqliteEventStore.open_read_only(stores[0], clock=FixedClock(NOW))
+        try:
+            events = [se.event async for se in store.replay()]
+        finally:
+            await store.close()
+        history = fold(events)
+        return await replay_following(
+            job, "f1", 170, history=history, last_fetch=None, clock=FixedClock(NOW)
+        )
+
+    run = asyncio.run(one())
+    assert run is not None
+    rows = ledger(run.result, run.markets)
+    assert [(r.wallet, r.entry_at.isoformat()) for r in rows] == [
+        (r["wallet"], r["entry_at"]) for r in command
+    ]
 
 
 def test_default_end_is_the_last_wallets_fetch(
