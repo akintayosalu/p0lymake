@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import http.client
 import json
+import re
 import threading
 from collections.abc import Sequence
 from concurrent.futures import Future
@@ -12,6 +15,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import quote
 from uuid import UUID
 
 import pytest
@@ -31,6 +35,7 @@ from polymake.events.wallet import (
     WalletTradesFetched,
     WalletTradesPayload,
 )
+from polymake.explorer import public
 from polymake.explorer.prices import CLOB_URL, GAMMA_URL, HttpReply
 from polymake.explorer_cli import (
     App,
@@ -98,6 +103,7 @@ def _app(
     followings: Sequence[dict[str, object]] = F1,
     clock: FixedClock | None = None,
     live: LivePrices | None = None,
+    public_mode: bool = False,
 ) -> App:
     """An app over an empty wallets store and, unless ``events`` is None, a paper store."""
     asyncio.run(_write(tmp / "wallets.sqlite", []))
@@ -112,7 +118,7 @@ def _app(
         }
     )
     wallets = WalletsConfig(store_path=tmp / "wallets.sqlite")
-    app = App(wallets, clock or FixedClock(now), paper, live=live)
+    app = App(wallets, clock or FixedClock(now), paper, live=live, public=public_mode)
     app.load()
     return app
 
@@ -1142,3 +1148,234 @@ def test_a_refresh_applies_while_a_signals_request_waits_on_names(tmp_path: Path
         live.stop()
     assert len(got["body"]["rows"]) == 2  # built before the refresh
     assert len(cast(dict[str, Any], app.handle(SIGNALS, {}))["rows"]) == 3
+
+
+# --- public mode (P1) -----------------------------------------------------------------------
+
+ADDRESS = re.compile(r"0x[0-9a-f]{40}")
+TWINS = ("0x1111" + "a" * 32 + "beef", "0x1111" + "b" * 32 + "beef")  # one short id
+
+
+def _public_app(tmp: Path, *, paper_store: bool = True) -> App:
+    """``_context_app``'s stores (plus two wallets sharing a short id) served with ``--public``."""
+    wallet_events = [*(trades_of(w) for w in (W1, W2, *TWINS)), NEW, OLD]
+    asyncio.run(_write(tmp / "wallets.sqlite", wallet_events))
+    if paper_store:
+        asyncio.run(_write(tmp / "paper.sqlite", STRATEGY_PAPER))
+    paper = PaperConfig.model_validate(
+        {
+            "wallets_config": str(tmp / "wallets.toml"),
+            "store_path": str(tmp / "paper.sqlite"),
+            "followings": FOLLOWINGS,
+            "portfolio": {"bankroll": 5000, "max_open": 10},
+        }
+    )
+    cfg = WalletsConfig(store_path=tmp / "wallets.sqlite", scorers=(PNL1, PNL2))
+    app = App(cfg, FixedClock(NOW), paper, public=True)
+    app.load()
+    return app
+
+
+def _short(w: str) -> str:
+    return w[:6] + "…" + w[-4:]
+
+
+PUBLIC_ROUTES: list[tuple[str, dict[str, str]]] = [
+    ("/api/health", {}),
+    ("/api/meta", {}),
+    ("/api/strategies", {}),
+    ("/api/strategy/f1", {}),
+    ("/api/strategy/f1/signals", {"orders": "all"}),
+    ("/api/strategy/f1/signals", {"wallet": _short(W1)}),
+    ("/api/strategy/f1/wallets", {}),
+    ("/api/paper", {}),
+    ("/api/paper/f1", {}),
+    ("/api/wallets", {"scope": "all", "rank_to": "100000"}),
+    ("/api/wallet", {"wallet": W1}),
+    ("/api/wallet", {"wallet": _short(W1), "strategy": "f1"}),
+    ("/api/markets", {"scope": "all"}),
+    ("/api/market", {"cid": "0xcond1", "scope": "all"}),
+    ("/api/market", {"cid": "0xcond1", "strategy": "f1"}),
+]
+
+
+def test_public_responses_hold_no_full_address_or_local_path(tmp_path: Path) -> None:
+    app = _public_app(tmp_path)
+    for route, q in PUBLIC_ROUTES:
+        text = json.dumps(app.handle(route, q), ensure_ascii=False)
+        assert not ADDRESS.search(text), route
+        assert str(tmp_path) not in text and ".sqlite" not in text, route
+    assert cast(dict[str, Any], app.handle("/api/paper", {}))["store"] is None
+    with pytest.raises(BadRequest) as e:  # W2 is not followed by f1; the message names it
+        app.handle("/api/wallet", {"wallet": W2, "strategy": "f1"})
+    assert _short(W2) in str(e.value) and not ADDRESS.search(str(e.value))
+
+
+def test_public_paper_missing_names_no_path(tmp_path: Path) -> None:
+    app = _public_app(tmp_path, paper_store=False)
+    for route in ("/api/paper", "/api/strategies"):
+        text = json.dumps(app.handle(route, {}))
+        assert "no paper data" in text and str(tmp_path) not in text
+    with pytest.raises(BadRequest) as e:
+        app.handle("/api/strategy/f1", {})
+    assert str(tmp_path) not in str(e.value)
+
+
+def test_public_short_ids_resolve_and_ambiguous_ones_are_refused(tmp_path: Path) -> None:
+    app = _public_app(tmp_path)
+    w = cast(dict[str, Any], app.handle("/api/wallet", {"wallet": _short(W1)}))
+    assert (w["wallet"], w["bets"][0]["wallet"]) == (_short(W1), _short(W1))
+    rows = cast(dict[str, Any], app.handle(SIGNALS, {"wallet": _short(W1)}))["rows"]
+    assert rows and {r["wallet"] for r in rows} == {_short(W1)}
+    with pytest.raises(BadRequest, match="ambiguous"):
+        app.handle("/api/wallet", {"wallet": _short(TWINS[0])})
+
+
+def test_public_mode_ignores_set_scope_and_orders_and_caps_sizes(tmp_path: Path) -> None:
+    app = _public_app(tmp_path)
+    meta = cast(dict[str, Any], app.handle("/api/meta", {}))
+    assert meta["public"] is True
+    assert [s["id"] for s in meta["sets"]["sports_pnl@1"]] == [str(NEW.event_id)]
+
+    def ranked(q: dict[str, str]) -> list[tuple[str, int]]:
+        return [(r["wallet"], r["rank"]) for r in cast(list[Any], app.handle("/api/wallets", q))]
+
+    assert ranked({}) == [(_short(W1), 1), (_short(W2), 2)]
+    for q in ({"set": str(OLD.event_id)}, {"scope": "all"}, {"rank_to": "9" * 50}):
+        assert ranked(q) == ranked({})
+    w = cast(dict[str, Any], app.handle("/api/wallet", {"wallet": W1, "set": str(OLD.event_id)}))
+    assert w["ranks"]["sports_pnl@1"]["rank"] == 1  # the current set's rank, not OLD's 2
+    signals = cast(dict[str, Any], app.handle(SIGNALS, {"orders": "all"}))
+    assert signals["orders"] == "set"
+    with pytest.raises(BadRequest, match="at most 90 days"):
+        app.handle("/api/wallets", {"start": "2026-01-01", "end": "2026-12-01"})
+
+
+def _signals_inputs() -> list[EventBase]:
+    small = [order(n, size="50", seen=T0 - 3 * H + n * M) for n in range(3)]
+    band = [order(n, price="0.95", seen=T0 - 2 * H + n * M) for n in range(3, 5)]
+    return [moneyline(), smart_set(5), *small, *band, order(5, seen=T0 - H)]
+
+
+@pytest.mark.parametrize("limit", ["100000", "+100000", " 100000", "100_000"])
+def test_public_signals_rows_are_capped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    monkeypatch.setitem(public.CAPS, "limit", 2)
+    app = _app(tmp_path, asyncio.run(stored_run(_signals_inputs())), public_mode=True)
+    body = cast(dict[str, Any], app.handle(SIGNALS, {"limit": limit}))
+    assert (len(body["rows"]), body["total"]) == (2, 6)
+
+
+def test_public_lists_are_cut_and_flagged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(public, "ROWS", 4)
+    app = _app(tmp_path, asyncio.run(stored_run(_signals_inputs())), public_mode=True)
+    body = cast(dict[str, Any], app.handle(SIGNALS, {}))
+    assert len(body["rows"]) == 4 and "rows" in body["truncated"]
+
+
+def _serve(
+    app: App, requests: Sequence[tuple[str, str]], gate: public.Gate | None = None
+) -> list[Any]:
+    """``(status, headers, body)`` of each request to the app's server on loopback."""
+    out: list[Any] = []
+    with explorer_cli._Server(0, app) as server:  # pyright: ignore[reportPrivateUsage]
+        if gate is not None:
+            server.gate = gate
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+            for method, path in requests:
+                conn.request(method, path)
+                reply = conn.getresponse()
+                out.append((reply.status, dict(reply.getheaders()), reply.read()))
+            conn.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+    return out
+
+
+def test_public_server_reload_errors_and_headers(tmp_path: Path) -> None:
+    app = _public_app(tmp_path)
+    wallet = "/api/wallet?wallet=" + quote(_short(TWINS[0]))
+    replies = _serve(
+        app,
+        [
+            ("POST", "/api/reload"),
+            ("GET", "/api/reload"),
+            ("GET", wallet),
+            ("GET", "/"),
+            ("GET", "/api/meta"),
+        ],
+    )
+    (post, *_), (get, *_), (amb, amb_h, amb_body), (_, page_h, page), (meta, meta_h, _) = replies
+    assert (post, get, amb, meta) == (404, 404, 400, 200)
+    error = json.loads(amb_body)["error"]
+    assert "ambiguous" in error and not ADDRESS.search(error)
+    script = re.search(rb"<script>(.*?)</script>", page, re.S)
+    assert script is not None
+    digest = base64.b64encode(hashlib.sha256(script.group(1)).digest()).decode()
+    for h in (amb_h, page_h, meta_h):
+        assert f"script-src 'sha256-{digest}'" in h["Content-Security-Policy"]
+        assert "frame-ancestors 'none'" in h["Content-Security-Policy"]
+        assert (h["X-Content-Type-Options"], h["X-Frame-Options"]) == ("nosniff", "DENY")
+        assert (h["Referrer-Policy"], h["Server"]) == ("no-referrer", "explorer")
+    assert (meta_h["Cache-Control"], amb_h["Cache-Control"]) == ("public, max-age=30", "no-store")
+
+
+def test_a_full_public_server_turns_requests_away(tmp_path: Path) -> None:
+    ((status, _, body),) = _serve(_public_app(tmp_path), [("GET", "/api/meta")], public.Gate(0))
+    assert (status, json.loads(body)["error"]) == (503, "busy, try again shortly")
+
+
+def test_the_local_server_keeps_its_headers(tmp_path: Path) -> None:
+    ((status, h, _),) = _serve(_app(tmp_path, None), [("GET", "/api/meta")])
+    assert (status, h["Cache-Control"]) == (200, "no-store")
+    assert "Content-Security-Policy" not in h and h["Server"] != "explorer"
+
+
+class CountingHttp(AnyMarketHttp):
+    """``AnyMarketHttp`` that records every market and token it is asked for."""
+
+    def __init__(self) -> None:
+        self.markets: list[str] = []
+        self.tokens: list[str] = []
+
+    async def get(self, url: str, params: Sequence[tuple[str, str]]) -> HttpReply:
+        self.markets += [v for k, v in params if k == "condition_ids"]
+        return await super().get(url, params)
+
+    async def post(self, url: str, body: object) -> HttpReply:
+        self.tokens += [cast(dict[str, str], x)["token_id"] for x in cast(list[object], body)]
+        return await super().post(url, body)
+
+
+def test_public_live_prices_fetch_within_the_budget() -> None:
+    clock = FixedClock(NOW)
+    http = CountingHttp()
+    budget = public.PriceBudget(max_markets=150, max_tokens=300)
+    live = LivePrices(http, clock, budget=budget)
+    live.start()
+    try:
+        for i in range(40):  # 40 page views, each showing 20 new markets and 20 new tokens
+            live.view([f"m{i}-{j}" for j in range(20)], [f"t{i}-{j}" for j in range(20)], wait=5)
+        first = (set(http.markets), set(http.tokens))
+        big = [f"big{j}" for j in range(120)]
+        live.view(big, [], wait=5)  # the minute's budget is spent: nothing new is fetched
+        later = set(http.markets)
+        clock.set(NOW + M)
+        live.view(big, [], wait=5)
+        watched = (len(live._markets), len(live._tokens))  # pyright: ignore[reportPrivateUsage]
+    finally:
+        live.stop()
+    assert (len(first[0]), len(first[1])) == (200, 400)  # 200 markets, 400 tokens a minute
+    assert later == first[0]
+    assert len(set(http.markets) - first[0]) == 50  # at most 50 new markets per page view
+    assert watched == (150, 300)  # the least recently shown are dropped
+
+
+def test_public_flag() -> None:
+    assert _parser().parse_args(["--config", "x", "--public"]).public is True
+    assert _parser().parse_args(["--config", "x"]).public is False

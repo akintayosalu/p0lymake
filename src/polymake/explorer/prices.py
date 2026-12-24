@@ -228,8 +228,11 @@ class PriceCache:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         gamma_every: timedelta = GAMMA_EVERY,
         clob_every: timedelta = CLOB_EVERY,
+        singly: bool = True,
     ) -> None:
         self._http = http
+        self._singly = singly
+        """Read a rejected CLOB batch token by token (else mark it stale)."""
         self._clock = clock
         self._sleep = sleep
         self._gamma_every = gamma_every
@@ -329,9 +332,9 @@ class PriceCache:
                 self._clob[token] = replace(old, stale=True)
 
     async def refresh_clob(self, only: Collection[str] | None = None) -> None:
-        """A batch rejected with a 4xx other than 429 is read token by token; a 429, a 5xx,
-        a transport error or a bad body marks the chunk stale until the next cycle.
-        ``only``: refresh just these of the hot tokens."""
+        """A batch rejected with a 4xx other than 429 is read token by token (if ``singly``,
+        else marked stale); a 429, a 5xx, a transport error or a bad body marks the chunk stale
+        until the next cycle. ``only``: refresh just these of the hot tokens."""
         tokens = sorted(t for t in self._hot if (only is None or t in only) and not self._closed(t))
         for chunk in _chunks(tokens, CLOB_CHUNK):
             body = [{"token_id": t} for t in chunk]
@@ -342,7 +345,7 @@ class PriceCache:
                 log.warning("CLOB batch midpoints failed for %d tokens: %s", len(chunk), exc)
                 self._mark_clob_stale(chunk)
                 continue
-            if mids is None and _rejected(reply.status):
+            if mids is None and _rejected(reply.status) and self._singly:
                 log.warning("CLOB batch midpoints HTTP %d; reading singly", reply.status)
                 await self._refresh_singly(chunk)
             elif mids is None:

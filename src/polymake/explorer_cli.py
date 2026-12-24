@@ -51,6 +51,7 @@ from polymake.events.wallet import (
     WalletPositionsFetched,
     WalletTradesFetched,
 )
+from polymake.explorer import public
 from polymake.explorer.fresh import SET_MAX_AGE, STORE_MAX_AGE, Refresher, Source, stale
 from polymake.explorer.paper import Fee, Limits, Marks, PaperBook
 from polymake.explorer.prices import (
@@ -534,8 +535,21 @@ class LivePrices:
         http: PriceHttp,
         clock: Clock,
         close: Callable[[], Coroutine[Any, Any, None]] | None = None,
+        budget: public.PriceBudget | None = None,
     ) -> None:
-        self.cache = PriceCache(http, clock=clock)
+        self.cache = PriceCache(http, clock=clock, singly=budget is None)
+        now = clock.now()
+        self._budget = (
+            None
+            if budget is None
+            else (
+                budget,
+                public.Bucket(budget.markets_per_min, now),
+                public.Bucket(budget.tokens_per_min, now),
+            )
+        )
+        """Public mode: new markets and tokens fetched per minute and per request, and how
+        many are watched at once; over budget they keep their cached (or no) price."""
         self._close = close
         self._clock = clock
         self._loop = asyncio.new_event_loop()
@@ -558,8 +572,12 @@ class LivePrices:
         with self._lock:
             new_markets = set(markets) - self._markets.keys()
             new_tokens = set(tokens) - self._tokens.keys()
-            self._markets.update(dict.fromkeys(markets, now))
-            self._tokens.update(dict.fromkeys(tokens, now))
+            if self._budget is None:
+                self._markets.update(dict.fromkeys(markets, now))
+                self._tokens.update(dict.fromkeys(tokens, now))
+            else:
+                new = (new_markets, new_tokens)
+                new_markets, new_tokens = self._admit(self._budget, (markets, tokens), new, now)
         done = self._submit(self._apply(new_markets, new_tokens))
         if wait > 0 and (new_markets or new_tokens):
             try:
@@ -568,6 +586,33 @@ class LivePrices:
                 pass  # the page shows what is there; the fetch finishes in the background
             except Exception:
                 _log.exception("live price fetch failed")
+
+    def _admit(
+        self,
+        budgets: tuple[public.PriceBudget, public.Bucket, public.Bucket],
+        shown: tuple[Collection[str], Collection[str]],
+        new: tuple[set[str], set[str]],
+        now: datetime,
+    ) -> tuple[set[str], set[str]]:
+        """The new markets and tokens the budget allows; those and the already watched ones
+        shown again move to the back of the least-recently-shown order. Hold ``_lock``."""
+        budget, market_bucket, token_bucket = budgets
+        markets, tokens = shown
+        new_markets, new_tokens = new
+        fresh_m = sorted(new_markets)[: budget.markets_per_request]
+        fresh_m = fresh_m[: market_bucket.take(len(fresh_m), now)]
+        fresh_t = sorted(new_tokens)
+        fresh_t = fresh_t[: token_bucket.take(len(fresh_t), now)]
+        for seen, keys, fresh, cap in (
+            (self._markets, markets, fresh_m, budget.max_markets),
+            (self._tokens, tokens, fresh_t, budget.max_tokens),
+        ):
+            for key in [*(k for k in keys if k in seen), *fresh]:
+                seen.pop(key, None)
+                seen[key] = now
+            while len(seen) > cap:
+                del seen[next(iter(seen))]
+        return set(fresh_m), set(fresh_t)
 
     def _sync(self) -> None:
         """On the loop: drop what no page showed in ``_VIEW_TTL``, then hand the cache the
@@ -611,12 +656,14 @@ class LivePrices:
             await self._close()
 
 
-def build_live(enabled: bool, clock: Clock) -> LivePrices | None:
-    """The live price cache over the public price endpoints (not started), or ``None``."""
+def build_live(enabled: bool, clock: Clock, *, public_mode: bool = False) -> LivePrices | None:
+    """The live price cache over the public price endpoints (not started), or ``None``; in
+    public mode on a ``PriceBudget``."""
     if not enabled:
         return None
     http = PublicPriceHttp()
-    return LivePrices(_PriceBridge(http), clock, http.aclose)
+    budget = public.PriceBudget() if public_mode else None
+    return LivePrices(_PriceBridge(http), clock, http.aclose, budget)
 
 
 # --- recorder marks ------------------------------------------------------------------------
@@ -657,8 +704,13 @@ class App:
         *,
         refresh_seconds: float = 0,
         live: LivePrices | None = None,
+        public: bool = False,
     ) -> None:
         self._cfg = cfg
+        self.public = public
+        """Short wallet ids, no reload, the current sets only, capped queries (``handle``)."""
+        self._known: tuple[_Loaded, frozenset[str]] | None = None
+        """The wallets a short id can stand for, per loaded state."""
         self._refresh_seconds = refresh_seconds
         """How often ``main``'s refresher runs ``refresh_paper``; 0: never."""
         self._live = live
@@ -855,6 +907,8 @@ class App:
         end = _date(q.get("end"), today)
         if end < start:
             raise BadRequest("end is before start")
+        if self.public and end - start > public.MAX_RANGE:
+            raise BadRequest(f"at most {public.MAX_RANGE.days} days between start and end")
         return _midnight(start), _midnight(end) + _DAY
 
     def _label(self, q: Mapping[str, str]) -> str:
@@ -877,7 +931,7 @@ class App:
             return {
                 "available": paper.book is not None,
                 "missing": paper.missing,
-                "store": paper.store,
+                "store": None if self.public else paper.store,
                 "kill": paper.kill,
                 "loaded_at": data.loaded_at.isoformat(),
                 "marks_as_of": None if paper.book is None else paper.book[1].as_of.isoformat(),
@@ -1005,7 +1059,9 @@ class App:
     def _show(self, markets: Collection[str], tokens: Collection[str]) -> None:
         """Hand the page's markets and tokens to the live price cache, if there is one."""
         if self._live is not None:
-            self._live.view(markets, sorted(tokens)[:_HOT_MAX], wait=_VIEW_WAIT_S)
+            # public mode never holds a request for a fetch
+            wait = 0 if self.public else _VIEW_WAIT_S
+            self._live.view(markets, sorted(tokens)[:_HOT_MAX], wait=wait)
 
     def _recorder(self, tokens: Collection[str], now: datetime) -> Marks | None:
         path = self._cfg.recording_store_path
@@ -1146,6 +1202,43 @@ class App:
 
     def handle(self, path: str, q: Mapping[str, str]) -> object:
         """The JSON body for a GET on ``path``; ``KeyError`` for an unknown route."""
+        if not self.public:
+            return self._route(path, q)
+        before = self.data
+        try:
+            body = self._route(path, public.query(q, self._resolve))
+        except (BadRequest, public.Ambiguous) as e:
+            hidden = self._hidden(before, self.data)
+            raise BadRequest(cast(str, public.scrub(str(e), hidden))) from None
+        # a refresh may swap the state mid-request: hide what either state could have shown
+        return public.scrub(body, self._hidden(before, self.data), rows=public.ROWS)
+
+    def _resolve(self, wallet: str) -> str:
+        data = self.data
+        known = self._known
+        if known is None or known[0] is not data:
+            sets = (*(s for ss in data.sets.values() for s in ss), *data.paper.sets)
+            wallets = data.explorer.wallets | {w.wallet for s in sets for w in s.payload.wallets}
+            known = self._known = (data, wallets)
+        return public.resolve(wallet, known[1])
+
+    def _hidden(self, *states: _Loaded) -> dict[str, str]:
+        """Local texts public mode never shows: why the paper data is missing (it can name
+        files or quote an exception), then the configured paths."""
+        hidden: dict[str, str] = {}
+        for data in states:
+            if data.paper.missing:
+                hidden[data.paper.missing] = "no paper data in this snapshot"
+            if data.paper.signals_missing:
+                hidden[data.paper.signals_missing] = "no signal replay in this snapshot"
+        paths = [self._cfg.store_path, self._cfg.recording_store_path]
+        if self._paper_cfg is not None:
+            cfg = self._paper_cfg
+            paths += [cfg.store_path, cfg.kill_path, cfg.wallets_config]
+        hidden |= {str(p): "(hidden)" for p in paths if p is not None}
+        return hidden
+
+    def _route(self, path: str, q: Mapping[str, str]) -> object:
         if path == "/api/health":
             return self._health()
         name, sub, tail = path.removeprefix("/api/strategy/").rpartition("/")
@@ -1165,12 +1258,14 @@ class App:
         ex = self.data.explorer
         if path == "/api/meta":
             span = ex.trade_span()
+            keep = 1 if self.public else None  # public mode uses the current sets only
             return {
                 "scorers": self.scorers,
                 "sets": {
-                    label: [set_json(s) for s in self.data.sets.get(label, ())]
+                    label: [set_json(s) for s in self.data.sets.get(label, ())[:keep]]
                     for label in self.scorers
                 },
+                "public": self.public,
                 "today": self._clock.now().date().isoformat(),
                 "trades_from": None if span is None else span[0].date().isoformat(),
                 "trades_to": None if span is None else span[1].date().isoformat(),
@@ -1232,42 +1327,75 @@ def _int(text: str | None, default: int) -> int:
     return value
 
 
+_PUBLIC_TIMEOUT_S = 15.0
+_PUBLIC_CONCURRENT = 8
+_PUBLIC_CACHE = "public, max-age=30"
+
+
 class _Handler(BaseHTTPRequestHandler):
     @property
-    def _app(self) -> App:
+    def _server(self) -> _Server:
         if not isinstance(self.server, _Server):
             raise TypeError("handler served by an unexpected server")
-        return self.server.app
+        return self.server
 
-    def _send(self, status: int, body: bytes, content_type: str) -> None:
+    @property
+    def _app(self) -> App:
+        return self._server.app
+
+    def setup(self) -> None:
+        super().setup()
+        if self._server.app.public:  # a slow client cannot hold a thread for long
+            self.connection.settimeout(_PUBLIC_TIMEOUT_S)
+
+    def version_string(self) -> str:
+        return "explorer" if self._app.public else super().version_string()
+
+    def _send(self, status: int, body: bytes, content_type: str, cache: str = "no-store") -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
+        for name, value in self._server.public_headers.items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, status: int, payload: object) -> None:
-        self._send(status, json.dumps(payload).encode(), "application/json")
+    def _json(self, status: int, payload: object, cache: str = "no-store") -> None:
+        self._send(status, json.dumps(payload).encode(), "application/json", cache)
 
     def do_GET(self) -> None:
         url = urlparse(self.path)
         if url.path in ("/", "/index.html"):
-            self._send(200, _PAGE.read_bytes(), "text/html; charset=utf-8")
+            page = self._server.page or _PAGE.read_bytes()
+            self._send(200, page, "text/html; charset=utf-8")
             return
         q = {k: v[-1] for k, v in parse_qs(url.query).items()}
+        gate = self._server.gate
+        if gate is None:
+            self._get(url.path, q)
+            return
+        with gate.slot() as ok:
+            if ok:
+                self._get(url.path, q)
+            else:
+                self._json(503, {"error": "busy, try again shortly"})
+
+    def _get(self, path: str, q: Mapping[str, str]) -> None:
         try:
-            self._json(200, self._app.handle(url.path, q))
+            body = self._app.handle(path, q)
         except KeyError:
-            self._json(404, {"error": f"no route {url.path}"})
+            self._json(404, {"error": f"no route {path}"})
         except BadRequest as e:
             self._json(400, {"error": str(e)})
         except Exception:
             _log.exception("GET %s failed", self.path)
             self._json(500, {"error": "internal error, see the server log"})
+        else:
+            self._json(200, body, _PUBLIC_CACHE if self._app.public else "no-store")
 
     def do_POST(self) -> None:
-        if urlparse(self.path).path != "/api/reload":
+        if urlparse(self.path).path != "/api/reload" or self._app.public:
             self._json(404, {"error": "no route"})
             return
         try:
@@ -1287,6 +1415,10 @@ class _Server(ThreadingHTTPServer):
     def __init__(self, port: int, app: App) -> None:
         super().__init__((HOST, port), _Handler)
         self.app = app
+        # public mode serves the page read once, so its CSP hash matches what is sent
+        self.page = _PAGE.read_bytes() if app.public else None
+        self.public_headers = public.headers(self.page.decode()) if self.page else {}
+        self.gate = public.Gate(_PUBLIC_CONCURRENT) if app.public else None
 
 
 _STORES_EVERY = 600
@@ -1325,6 +1457,12 @@ def _parser() -> argparse.ArgumentParser:
         action="store_false",
         help="no Polymarket price requests: prices come from the paper and recorder books only",
     )
+    parser.add_argument(
+        "--public",
+        action="store_true",
+        help="safe to put behind a public proxy: short wallet ids, no reload, the current "
+        "stored sets only, capped queries, no local paths",
+    )
     return parser
 
 
@@ -1338,16 +1476,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     teardown = configure_stderr_logging()
     clock = SystemClock()
-    live = build_live(args.live_prices, clock)
+    live = build_live(args.live_prices, clock, public_mode=args.public)
     try:
         if live is not None:
             live.start()
-        app = App(cfg, clock, paper, refresh_seconds=args.refresh_seconds, live=live)
+        app = App(
+            cfg, clock, paper, refresh_seconds=args.refresh_seconds, live=live, public=args.public
+        )
         app.load()
         jobs = [(args.refresh_seconds, app.refresh_paper), (_STORES_EVERY, app.refresh_stores)]
         refresher = Refresher(jobs if args.refresh_seconds > 0 else [])
         with _Server(args.port, app) as server:
             _log.info("explorer at http://%s:%d (Ctrl-C to stop)", HOST, args.port)
+            if args.public:
+                _log.info(
+                    "public mode: short wallet ids, reload off, current stored sets only, "
+                    "capped queries, no local paths in responses"
+                )
             refresher.start()
             try:
                 server.serve_forever()
