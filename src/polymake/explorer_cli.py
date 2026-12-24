@@ -18,22 +18,25 @@ import asyncio
 import json
 import logging
 import sys
+import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+from uuid import UUID
 
 from polymake._cli import ConfigError, SystemClock, configure_stderr_logging
 from polymake.backtest.config import FollowingConfig
 from polymake.contracts.clock import Clock
 from polymake.contracts.plugins import PluginRef
+from polymake.contracts.store import StoredEvent
 from polymake.events.base import EventBase
 from polymake.events.book import BAND_LOOKBACK, BandEvent
 from polymake.events.feed import FeedStatus
-from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
+from polymake.events.market import MarketDiscovered, MarketInfo, MarketLifecycleChanged
 from polymake.events.order import FillLevel, OrderFilled, OrderIntent, OrderRejected
 from polymake.events.position import PositionSettled
 from polymake.events.risk import RiskDecision
@@ -44,6 +47,7 @@ from polymake.events.wallet import (
     WalletPositionsFetched,
     WalletTradesFetched,
 )
+from polymake.explorer.fresh import SET_MAX_AGE, STORE_MAX_AGE, Refresher, Source, stale
 from polymake.explorer.paper import Fee, Limits, Marks, PaperBook
 from polymake.explorer.strategies import StrategySpec, strategy_detail, strategy_rows
 from polymake.explorer.views import (
@@ -99,9 +103,35 @@ class _Paper:
     kill: bool
     sets: tuple[SmartWalletSet, ...] = ()
     """The followed smart sets the paper run stored."""
+    seq: int = 0
+    """The newest stored event folded; a refresh reads only those after it."""
+    last_id: UUID | None = None
+    """That event's id: a store holding another one there was replaced."""
+    feed: tuple[FeedStatus, ...] = ()
+    markets: Mapping[str, MarketInfo] = field(default_factory=dict[str, MarketInfo])
+    """Each token's market."""
+    newest_at: datetime | None = None
+    """When the store's newest event was written."""
+    version: int = 0
+    """Goes up when what the page shows changes (not with the marks' ages alone)."""
+    view: tuple[object, ...] = ()
 
 
 _NO_PAPER = _Paper(None, "no paper config (--paper-config)", None, False)
+
+
+@dataclass(frozen=True)
+class _Seen:
+    """What the wallets and recording stores held when last read."""
+
+    wallets_seq: int = 0
+    wallets_at: datetime | None = None
+    markets: tuple[EventBase, ...] = ()
+    """The recording's market events, in replay order."""
+    recording_seq: int = 0
+    """The newest market event read; a check reads only those after it."""
+    recording_id: UUID | None = None
+    recording_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -113,35 +143,94 @@ class _Loaded:
     paper: _Paper
     sets: Mapping[str, Sequence[SmartWalletSet]]
     """Stored smart sets per scorer label, newest first."""
+    seen: _Seen = _Seen()
+    refreshed_at: datetime | None = None
+    """The last successful paper refresh (or load)."""
+    checked_at: datetime | None = None
+    """The last successful check of the wallets and recording stores (or load)."""
 
 
 def _midnight(d: date) -> datetime:
     return datetime.combine(d, time(), tzinfo=UTC)
 
 
-_Read = tuple[History, list[SmartWalletSet], Sequence[EventBase], bool]
+_CHUNK = timedelta(minutes=15)
+_NEWEST_WITHIN = timedelta(hours=6)
+"""How far back the newest event of the paper and recording stores is looked for."""
+_WALLETS_WITHIN = timedelta(days=7)
+_MARKET_TYPES: list[type[EventBase]] = [MarketDiscovered, MarketLifecycleChanged]
 
 
-async def _read(cfg: WalletsConfig, clock: Clock) -> _Read:
+async def _newest_at(store: SqliteEventStore, now: datetime, within: timedelta) -> datetime | None:
+    """When the store's newest event was written, if its ``ts`` is within ``within``."""
+    last = await store.last_seq()
+    found = [se.recorded_at async for se in store.replay(start=now - within, after_seq=last - 1)]
+    return max(found, default=None)
+
+
+async def _stored_after(
+    store: SqliteEventStore, types: Sequence[type[EventBase]], seq: int, event_id: UUID | None
+) -> list[StoredEvent] | None:
+    """The stored events of ``types`` after ``seq`` (the last one read, ``event_id``), in write
+    order; ``None`` if the store no longer holds that event there (it was replaced)."""
+    found = [se async for se in store.replay(types=types, after_seq=max(seq - 1, 0))]
+    found.sort(key=lambda se: se.seq)
+    if seq == 0:
+        return found
+    if not found or found[0].seq != seq or found[0].event.event_id != event_id:
+        return None
+    return found[1:]
+
+
+_Wallets = tuple[History, list[SmartWalletSet], int, datetime | None]
+
+
+async def _read_wallets(cfg: WalletsConfig, clock: Clock, seen: int | None) -> _Wallets | None:
+    """The wallets store folded, with its last seq; ``None`` if that is still ``seen``."""
+    now = clock.now()
     store = await SqliteEventStore.open_read_only(cfg.store_path, clock=clock)
     try:
+        seq = await store.last_seq()
+        if seq == seen:
+            return None
         types = [WalletPositionsFetched, WalletTradesFetched, ClosesResolved, SmartWalletSet]
         events = [se.event async for se in store.replay(types=types)]
+        at = await _newest_at(store, now, _WALLETS_WITHIN)
     finally:
         await store.close()
-    history = fold(events)
     sets = [e for e in events if isinstance(e, SmartWalletSet)]
+    return fold(events), sets, seq, at
+
+
+async def _read_recording(cfg: WalletsConfig, clock: Clock, seen: _Seen) -> tuple[_Seen, bool]:
+    """``seen`` plus the market events stored after it; ``False`` if the store is not reachable."""
     path = cfg.recording_store_path
     if path is None or not path.is_file():
         _log.warning("recording store %s not reachable: no recorded markets or results", path)
-        return history, sets, [], False
+        return replace(seen, recording_at=None), False
+    now = clock.now()
     rec = await SqliteEventStore.open_read_only(path, clock=clock)
     try:
-        types = [MarketDiscovered, MarketLifecycleChanged]
-        markets = [se.event async for se in rec.replay(types=types)]
+        found = await _stored_after(rec, _MARKET_TYPES, seen.recording_seq, seen.recording_id)
+        if found is None:
+            _log.warning("recording store %s was replaced: reading it whole", path)
+            seen = replace(seen, markets=(), recording_seq=0, recording_id=None)
+            found = await _stored_after(rec, _MARKET_TYPES, 0, None) or []
+        at = await _newest_at(rec, now, _NEWEST_WITHIN)
     finally:
         await rec.close()
-    return history, sets, markets, True
+    if not found:
+        return replace(seen, recording_at=at), True
+    # a stable sort by ts keeps replay's (ts, seq) order across reads
+    markets = sorted((*seen.markets, *(se.event for se in found)), key=lambda e: e.ts)
+    last = found[-1]
+    return replace(
+        seen,
+        markets=tuple(markets),
+        recording_seq=last.seq,
+        recording_id=last.event.event_id,
+        recording_at=at,
+    ), True
 
 
 def strategy_spec(f: FollowingConfig) -> StrategySpec:
@@ -168,42 +257,45 @@ def _sell_fee(cfg: PaperConfig) -> Fee:
     return fee
 
 
-async def _read_paper(cfg: PaperConfig, clock: Clock) -> _Paper:
-    # before any read, as ``polymake-paper status``: every event before it is then read
-    now = clock.now()
-    store = await SqliteEventStore.open_read_only(cfg.store_path, clock=clock)
-    try:
-        stored = [se async for se in store.replay(types=_PAPER_TYPES)]
-        # write order, not ts order, as the paper run restores
-        events = [se.event for se in sorted(stored, key=lambda se: se.seq)]
-        limits = {
-            f.name: Limits(s.bankroll, s.max_open)
-            for f in cfg.followings
-            for s in [cfg.settings_for(f.name)]
-        }
-        default = Limits(cfg.portfolio.bankroll, cfg.portfolio.max_open)
-        book = PaperBook(events, limits, default, _sell_fee(cfg))
-        markets = markets_by_token(events)
-        bands: dict[str, list[BandEvent]] = {}
+async def _band(store: SqliteEventStore, token_id: str, now: datetime) -> list[BandEvent]:
+    """What ``stored_marks`` needs of the token's band events in ``[now - BAND_LOOKBACK, now)``.
 
-        async def band(token_id: str | None) -> list[BandEvent]:
-            if token_id is None:
-                return []
-            if token_id not in bands:
-                read = store.read_book(token_id, start=now - BAND_LOOKBACK, end=now)
-                bands[token_id] = [e async for e in read]
-            return bands[token_id]
+    ``book_at`` seeds a fresh book at every snapshot, so the events from the newest snapshot on
+    give the same book. Without a snapshot there is no book, and only the newest events count
+    (for the age and the notes): they are looked for 15 min at a time, newest first.
+    """
+    band = [e async for e in store.read_book_from_snapshot(token_id, at=now)]
+    end = now
+    while not band and end > now - BAND_LOOKBACK:
+        start = max(end - _CHUNK, now - BAND_LOOKBACK)
+        band = [e async for e in store.read_book(token_id, start=start, end=end)]
+        end = start
+    return band
 
-        books: dict[str, tuple[list[BandEvent], list[BandEvent]]] = {}
-        for tok in book.open_tokens():
-            info = markets.get(tok)
-            books[tok] = (await band(tok), await band(None if info is None else sibling(info, tok)))
-    finally:
-        await store.close()
-    feed = [e for e in events if isinstance(e, FeedStatus)]
-    sets = tuple(e for e in events if isinstance(e, SmartWalletSet))
+
+async def _marks(
+    store: SqliteEventStore,
+    tokens: Sequence[str],
+    markets: Mapping[str, MarketInfo],
+    feed: Sequence[FeedStatus],
+    now: datetime,
+) -> Marks:
+    """``polymake-paper status``'s marks of ``tokens`` (``stored_marks``), as of ``now``."""
+    bands: dict[str, list[BandEvent]] = {}
+
+    async def band(token_id: str | None) -> list[BandEvent]:
+        if token_id is None:
+            return []
+        if token_id not in bands:
+            bands[token_id] = await _band(store, token_id, now)
+        return bands[token_id]
+
+    books: dict[str, tuple[list[BandEvent], list[BandEvent]]] = {}
+    for tok in tokens:
+        info = markets.get(tok)
+        books[tok] = (await band(tok), await band(None if info is None else sibling(info, tok)))
     found = stored_marks(books, at=now, feed_events=feed)
-    marks = Marks(
+    return Marks(
         as_of=now,
         max_age=MARK_MAX_AGE,
         bids=found.bids,
@@ -213,7 +305,58 @@ async def _read_paper(cfg: PaperConfig, clock: Clock) -> _Paper:
         },
         notes=found.notes,
     )
-    return _Paper((book, marks), None, str(cfg.store_path), cfg.kill_path.exists(), sets)
+
+
+async def _read_paper(cfg: PaperConfig, clock: Clock, prev: _Paper | None = None) -> _Paper:
+    """The paper store's views. With ``prev``'s book, only the events stored after it are
+    folded, into a copy (requests may still be reading ``prev``)."""
+    # before any read, as ``polymake-paper status``: every event before it is then read
+    now = clock.now()
+    base = prev if prev is not None and prev.book is not None else _NO_PAPER
+    store = await SqliteEventStore.open_read_only(cfg.store_path, clock=clock)
+    try:
+        # write order, not ts order, as the paper run restores
+        found = await _stored_after(store, _PAPER_TYPES, base.seq, base.last_id)
+        if found is None:
+            _log.warning("paper store %s was replaced: reading it whole", cfg.store_path)
+            base = _NO_PAPER
+            found = await _stored_after(store, _PAPER_TYPES, 0, None) or []
+        events = [se.event for se in found]
+        if base.book is None:
+            limits = {
+                f.name: Limits(s.bankroll, s.max_open)
+                for f in cfg.followings
+                for s in [cfg.settings_for(f.name)]
+            }
+            default = Limits(cfg.portfolio.bankroll, cfg.portfolio.max_open)
+            book = PaperBook(events, limits, default, _sell_fee(cfg))
+        else:
+            book = base.book[0].copy()
+            book.extend(events)
+        feed = (*base.feed, *(e for e in events if isinstance(e, FeedStatus)))
+        markets = {**base.markets, **markets_by_token(events)}
+        marks = await _marks(store, book.open_tokens(), markets, feed, now)
+        newest_at = await _newest_at(store, now, _NEWEST_WITHIN)
+    finally:
+        await store.close()
+    kill = cfg.kill_path.exists()
+    seq = found[-1].seq if found else base.seq
+    view = (seq, kill, sorted(marks.bids.items()), sorted(marks.marked_at), marks.notes)
+    version = 0 if prev is None else prev.version
+    return _Paper(
+        (book, marks),
+        None,
+        str(cfg.store_path),
+        kill,
+        (*base.sets, *(e for e in events if isinstance(e, SmartWalletSet))),
+        seq=seq,
+        last_id=found[-1].event.event_id if found else base.last_id,
+        feed=feed,
+        markets=markets,
+        newest_at=newest_at,
+        version=version if prev is not None and prev.view == view else version + 1,
+        view=view,
+    )
 
 
 def _load_paper(cfg: PaperConfig | None, clock: Clock) -> _Paper:
@@ -234,34 +377,169 @@ def _load_paper(cfg: PaperConfig | None, clock: Clock) -> _Paper:
 class App:
     """The loaded data and the JSON routes."""
 
-    def __init__(self, cfg: WalletsConfig, clock: Clock, paper: PaperConfig | None = None) -> None:
+    def __init__(
+        self,
+        cfg: WalletsConfig,
+        clock: Clock,
+        paper: PaperConfig | None = None,
+        *,
+        refresh_seconds: float = 0,
+    ) -> None:
         self._cfg = cfg
+        self._refresh_seconds = refresh_seconds
+        """How often ``main``'s refresher runs ``refresh_paper``; 0: never."""
         self._paper_cfg = paper
         self._strategies = (
             () if paper is None else tuple(strategy_spec(f) for f in paper.followings)
         )
         self._clock = clock
         self._data: _Loaded | None = None
+        self._lock = threading.Lock()
+        """Held by whatever builds a new state (load, refreshes); requests never take it."""
+        self._failed: dict[str, datetime] = {}
+        """When each refresh job last failed, until it next succeeds."""
 
     @property
     def scorers(self) -> list[str]:
         return [f"{r.definition_id}@{r.version}" for r in self._cfg.scorers]
 
     def load(self) -> None:
-        began = self._clock.now()
-        history, sets, markets, recording = asyncio.run(_read(self._cfg, self._clock))
-        catalog = Catalog(markets, history.trades, history.positions)
-        explorer = Explorer(catalog, history.trades, history.positions, history.capped)
-        paper = _load_paper(self._paper_cfg, self._clock)
-        loaded = _Loaded(history, explorer, recording, self._clock.now(), paper, stored_sets(sets))
-        self._data = loaded  # one assignment: a request sees the old or the new state
+        with self._lock:
+            began = self._clock.now()
+            wallets, (seen, recording) = asyncio.run(self._read_stores(_Seen(), None))
+            if wallets is None:
+                raise RuntimeError("the wallets store was not read")
+            history, sets, seq, at = wallets
+            seen = replace(seen, wallets_seq=seq, wallets_at=at)
+            catalog = Catalog(seen.markets, history.trades, history.positions)
+            explorer = Explorer(catalog, history.trades, history.positions, history.capped)
+            paper = _load_paper(self._paper_cfg, self._clock)
+            now = self._clock.now()
+            sets_by = stored_sets(sets)
+            loaded = _Loaded(history, explorer, recording, now, paper, sets_by, seen, now, now)
+            self._data = loaded  # one assignment: a request sees the old or the new state
         _log.info(
             "loaded %d wallets, %d recorded market events, %d paper portfolios in %.1f s",
             len(explorer.wallets),
-            len(markets),
+            len(seen.markets),
             0 if paper.book is None else len(paper.book[0].names),
             (self._clock.now() - began).total_seconds(),
         )
+
+    async def _read_stores(
+        self, seen: _Seen, wallets_seq: int | None
+    ) -> tuple[_Wallets | None, tuple[_Seen, bool]]:
+        wallets = await _read_wallets(self._cfg, self._clock, wallets_seq)
+        return wallets, await _read_recording(self._cfg, self._clock, seen)
+
+    def _failure(self, what: str) -> None:
+        last = self.data.refreshed_at
+        _log.exception("%s failed; keeping the data of %s", what, last and last.isoformat())
+        self._failed[what] = self._clock.now()
+
+    def refresh_paper(self) -> bool:
+        """Fold the paper events stored since the last read and recompute the marks.
+
+        A failure keeps the previous state; ``False`` then.
+        """
+        if self._paper_cfg is None:
+            return True
+        with self._lock:
+            data = self.data
+            try:
+                if data.paper.book is None:
+                    paper = _load_paper(self._paper_cfg, self._clock)
+                else:
+                    paper = asyncio.run(_read_paper(self._paper_cfg, self._clock, data.paper))
+            except Exception:
+                self._failure("paper refresh")
+                return False
+            self._data = replace(data, paper=paper, refreshed_at=self._clock.now())
+            self._failed.pop("paper refresh", None)
+        return True
+
+    def refresh_stores(self) -> bool:
+        """Reload the wallets store if it changed and read the recording's new market events.
+
+        A failure keeps the previous state; ``False`` then.
+        """
+        with self._lock:
+            data = self.data
+            try:
+                found = asyncio.run(self._read_stores(data.seen, data.seen.wallets_seq))
+                wallets, (seen, recording) = found
+                now = self._clock.now()
+                history, sets_by = data.history, data.sets
+                if wallets is not None:
+                    history, sets, seq, at = wallets
+                    sets_by = stored_sets(sets)
+                    seen = replace(seen, wallets_seq=seq, wallets_at=at)
+                same = (seen.recording_seq, seen.recording_id)
+                if wallets is None and same == (data.seen.recording_seq, data.seen.recording_id):
+                    loaded = replace(data, seen=seen, recording=recording, checked_at=now)
+                else:
+                    catalog = Catalog(seen.markets, history.trades, history.positions)
+                    ex = Explorer(catalog, history.trades, history.positions, history.capped)
+                    loaded = replace(
+                        data,
+                        history=history,
+                        explorer=ex,
+                        recording=recording,
+                        loaded_at=now,
+                        sets=sets_by,
+                        seen=seen,
+                        checked_at=now,
+                    )
+            except Exception:
+                self._failure("store check")
+                return False
+            self._data = loaded
+            self._failed.pop("store check", None)
+        return True
+
+    def _health(self) -> object:
+        data = self.data
+        now = self._clock.now()
+        newest_set = max((s.payload.as_of for ss in data.sets.values() for s in ss), default=None)
+        paper = data.paper
+        # the paper run writes books more often than events: in quiet hours only books
+        marks = () if paper.book is None else paper.book[1].newest.values()
+        paper_at = max((t for t in (paper.newest_at, *marks) if t is not None), default=None)
+        sources: list[Source] = []
+        if self._paper_cfg is not None:
+            hint = "Quiet markets can do this; if it lasts, check `polymake-paper run`."
+            label = "paper store's newest event or open-position book"
+            sources.append(Source(label, paper_at, STORE_MAX_AGE, hint))
+        if self._cfg.recording_store_path is not None:
+            rec_at = data.seen.recording_at
+            hint = "Is the recorder running?"
+            sources.append(Source("recording's newest event", rec_at, STORE_MAX_AGE, hint))
+        hint = "Did the daily polymake-wallets score run?"
+        sources.append(Source("newest smart set (as of)", newest_set, SET_MAX_AGE, hint))
+
+        def iso(t: datetime | None) -> str | None:
+            return None if t is None else t.isoformat()
+
+        return {
+            "now": now.isoformat(),
+            "loaded_at": data.loaded_at.isoformat(),
+            "refreshed_at": iso(data.refreshed_at),
+            "checked_at": iso(data.checked_at),
+            "refresh_seconds": self._refresh_seconds,
+            "stores_seconds": _STORES_EVERY if self._refresh_seconds > 0 else 0,
+            "failed": [{"what": w, "at": t.isoformat()} for w, t in self._failed.items()],
+            "paper": {"seq": paper.seq, "version": paper.version},
+            "wallets_seq": data.seen.wallets_seq,
+            "recording_seq": data.seen.recording_seq,
+            "newest": {
+                "paper": iso(paper_at),
+                "paper_events": iso(paper.newest_at),
+                "recording": iso(data.seen.recording_at),
+                "wallets": iso(data.seen.wallets_at),
+                "smart_set_as_of": iso(newest_set),
+            },
+            "stale": stale(now, sources),
+        }
 
     @property
     def data(self) -> _Loaded:
@@ -356,6 +634,8 @@ class App:
 
     def handle(self, path: str, q: Mapping[str, str]) -> object:
         """The JSON body for a GET on ``path``; ``KeyError`` for an unknown route."""
+        if path == "/api/health":
+            return self._health()
         if path == "/api/strategies":
             return self._strategy(None)
         if path.startswith("/api/strategy/"):
@@ -494,6 +774,9 @@ class _Server(ThreadingHTTPServer):
         self.app = app
 
 
+_STORES_EVERY = 600
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="polymake-explorer",
@@ -513,6 +796,14 @@ def _parser() -> argparse.ArgumentParser:
         help="a polymake-paper config: its store (if it exists) fills Strategies and Paper",
     )
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--refresh-seconds",
+        type=float,
+        default=60,
+        metavar="S",
+        help="fold new paper events and recompute marks every S seconds, and check the wallets "
+        f"and recording stores every {_STORES_EVERY // 60} min; 0 turns both off (data as loaded)",
+    )
     return parser
 
 
@@ -526,14 +817,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     teardown = configure_stderr_logging()
     try:
-        app = App(cfg, SystemClock(), paper)
+        app = App(cfg, SystemClock(), paper, refresh_seconds=args.refresh_seconds)
         app.load()
+        jobs = [(args.refresh_seconds, app.refresh_paper), (_STORES_EVERY, app.refresh_stores)]
+        refresher = Refresher(jobs if args.refresh_seconds > 0 else [])
         with _Server(args.port, app) as server:
             _log.info("explorer at http://%s:%d (Ctrl-C to stop)", HOST, args.port)
+            refresher.start()
             try:
                 server.serve_forever()
             except KeyboardInterrupt:
                 _log.info("stopped")
+            finally:
+                refresher.stop()
         return 0
     except Exception:
         _log.exception("polymake-explorer failed")

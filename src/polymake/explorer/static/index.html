@@ -78,6 +78,7 @@
   .note { color: var(--muted); font-size: 12px; margin-top: 10px; }
   ul.notes { padding-left: 18px; } ul.notes li { margin: 3px 0; }
   .err { color: var(--lost); padding: 10px 18px; }
+  .stale-banner { color: var(--lost); background: var(--chip); padding: 8px 18px; border-bottom: 1px solid var(--line); }
   .cards { display: flex; flex-direction: column; gap: 8px; padding: 10px; }
   #list > h3 { padding: 0 10px; }
   .card { border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; cursor: pointer; }
@@ -118,6 +119,7 @@
 <header>
   <h1>p0lymaker · smart-wallet explorer</h1>
   <span class="status" id="status">loading…</span>
+  <span class="status" id="fresh" title="Paper events and marks refresh every minute; the wallets and recording stores are checked every 10 min"></span>
   <button id="reload" title="Re-read the wallets, recording and paper stores">Reload data</button>
 </header>
 <p class="tagline">A research platform for Polymarket sports markets. It finds the most profitable wallets ("smart money"), turns their positions into copy-trading strategies, and tests those strategies with live paper trading, without real money. Browse the strategies, the wallets they follow, the markets those wallets trade on, and how each paper portfolio is doing.</p>
@@ -130,6 +132,7 @@
   <label>to (inclusive) <input type="date" id="end"></label>
   <button class="primary" id="apply">Apply</button>
 </div>
+<div id="stale" class="stale-banner" hidden></div>
 <div id="error" class="err" hidden></div>
 <div class="tabs"><button id="tab-strategies" class="on">Strategies</button><button id="tab-wallets">Wallets</button><button id="tab-markets">Markets</button><button id="tab-paper">Paper Trading</button></div>
 <section class="pane" id="page"></section>
@@ -142,7 +145,7 @@
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const state = { tab: "strategies", rows: [], sorts: {}, selected: null, meta: null,
-                listFilter: { q: "", league: "", recorded: true }, strategies: null, strategy: null };
+                listFilter: { q: "", league: "", recorded: true }, strategies: null, strategy: null, bg: false };
 
 function money(v, signed) {
   if (v === null || v === undefined) return "–";
@@ -298,7 +301,7 @@ function renderListKeepFocus(id) {
 
 async function loadList() {
   showError(null);
-  $("list").innerHTML = `<div class="empty">loading…</div>`;
+  if (!state.bg) $("list").innerHTML = `<div class="empty">loading…</div>`;
   try {
     if (state.tab === "paper") {
       state.paper = await api("/api/paper");
@@ -485,7 +488,7 @@ function paperTable(el, cols, rows, sk, empty) {
 async function openPaper(name) {
   state.selected = name; renderList(); history.replaceState(null, "", "#paper=" + encodeURIComponent(name));
   const d = $("detail");
-  d.innerHTML = `<div class="empty">loading…</div>`;
+  if (!state.bg) d.innerHTML = `<div class="empty">loading…</div>`;
   try {
     const p = await api("/api/paper", { portfolio: name });
     const days = p.realized_by_day.map((x) => `${esc(x.day)} <span class="${cls(x.pnl)}">${usd(x.pnl, true)}</span>`).join(" · ");
@@ -509,9 +512,9 @@ async function openPaper(name) {
         <li>Unrealized is value at the bid less cost and entry fees; "if sold now" also takes off the taker fee to sell at the bid.</li>
         <li>A position without a fresh bid ("-": no usable book or stale; "no bid") is valued at cost (unrealized = −entry fees)${p.unmarked ? `: ${p.unmarked} open position(s) now` : ""}.</li>
         ${state.paper.mark_notes.map((n) => `<li>${esc(n)}</li>`).join("")}
-        <li>Data as loaded; "Reload data" re-reads the store.</li>
+        <li>${cadence()}; "Reload data" re-reads every store.</li>
       </ul>`;
-    state.sorts.pos = null; state.sorts.trades = null;
+    if (!state.bg) { state.sorts.pos = null; state.sorts.trades = null; }
     paperTable($("ppos"), posCols, p.positions, "pos", "No open positions.");
     paperTable($("ptrades"), tradeCols, p.trades, "trades", "No closed trades yet.");
   } catch (e) { d.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
@@ -556,7 +559,7 @@ async function strategies() {
 }
 async function listStrategies() {
   const el = $("page");
-  el.innerHTML = `<div class="crumbs"><b>Strategies</b></div><div class="empty">loading…</div>`;
+  if (!state.bg) el.innerHTML = `<div class="crumbs"><b>Strategies</b></div><div class="empty">loading…</div>`;
   showError(null);
   try {
     const p = await strategies();
@@ -596,7 +599,7 @@ async function openStrategy(name, sub) {
   try {
     const all = await strategies();
     if (!state.strategy || state.strategy.name !== name) {
-      el.innerHTML = `<div class="crumbs"><a href="#strategies">Strategies</a> › ${esc(name)}</div><div class="empty">loading…</div>`;
+      if (!state.bg) el.innerHTML = `<div class="crumbs"><a href="#strategies">Strategies</a> › ${esc(name)}</div><div class="empty">loading…</div>`;
       const fetched = await api("/api/strategy/" + encodeURIComponent(name));
       const now = strategyHash(location.hash);
       if (!now || now.name !== name) return;  // the user moved on while it loaded
@@ -633,9 +636,9 @@ async function openStrategy(name, sub) {
       <div class="note">One point per UTC day: the running total of realized P&L at the day's end (hover for that day's P&L and number of closes). Realized = the closed trades' P&L plus the open positions'
       partial exits. Marks as of ${when(all.marks_as_of)} UTC, as in polymake-paper status: the best bid of the book stored in the
       last 2 h, only if its newest event is at most 15 min old; otherwise the position is at cost. "If sold now" also takes off the
-      taker fee to sell at the bid. ${(all.mark_notes || []).map(esc).join(" ")} Data as loaded; "Reload data" re-reads the stores.</div>`;
+      taker fee to sell at the bid. ${(all.mark_notes || []).map(esc).join(" ")} ${cadence()}; "Reload data" re-reads every store.</div>`;
     drawChart($("schart"), s.daily);
-    state.sorts.pos = null; state.sorts.trades = null;
+    if (!state.bg) { state.sorts.pos = null; state.sorts.trades = null; }
     paperTable($("spos"), posCols, s.positions, "pos", "No open positions.");
     paperTable($("strades"), stratTradeCols, s.trades, "trades", "No closed trades yet.");
   } catch (e) {
@@ -727,8 +730,7 @@ async function init() {
     const start = new Date(Date.parse(end) - 7 * 864e5).toISOString().slice(0, 10);
     $("start").value = m.trades_from && m.trades_from > start ? m.trades_from : start;
     $("end").value = end;
-    $("status").textContent = `data loaded ${when(m.loaded_at)} UTC · trades ${m.trades_from} → ${m.trades_to}` +
-      (m.recording ? "" : " · recording store not reachable: no kickoffs or results");
+    metaStatus(m);
     const [kind, id] = location.hash.slice(1).split("=");
     if (kind === "wallet" && id) switchTab("wallets", id);
     else if (kind === "market" && id) switchTab("markets", id);
@@ -756,7 +758,69 @@ $("reload").onclick = async () => {
   }
   catch (e) { showError(e); }
 };
+// --- freshness: the server refreshes in the background; show it and re-render paper views ---
+function metaStatus(m) {
+  $("status").textContent = `data loaded ${when(m.loaded_at)} UTC · trades ${m.trades_from} → ${m.trades_to}` +
+    (m.recording ? "" : " · recording store not reachable: no kickoffs or results");
+}
+let lastHealth = null;
+function cadence() {
+  const h = lastHealth;
+  if (!h) return "Refreshed in the background";
+  return h.refresh_seconds ? `Refreshed every ${h.refresh_seconds} s (wallets and recording every ${Math.round(h.stores_seconds / 60)} min)`
+    : "Background refresh is off: data as loaded";
+}
+// Re-render the open paper view in place: no placeholders, same sorting and scroll.
+async function rerender() {
+  const panes = ["list", "detail", "page"].map((id) => [id, $(id).scrollTop]);
+  const y = window.scrollY;
+  state.bg = true;
+  try {
+    if (state.tab === "strategies") {
+      const t = strategyHash(location.hash);
+      await (t ? openStrategy(t.name, t.sub) : listStrategies());
+    } else if (state.tab === "paper") {
+      await loadList();
+      if (state.selected) await openPaper(state.selected);
+    }
+  } finally { state.bg = false; }
+  for (const [id, top] of panes) $(id).scrollTop = top;
+  window.scrollTo(0, y);
+}
+async function pollHealth() {
+  let h;
+  try {
+    const res = await fetch("/api/health");
+    if (!res.ok) throw new Error(res.statusText);
+    h = await res.json();
+  } catch {
+    $("stale").hidden = false; $("stale").textContent = "The explorer server is not answering.";
+    return;
+  }
+  const off = !h.refresh_seconds;
+  const notes = off ? [`Background refresh is off (--refresh-seconds 0): data as loaded ${when(h.loaded_at)} UTC; "Reload data" re-reads the stores.`]
+    : h.stale.length ? ["Stale data: " + h.stale.join(" · ")] : [];
+  $("stale").hidden = !notes.length;
+  $("stale").textContent = notes.join("");
+  $("fresh").textContent = (off ? "" : `· refreshed ${when(h.refreshed_at)} UTC`) +
+    h.failed.map((f) => ` · ${f.what} failed ${when(f.at)} UTC (see the server log)`).join("");
+  const prev = lastHealth; lastHealth = h;
+  if (!prev || !state.meta) return;
+  if (h.loaded_at !== prev.loaded_at) {
+    try {
+      const m = await (await fetch("/api/meta")).json();
+      const picked = $("set").value;
+      state.meta = m; fillSets(); metaStatus(m);
+      if ([...$("set").options].some((o) => o.value === picked)) $("set").value = picked;
+    } catch { h.loaded_at = prev.loaded_at; /* the next poll retries */ }
+  }
+  if (h.paper.version === prev.paper.version && h.paper.seq === prev.paper.seq) return;
+  state.strategies = null; state.strategy = null;
+  await rerender();
+}
 init();
+pollHealth();
+setInterval(pollHealth, 30000);
 </script>
 </body>
 </html>

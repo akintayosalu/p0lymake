@@ -9,12 +9,15 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
+from uuid import UUID
 
 import pytest
 
 from polymake.contracts.plugins import PluginRef
 from polymake.events.base import EventBase
+from polymake.events.book import BAND_LOOKBACK, BandEvent
 from polymake.events.feed import FeedReason, FeedStatus, FeedStatusKind, FeedStatusPayload
+from polymake.events.market import MarketDiscovered, MarketDiscoveredPayload
 from polymake.events.primitives import Component, Side
 from polymake.events.wallet import (
     SmartWalletSet,
@@ -25,10 +28,19 @@ from polymake.events.wallet import (
     WalletTradesPayload,
 )
 from polymake.explorer_cli import App, BadRequest
+from polymake.paper import StoredMarks, stored_marks
 from polymake.paper_config import PaperConfig
 from polymake.store.sqlite import SqliteEventStore
 from polymake.wallets.config import WalletsConfig
-from tests.conftest import RUN1, T0, FixedClock, make_band_delta, make_band_snapshot
+from tests.conftest import (
+    RUN1,
+    T0,
+    FixedClock,
+    make_band_delta,
+    make_band_snapshot,
+    make_discovered,
+    make_lifecycle,
+)
 from tests.explorer.paper_events import FOLLOWINGS, entry, exit_, market, settled, smart_set
 
 H = timedelta(hours=1)
@@ -59,6 +71,7 @@ def _app(
     events: Sequence[EventBase] | None,
     now: Any = NOW,
     followings: Sequence[dict[str, object]] = F1,
+    clock: FixedClock | None = None,
 ) -> App:
     """An app over an empty wallets store and, unless ``events`` is None, a paper store."""
     asyncio.run(_write(tmp / "wallets.sqlite", []))
@@ -72,7 +85,8 @@ def _app(
             "portfolio": {"bankroll": 5000, "max_open": 10},
         }
     )
-    app = App(WalletsConfig(store_path=tmp / "wallets.sqlite"), FixedClock(now), paper)
+    wallets = WalletsConfig(store_path=tmp / "wallets.sqlite")
+    app = App(wallets, clock or FixedClock(now), paper)
     app.load()
     return app
 
@@ -224,6 +238,151 @@ def test_strategies_without_a_paper_store(tmp_path: Path) -> None:
     assert app.handle("/api/wallets", {}) == []
 
 
+# --- fast and fresh: marks from the newest snapshot, background refreshes -------------------
+
+
+async def _status_marks(path: Path, sib: dict[str, str]) -> tuple[StoredMarks, dict[str, datetime]]:
+    """``polymake-paper status``'s marks: every band event of the last 2 h."""
+    store = await SqliteEventStore.open_read_only(path, clock=FixedClock())
+    try:
+
+        async def band(tok: str | None) -> list[BandEvent]:
+            if tok is None:
+                return []
+            return [e async for e in store.read_book(tok, start=NOW - BAND_LOOKBACK, end=NOW)]
+
+        tokens = [f"tok{c}" for c in "ABCDE"]
+        books = {tok: (await band(tok), await band(sib.get(tok))) for tok in tokens}
+    finally:
+        await store.close()
+    newest = {t: max(e.ts for e in (*o, *s)) for t, (o, s) in books.items() if o or s}
+    return stored_marks(books, at=NOW, feed_events=[]), newest
+
+
+def test_marks_equal_polymake_paper_status(tmp_path: Path) -> None:
+    tokens = ["tokA", "tokB", "tokC", "tokD", "tokE"]
+    entries = [e for n, tok in enumerate(tokens) for e in entry(token=tok, n=n)]
+    newer = (("0.6", "100"),), (("0.65", "100"),)
+    bands = [
+        # tokA: the older snapshot is not read, the newer one and the delta after it are
+        make_band_snapshot(ts=NOW - 100 * M),
+        make_band_snapshot(ts=NOW - 90 * M, local_seq=2, bids=newer[0], asks=newer[1]),
+        make_band_delta(ts=NOW - 5 * M, local_seq=3),
+        # tokB: no snapshot in the last 2 h, so no own book: priced by tokA's complement
+        make_band_snapshot(ts=NOW - 3 * H, token_id="tokB"),
+        make_band_delta(ts=NOW - 50 * M, local_seq=2, token_id="tokB"),
+        make_band_delta(ts=NOW - 3 * M, local_seq=3, token_id="tokB"),
+        # tokC (no market): recent deltas, no book (a feed break); tokD stale; tokE nothing
+        make_band_delta(ts=NOW - 50 * M, local_seq=1, token_id="tokC"),
+        make_band_delta(ts=NOW - 3 * M, local_seq=2, token_id="tokC"),
+        make_band_snapshot(ts=NOW - 40 * M, token_id="tokD"),
+    ]
+    app = _app(tmp_path, [market(), *entries, *bands])
+    sib = {"tokA": "tokB", "tokB": "tokA"}
+    ref, newest = asyncio.run(_status_marks(tmp_path / "paper.sqlite", sib))
+
+    body = cast(dict[str, Any], app.handle("/api/paper", {}))
+    assert body["mark_notes"] == list(ref.notes) and len(ref.notes) == 2
+    positions = cast(dict[str, Any], app.handle("/api/paper/f1", {}))["positions"]
+    got = {p["token_id"]: (p["mark"], p["mark_at"], p["mark_state"]) for p in positions}
+    for tok in tokens:
+        bid = ref.bids.get(tok)
+        at = ref.marked_at.get(tok, newest.get(tok))
+        assert got[tok][:2] == (None if bid is None else float(bid), at and at.isoformat())
+    states = [got[t][2] for t in tokens]
+    assert states == ["bid", "bid", "no_book", "stale", "no_book"]
+
+
+def _without_loaded_at(body: object) -> object:
+    if not isinstance(body, dict):
+        return body
+    return {k: v for k, v in cast(dict[str, Any], body).items() if k != "loaded_at"}
+
+
+_PAPER_ROUTES = ["/api/strategies", "/api/strategy/f1", "/api/paper", "/api/paper/f1"]
+FIRST = [market(), *entry(), make_band_snapshot(ts=NOW - 5 * M)]
+LATER = [
+    *exit_(1, "40", "0.70", "0.58", NOW - M),
+    *entry(token="tokB", n=1, at=NOW - M),
+    make_band_snapshot(ts=NOW - 2 * M, token_id="tokB"),
+]
+
+
+def _assert_same_paper_views(app: App, tmp: Path, now: datetime) -> None:
+    fresh = _app(tmp, [], clock=FixedClock(now))  # a new load of the same stores
+    for route in _PAPER_ROUTES:
+        got, want = app.handle(route, {}), fresh.handle(route, {})
+        assert _without_loaded_at(got) == _without_loaded_at(want)
+
+
+def _health(app: App) -> dict[str, Any]:
+    return cast(dict[str, Any], app.handle("/api/health", {}))
+
+
+def test_a_refresh_folds_new_events_and_a_failed_one_keeps_the_state(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = FixedClock(NOW)
+    app = _app(tmp_path, FIRST, clock=clock)
+    version = _health(app)["paper"]["version"]
+    assert app.refresh_paper() and _health(app)["paper"]["version"] == version  # nothing new
+    asyncio.run(_write(tmp_path / "paper.sqlite", LATER))
+    clock.set(NOW + M)
+    assert app.refresh_paper()
+    assert _health(app)["paper"]["version"] == version + 1
+    _assert_same_paper_views(app, tmp_path, NOW + M)
+    (pos,) = cast(dict[str, Any], app.handle("/api/paper/f1", {}))["positions"][1:]
+    assert (pos["outcome"], pos["mark"]) == ("Chelsea", 0.5)
+    before = app.handle("/api/strategy/f1", {})
+
+    for f in tmp_path.glob("paper.sqlite*"):
+        f.unlink()  # the drive went away
+    clock.set(NOW + 2 * M)
+    assert not app.refresh_paper()
+    assert "paper refresh failed" in caplog.text
+    assert app.handle("/api/strategy/f1", {}) == before
+    health = _health(app)
+    assert health["refreshed_at"] == (NOW + M).isoformat()
+    assert health["failed"] == [{"what": "paper refresh", "at": (NOW + 2 * M).isoformat()}]
+
+    asyncio.run(_write(tmp_path / "paper.sqlite", [*FIRST, *LATER]))  # back
+    assert app.refresh_paper()
+    assert _health(app)["failed"] == []
+
+
+def test_a_replaced_paper_store_is_read_whole(tmp_path: Path) -> None:
+    clock = FixedClock(NOW)
+    app = _app(tmp_path, FIRST, clock=clock)
+    for f in tmp_path.glob("paper.sqlite*"):
+        f.unlink()
+    # as many events or more, so its seqs pass the old ones
+    other = [market(), *entry(token="tokB", n=1), *exit_(1, "40", "0.70", "0.58", NOW - M, n=1)]
+    asyncio.run(_write(tmp_path / "paper.sqlite", other))
+    clock.set(NOW + M)
+    assert app.refresh_paper()
+    _assert_same_paper_views(app, tmp_path, NOW + M)
+    (pos,) = cast(dict[str, Any], app.handle("/api/paper/f1", {}))["positions"]
+    assert pos["outcome"] == "Chelsea"
+
+
+@pytest.mark.parametrize(
+    ("band", "paper_stale"),
+    [
+        # the store's events were written at T0, 40 min before now
+        ([], True),
+        # but an open position's book is 5 min old: the run is up, the markets are quiet
+        ([make_band_snapshot(ts=NOW + 5 * M)], False),
+    ],
+)
+def test_the_paper_banner_counts_open_position_books(
+    tmp_path: Path, band: list[EventBase], paper_stale: bool
+) -> None:
+    health = _health(_app(tmp_path, [market(), *entry(), *band], now=NOW + 10 * M))
+    notes = [n for n in health["stale"] if n.startswith("paper store's")]
+    assert bool(notes) is paper_stale
+    assert health["newest"]["paper_events"] == T0.isoformat()
+
+
 # --- wallet sets come from the wallets store, as stored -------------------------------------
 
 W1, W2, W3, W4 = ("0x" + c * 40 for c in "1234")
@@ -279,6 +438,70 @@ def test_stored_sets_listed_newest_first(tmp_path: Path) -> None:
         (str(OLD.event_id), OLD.payload.as_of.isoformat(), 2),
     ]
     assert meta["sets"]["sports_pnl@2"] == []
+
+
+def _recorded_app(tmp: Path, clock: FixedClock) -> App:
+    cfg = WalletsConfig(
+        store_path=tmp / "wallets.sqlite",
+        recording_store_path=tmp / "events.sqlite",
+        scorers=(PNL1,),
+    )
+    app = App(cfg, clock)
+    app.load()
+    return app
+
+
+def renamed(n: int, question: str) -> MarketDiscovered:
+    info = make_discovered().payload.market.model_copy(update={"question": question})
+    payload = MarketDiscoveredPayload(market=info)
+    source = Component.DISCOVERY
+    return MarketDiscovered(event_id=UUID(int=n), ts=T0, source=source, payload=payload)
+
+
+def test_a_store_check_reads_new_and_replaced_recordings_like_a_load(tmp_path: Path) -> None:
+    asyncio.run(_write(tmp_path / "wallets.sqlite", [trades_of(W1), NEW]))
+    asyncio.run(_write(tmp_path / "events.sqlite", []))
+    clock = FixedClock(NOW)
+    app = _recorded_app(tmp_path, clock)
+    q = {"cid": "0xcond1"}
+
+    def same_as_a_load() -> str:
+        fresh = _recorded_app(tmp_path, clock)
+        for route, query in [("/api/markets", {}), ("/api/market", q), ("/api/meta", {})]:
+            got, want = app.handle(route, query), fresh.handle(route, query)
+            assert _without_loaded_at(got) == _without_loaded_at(want)
+        return cast(dict[str, Any], app.handle("/api/market", q))["title"]
+
+    events = [
+        make_discovered(),
+        make_lifecycle(2, ts=T0 + M, from_state="discovered", to_state="watching"),
+    ]
+    asyncio.run(_write(tmp_path / "events.sqlite", events))
+    assert app.refresh_stores()
+    assert same_as_a_load() == "Arsenal vs Chelsea?"
+
+    for f in tmp_path.glob("events.sqlite*"):
+        f.unlink()
+    lifecycle = [
+        make_lifecycle(n, ts=T0 + n * M, from_state="discovered", to_state="watching")
+        for n in (4, 5)
+    ]
+    asyncio.run(_write(tmp_path / "events.sqlite", [renamed(3, "Spurs vs Lakers?"), *lifecycle]))
+    assert app.refresh_stores()
+    assert same_as_a_load() == "Spurs vs Lakers?"
+
+
+def test_a_store_check_reloads_only_a_changed_wallets_store(tmp_path: Path) -> None:
+    app = _wallets_app(tmp_path)
+    loaded_at = app.data.loaded_at
+    assert app.refresh_stores() and app.data.loaded_at is loaded_at  # unchanged: kept
+    newer = stored_set(T0, W2)
+    asyncio.run(_write(tmp_path / "wallets.sqlite", [newer]))
+    assert app.refresh_stores()
+    meta = cast(dict[str, Any], app.handle("/api/meta", {}))
+    assert meta["sets"]["sports_pnl@1"][0]["id"] == str(newer.event_id)
+    rows = cast(list[dict[str, Any]], app.handle("/api/wallets", {}))
+    assert [(r["wallet"], r["rank"]) for r in rows] == [(W2, 1)]
 
 
 @pytest.mark.parametrize(

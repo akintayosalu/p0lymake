@@ -150,6 +150,22 @@ Tests:
 - Timing check (manual, not pytest): the operator runs the explorer on the live store and
   reports the load time. The target is under 15 s for marks.
 
+As built (2026-12-24):
+- The recording's `last_seq` changes every few seconds (trades). So every 10 min the explorer
+  reads only the market events stored after the last one it read. It rebuilds the catalog only
+  when there are new market events or the wallets store changed.
+- A token with no snapshot in the 2 h window has no book. For its age and notes, the newest
+  15-min chunk of its events is read, so the marks still equal `stored_marks`.
+- A store's "newest event" is the `recorded_at` of its highest-seq event, if that event's `ts`
+  is within 6 h (7 days for the wallets store). If not, health shows "none found". For the
+  paper store the banner uses the newer of that and the open positions' newest book event,
+  because in quiet hours the paper run writes only books.
+- A refresh first re-reads the last event it folded. If the store holds another event at that
+  seq (the store was replaced), the store is read whole again. The recording works the same.
+- The page re-renders only when the paper data changed: new events, bids, fresh books or notes.
+  Sorting and scroll are kept. With `--refresh-seconds 0` it shows "refresh off" instead of
+  the stale banner.
+
 **G1 `signals`: disposition observer.** `SignalEngine(..., observer=None)`. When it is set, the
 engine calls it once per (order, following) with `Disposition(following, order_id, disposition,
 signal_id | None)`. Behaviour and `counts` are unchanged.
