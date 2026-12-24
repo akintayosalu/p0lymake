@@ -50,7 +50,7 @@ import sqlite3
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
@@ -60,7 +60,7 @@ from uuid import UUID
 from polymake.contracts.clock import Clock
 from polymake.contracts.store import StoredEvent, StoreFormatError, WrittenStats
 from polymake.events.base import EventBase
-from polymake.events.book import BandDelta, BandEvent, BandSnapshot
+from polymake.events.book import BAND_LOOKBACK, BandDelta, BandEvent, BandSnapshot
 from polymake.events.registry import AnyEvent, dump_event, parse_event
 from polymake.store._book import (
     StoredBandEvent,
@@ -82,6 +82,7 @@ from polymake.store._common import (
     retention_cutoff_us,
     to_us,
     type_names,
+    utc_aware,
     utc_bound,
 )
 
@@ -346,6 +347,15 @@ _BOOK_PAGE_LEVELS = (
 
 _BookCursor = tuple[int, int, int]
 """(ts_us, run_no, local_seq) of the last band event yielded."""
+
+# ``read_book_from_snapshot``: walks the primary key backwards from ``at`` and stops at the
+# first snapshot, so it reads only the ``book_event`` rows newer than that snapshot (no
+# levels, no index; busy tokens get a snapshot about every 10 min).
+_NEWEST_SNAPSHOT = (
+    "SELECT ts_us FROM book_event"
+    " WHERE token_no = ? AND ts_us >= ? AND ts_us < ? AND is_snapshot = 1"
+    " ORDER BY ts_us DESC LIMIT 1"
+)
 
 # Retention (plan T3). Each token's old rows are a prefix of its primary key range, so a
 # step deletes from the front: ``_BOOK_NTH_OLD`` finds the last key of the step (the
@@ -693,6 +703,10 @@ class _Db:
         ).fetchone()
         return None if row is None else (int(row[0]), str(row[1]))
 
+    def newest_snapshot_us(self, *, token_no: int, start_us: int, end_us: int) -> int | None:
+        row = self.con.execute(_NEWEST_SNAPSHOT, (token_no, start_us, end_us)).fetchone()
+        return None if row is None else int(row[0])
+
     def fetch_book_page(
         self, *, token_no: int, cursor: _BookCursor, end_us: int, limit: int
     ) -> list[_BookRow]:
@@ -958,6 +972,35 @@ class SqliteEventStore:
                 )
             if len(page) < batch_size:
                 return
+
+    def read_book_from_snapshot(
+        self, token_id: str, *, at: datetime, lookback: timedelta = BAND_LOOKBACK
+    ) -> AsyncIterator[BandEvent]:
+        """Band events in ``[s, at)``, ``s`` the ``ts`` of the newest snapshot in
+        ``[at - lookback, at)``; nothing without one. An unknown token yields nothing."""
+        if self._closed:
+            raise RuntimeError("SqliteEventStore is closed")
+        end = utc_aware(at, "at")
+        return self._read_book_from_snapshot(
+            token_id, start_us=to_us(end - lookback), end_us=to_us(end)
+        )
+
+    async def _read_book_from_snapshot(
+        self, token_id: str, *, start_us: int, end_us: int
+    ) -> AsyncIterator[BandEvent]:
+        found = await self._run(partial(self._db.book_token, token_id))
+        if found is None:
+            return
+        find = partial(
+            self._db.newest_snapshot_us, token_no=found[0], start_us=start_us, end_us=end_us
+        )
+        snapshot_us = await self._run(find)
+        if snapshot_us is None:
+            return
+        async for event in self._read_book(
+            token_id, start_us=snapshot_us, end_us=end_us, batch_size=1000
+        ):
+            yield event
 
     async def delete_book_before(self, cutoff: datetime, *, max_rows_per_step: int = 20_000) -> int:
         """Delete band events with ``ts`` before ``cutoff`` (exclusive) in bounded steps.

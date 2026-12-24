@@ -23,6 +23,7 @@ __all__ = [
     "retention_cutoff_us",
     "to_us",
     "type_names",
+    "utc_aware",
     "utc_bound",
 ]
 
@@ -47,10 +48,13 @@ def from_us(value: int) -> datetime:
 
 def utc_bound(dt: datetime | None, name: str) -> datetime | None:
     """Validate a replay bound: ``None`` stays open, naive datetimes are rejected."""
-    if dt is None:
-        return None
+    return None if dt is None else utc_aware(dt, f"replay {name}")
+
+
+def utc_aware(dt: datetime, name: str) -> datetime:
+    """``dt`` in UTC; a naive datetime raises ``ValueError`` naming ``name``."""
     if dt.tzinfo is None or dt.utcoffset() is None:
-        raise ValueError(f"replay {name} must be timezone-aware, got naive {dt!r}")
+        raise ValueError(f"{name} must be timezone-aware, got naive {dt!r}")
     return dt.astimezone(UTC)
 
 
