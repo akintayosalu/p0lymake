@@ -75,6 +75,7 @@
   .fills td { font-size: 12px; color: var(--muted); background: var(--bg); }
   .empty { color: var(--muted); padding: 24px; text-align: center; }
   .note { color: var(--muted); font-size: 12px; margin-top: 10px; }
+  ul.notes { padding-left: 18px; } ul.notes li { margin: 3px 0; }
   .err { color: var(--lost); padding: 10px 18px; }
   .cards { display: flex; flex-direction: column; gap: 8px; padding: 10px; }
   .card { border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; cursor: pointer; }
@@ -121,7 +122,7 @@
   <button class="primary" id="apply">Apply</button>
 </div>
 <div id="error" class="err" hidden></div>
-<div class="tabs"><button id="tab-strategies" class="on">Strategies</button><button id="tab-wallets">Wallets</button><button id="tab-markets">Markets</button><button id="tab-paper">Paper</button></div>
+<div class="tabs"><button id="tab-strategies" class="on">Strategies</button><button id="tab-wallets">Wallets</button><button id="tab-markets">Markets</button><button id="tab-paper">Paper Trading</button></div>
 <section class="pane" id="page"></section>
 <main hidden>
   <section class="pane" id="list"></section>
@@ -413,7 +414,8 @@ function renderPaperList() {
         <div><div class="k">Fees</div><div class="v">${usd(r.fees)}</div></div>
         <div><div class="k">Open</div><div class="v">${r.open} / ${r.max_open}</div></div>
       </div></div>`).join("");
-  el.innerHTML = `<div class="subbar"><span class="count">${p.portfolios.length} portfolios · kill switch ${p.kill ? '<b class="lost">ON</b>' : "off"}</span></div>`
+  el.innerHTML = `<div class="lede">Paper trading runs each strategy live against a simulated venue: when a followed wallet makes a qualifying buy, the strategy buys too, filling at the live order book's prices with the exchange's taker fee, but no real order is sent. Each strategy has its own portfolio and risk limits.</div>`
+    + `<div class="subbar"><span class="count">${p.portfolios.length} portfolios · kill switch ${p.kill ? '<b class="lost">ON</b>' : "off"}</span></div>`
     + (cards ? `<div class="cards">${cards}</div>` : `<div class="empty">No portfolios.</div>`);
   el.querySelectorAll(".card[data-k]").forEach((c) => c.onclick = () => openPaper(c.dataset.k));
 }
@@ -491,12 +493,15 @@ async function openPaper(name) {
       ${days ? `<div class="note">Realized by day (UTC): ${days}</div>` : ""}
       <h3>Open positions</h3><div id="ppos"></div>
       <h3>Closed trades</h3><div id="ptrades"></div>
-      <div class="note">Equity is bankroll plus realized P&L (open positions at cost). Realized = the closed trades' P&L plus the
-      open positions' Realized (partial exits). Marks as of ${when(state.paper.marks_as_of)} UTC, as in polymake-paper status: the best bid of
-      the book stored in the last 2 h (own, else the other outcome's complement), only if its newest event is at most 15 min old.
-      Unrealized is value at the bid less cost and entry fees; "if sold now" also takes off the taker fee to sell at the bid.
-      A position without a fresh bid ("-": no usable book or stale; "no bid") is valued at cost (unrealized = −entry fees)${p.unmarked ? `: ${p.unmarked} open position(s) now` : ""}.
-      ${state.paper.mark_notes.map(esc).join(" ")} Data as loaded; "Reload data" re-reads the store.</div>`;
+      <ul class="note notes">
+        <li>Equity is bankroll plus realized P&L (open positions at cost).</li>
+        <li>Realized = the closed trades' P&L plus the open positions' Realized (partial exits).</li>
+        <li>Marks as of ${when(state.paper.marks_as_of)} UTC, as in polymake-paper status: the best bid of the book stored in the last 2 h (own, else the other outcome's complement), only if its newest event is at most 15 min old.</li>
+        <li>Unrealized is value at the bid less cost and entry fees; "if sold now" also takes off the taker fee to sell at the bid.</li>
+        <li>A position without a fresh bid ("-": no usable book or stale; "no bid") is valued at cost (unrealized = −entry fees)${p.unmarked ? `: ${p.unmarked} open position(s) now` : ""}.</li>
+        ${state.paper.mark_notes.map((n) => `<li>${esc(n)}</li>`).join("")}
+        <li>Data as loaded; "Reload data" re-reads the store.</li>
+      </ul>`;
     state.sorts.pos = null; state.sorts.trades = null;
     paperTable($("ppos"), posCols, p.positions, "pos", "No open positions.");
     paperTable($("ptrades"), tradeCols, p.trades, "trades", "No closed trades yet.");
