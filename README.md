@@ -79,8 +79,9 @@ an id, a UTC timestamp and the id of the event that caused them), in two layers:
   order. A component may never emit an event timestamped before its cause. Each event and
   everything it caused is written to the store in one batch.
 
-The backtest feeds recorded events through the same dispatcher, and a restart replays the
-store to rebuild positions, so live paper trading, backtests and recovery share one code path.
+The backtest drives the same components with the same rules over recorded events on a
+simulated clock, and a restart replays the store to rebuild positions, so paper trading,
+backtests and recovery all run the same component code.
 
 ## Design choices
 
