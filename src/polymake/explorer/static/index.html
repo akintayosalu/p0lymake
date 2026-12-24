@@ -131,6 +131,7 @@
   <button id="reload" title="Re-read the wallets, recording and paper stores">Reload data</button>
 </header>
 <p class="tagline">A research platform for Polymarket sports markets. It finds the most profitable wallets ("smart money"), turns their positions into copy-trading strategies, and tests those strategies with live paper trading, without real money. Browse the strategies, the wallets they follow, the markets those wallets trade on, and how each paper portfolio is doing.</p>
+<p class="tagline" id="public-note" hidden>A read-only research snapshot: wallet addresses are shortened.</p>
 <div class="filters">
   <label>Wallet set <select id="scorer"></select></label>
   <label>Stored set <select id="set" title="Sets stored by polymake-wallets score, newest first"></select></label>
@@ -154,6 +155,9 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const state = { tab: "strategies", rows: [], sorts: {}, selected: null, meta: null,
                 listFilter: { q: "", league: "", recorded: true }, strategies: null, strategy: null, bg: false };
+// --public: short wallet ids (no profile link), no reload, the current stored set only, no "all" toggles
+const isPublic = () => !!(state.meta && state.meta.public);
+const reloadNote = () => isPublic() ? "" : '; "Reload data" re-reads every store';
 
 function money(v, signed) {
   if (v === null || v === undefined) return "–";
@@ -394,7 +398,7 @@ function renderWallet(d, w, nav) {
     const s = w.summary;
     const ranks = Object.entries(w.ranks).map(([k, v]) => `<span title="${v.as_of ? "stored set as of " + esc(when(v.as_of)) + " UTC" : "no stored set"}">${esc(k)} <b>${v.rank ? "#" + v.rank : "—"}</b></span>`).join(" · ");
     d.innerHTML = `<h2><span class="mono">${esc(w.wallet)}</span>${cappedBadge(w.capped)}
-        <a href="https://polymarket.com/profile/${encodeURIComponent(w.wallet)}" target="_blank" rel="noopener noreferrer" style="font-size:12px;font-weight:400">Polymarket profile ↗</a></h2>
+        ${isPublic() ? "" : `<a href="https://polymarket.com/profile/${encodeURIComponent(w.wallet)}" target="_blank" rel="noopener noreferrer" style="font-size:12px;font-weight:400">Polymarket profile ↗</a>`}</h2>
       <div class="muted">In wallet sets: ${ranks}</div>
       ${(w.strategies || []).length ? `<div class="muted">In strategies (each one's newest stored set): ${inStrategies(w)}</div>` : ""}
       <div class="tiles">
@@ -564,7 +568,7 @@ async function openPaper(name) {
         <li>Unrealized is value at the bid less cost and entry fees; "if sold now" also takes off the taker fee to sell at the bid.</li>
         <li>A position without a fresh bid ("-": no usable book or stale; "no bid") is valued at cost (unrealized = −entry fees)${p.unmarked ? `: ${p.unmarked} open position(s) now` : ""}.</li>
         ${state.paper.mark_notes.map((n) => `<li>${esc(n)}</li>`).join("")}
-        <li>${cadence()}; "Reload data" re-reads every store.</li>
+        <li>${cadence()}${reloadNote()}.</li>
       </ul>`;
     if (!state.bg) { state.sorts.pos = null; state.sorts.trades = null; }
     paperTable($("ppos"), posCols, p.positions, "pos", "No open positions.");
@@ -699,7 +703,7 @@ async function openStrategy(name, sub) {
       <div class="note">One point per UTC day: the running total of realized P&L at the day's end (hover for that day's P&L and number of closes). Realized = the closed trades' P&L plus the open positions'
       partial exits. Marks as of ${when(all.marks_as_of)} UTC, as in polymake-paper status: the best bid of the book stored in the
       last 2 h, only if its newest event is at most 15 min old; otherwise the position is at cost. "If sold now" also takes off the
-      taker fee to sell at the bid. ${(all.mark_notes || []).map(esc).join(" ")} ${cadence()}; "Reload data" re-reads every store.</div>`;
+      taker fee to sell at the bid. ${(all.mark_notes || []).map(esc).join(" ")} ${cadence()}${reloadNote()}.</div>`;
     drawChart($("schart"), s.daily);
     if (!state.bg) { state.sorts.pos = null; state.sorts.trades = null; }
     const nav = { market: (cid) => go(ctxHash(name, null, cid)), wallet: (w) => go(ctxHash(name, w)) };
@@ -774,7 +778,7 @@ async function renderSignals(el, name, fetched) {
   const listed = v.counts.some((c) => c.outcome === sig.outcome) || !sig.outcome ? v.counts : [...v.counts, { outcome: sig.outcome, n: 0 }];
   const opts = [`<option value="">all outcomes</option>`, ...listed.map((c) => `<option value="${esc(c.outcome)}" ${c.outcome === sig.outcome ? "selected" : ""}>${esc(c.outcome)} (${c.n})</option>`)];
   el.innerHTML = `<div class="sigbar">
-      <label>Orders <select id="sgorders"><option value="set">by wallets in this strategy's set</option><option value="all" ${sig.orders === "all" ? "selected" : ""}>every polled order</option></select></label>
+      <label ${isPublic() ? "hidden" : ""}>Orders <select id="sgorders"><option value="set">by wallets in this strategy's set</option><option value="all" ${sig.orders === "all" ? "selected" : ""}>every polled order</option></select></label>
       <label>Outcome <select id="sgoutcome">${opts.join("")}</select></label>
       <label>Wallet <input id="sgwallet" placeholder="0x…" value="${esc(sig.wallet)}" size="20"></label>
       <label>Seen from <input type="date" id="sgfrom" value="${esc(sig.from)}"></label>
@@ -974,6 +978,8 @@ async function init() {
     $("start").value = m.trades_from && m.trades_from > start ? m.trades_from : start;
     $("end").value = end;
     metaStatus(m);
+    $("reload").hidden = $("scope").closest("label").hidden = m.public;
+    $("public-note").hidden = !m.public;
     const [kind, id] = location.hash.slice(1).split("=");
     if (kind === "wallet" && id) switchTab("wallets", id);
     else if (kind === "market" && id) switchTab("markets", id);
@@ -1041,7 +1047,7 @@ async function pollHealth() {
     return;
   }
   const off = !h.refresh_seconds;
-  const notes = off ? [`Background refresh is off (--refresh-seconds 0): data as loaded ${when(h.loaded_at)} UTC; "Reload data" re-reads the stores.`]
+  const notes = off ? [`Background refresh is off (--refresh-seconds 0): data as loaded ${when(h.loaded_at)} UTC${reloadNote()}.`]
     : h.stale.length ? ["Stale data: " + h.stale.join(" · ")] : [];
   $("stale").hidden = !notes.length;
   $("stale").textContent = notes.join("");

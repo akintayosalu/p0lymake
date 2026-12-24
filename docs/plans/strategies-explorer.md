@@ -286,6 +286,41 @@ Tests:
 - Reload → 404.
 - `as_of=2026-12-01` is ignored.
 
+As built (2026-12-24):
+- Every response (values, keys and 400 messages) passes through one scrub: any `0x` + exactly
+  40 hex becomes `0x6ac5…4b6e`; condition ids (64 hex) stay. A `wallet` param may be short (`…`,
+  `...` or still percent-encoded) or full; it is resolved against the wallets store's wallets and
+  every stored set (wallets store and paper store). Two matches → 400; none → left as is
+  (`/api/wallet` then says unknown, Signals shows no rows).
+- The Polymarket profile link is omitted on the wallet page (it needs the full address).
+- Since 7b there is no `as_of` param: the stored set is fixed to the current one (`set`
+  dropped; `/api/meta` lists only the current set per scorer and `public: true`). `scope` and
+  Signals `orders` are dropped. `limit`, `rank_from` and `rank_to` are capped at 500, parsed as
+  the route parses them (`+9`, ` 9`, `9_000` are capped too). A `start`..`end` window over 90
+  days → 400. Every list in a response is cut at 2,000 items; a dict names its cut lists in
+  `truncated` (the top-level `/api/wallets` and `/api/markets` lists are cut silently). Signals
+  `from`/`to` are not bounded (they only filter rows already held; `limit` caps the rows).
+- Live prices stay on, on a budget: at most 200 new markets and 400 new tokens fetched a minute
+  (token buckets), at most 50 new markets per page view, at most 2,000 markets and 2,000 tokens
+  watched (least recently shown dropped), and a request never waits for a fetch. Over budget, a
+  price shows as cached or unknown. A rejected CLOB batch is marked stale instead of being read
+  token by token.
+- Requests: at most 8 API requests at once (503 "busy" beyond), a 15 s socket timeout. Every
+  response carries a CSP (the page's inline script by its sha256, computed at startup from the
+  page served; `connect-src 'self'`; `frame-ancestors 'none'`), `X-Content-Type-Options:
+  nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Server: explorer`.
+  JSON 200s are `Cache-Control: public, max-age=30`; errors and local mode stay `no-store`.
+- **Open (operator decision):** short ids do not really anonymise. Rows still carry the
+  condition id, token id, exact time and size of each order, and the leaderboard is public, so a
+  wallet can be found on-chain from one bet. Left as is for now.
+- No local paths: Paper's `store` is null, and the paper/replay "missing" reasons are replaced
+  by "no paper data in this snapshot" / "no signal replay in this snapshot" (they can name files
+  or quote exceptions); configured store, kill-file and config paths are replaced if they appear
+  anywhere else. POST and GET `/api/reload` → 404.
+- The page hides Reload, the "Include" (scope) control and Signals' "Orders" select, drops the
+  "Reload data" hints, and shows one line: "A read-only research snapshot: wallet addresses are
+  shortened." A startup log line states public mode. The host stays 127.0.0.1.
+
 ## 5. PRs (one area each, ~400–700 lines incl. tests)
 | PR | Steps | Size | Can start | Parallel with |
 |---|---|---|---|---|
