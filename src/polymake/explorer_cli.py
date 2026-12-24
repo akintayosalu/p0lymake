@@ -5,7 +5,8 @@ then serves ``explorer/static/index.html`` and a small JSON API on 127.0.0.1 onl
 sets are scored in memory per (scorer, as-of day) on first use and cached. With a paper
 config whose store exists, the paper store is read too, read-only and without its lock (safe
 while ``polymake-paper run`` writes it). Top-level module: it wires wallets scoring and the
-paper config to the explorer views. Plan: docs/plans/explorer.md.
+paper config to the explorer views. Plans: docs/plans/explorer.md,
+docs/plans/strategies-explorer.md.
 """
 
 from __future__ import annotations
@@ -25,8 +26,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from polymake._cli import ConfigError, SystemClock, configure_stderr_logging
+from polymake.backtest.config import FollowingConfig
 from polymake.backtest.replay import SimClock
 from polymake.contracts.clock import Clock
+from polymake.contracts.plugins import PluginRef
 from polymake.events.base import EventBase
 from polymake.events.book import BAND_LOOKBACK, BandEvent
 from polymake.events.feed import FeedStatus
@@ -42,17 +45,20 @@ from polymake.events.wallet import (
     WalletTradesFetched,
 )
 from polymake.explorer.paper import Fee, Limits, Marks, PaperBook
+from polymake.explorer.strategies import StrategySpec, strategy_detail, strategy_rows
 from polymake.explorer.views import Catalog, Explorer, Picked, pick
 from polymake.paper import MARK_MAX_AGE, fee_model, markets_by_token, sibling, stored_marks
 from polymake.paper_config import PaperConfig
 from polymake.paper_config import load_config as load_paper_config
+from polymake.signals.rules import describe as describe_rule
 from polymake.store.sqlite import SqliteEventStore
 from polymake.wallets.config import WalletsConfig
 from polymake.wallets.history import History, fold
 from polymake.wallets.score import score_all
+from polymake.wallets.scorers import describe as describe_scorer
 from polymake.wallets_cli import load_config as load_wallets_config
 
-__all__ = ["App", "BadRequest", "main"]
+__all__ = ["App", "BadRequest", "main", "strategy_spec"]
 
 _log = logging.getLogger(__name__)
 _DAY = timedelta(days=1)
@@ -73,6 +79,7 @@ _PAPER_TYPES: tuple[type[EventBase], ...] = (
     OrderRejected,
     PositionSettled,
     FeedStatus,
+    SmartWalletSet,
 )
 
 
@@ -83,6 +90,8 @@ class _Paper:
     """Why there is no book (no paper config, no store, unreadable)."""
     store: str | None
     kill: bool
+    sets: tuple[SmartWalletSet, ...] = ()
+    """The followed smart sets the paper run stored."""
 
 
 _NO_PAPER = _Paper(None, "no paper config (--paper-config)", None, False)
@@ -119,6 +128,19 @@ async def _read(cfg: WalletsConfig, clock: Clock) -> tuple[History, Sequence[Eve
     finally:
         await rec.close()
     return history, markets, True
+
+
+def strategy_spec(f: FollowingConfig) -> StrategySpec:
+    rule = PluginRef(kind="signal_rule", **f.rule.model_dump())
+    scorer = PluginRef(kind="wallet_scorer", **f.set.model_dump())
+    return StrategySpec(
+        name=f.name,
+        rule_ref=rule,
+        set_ref=scorer,
+        max_rank=f.max_rank,
+        rule=describe_rule(rule),
+        wallet_set=describe_scorer(scorer),
+    )
 
 
 def _sell_fee(cfg: PaperConfig) -> Fee:
@@ -165,6 +187,7 @@ async def _read_paper(cfg: PaperConfig, clock: Clock) -> _Paper:
     finally:
         await store.close()
     feed = [e for e in events if isinstance(e, FeedStatus)]
+    sets = tuple(e for e in events if isinstance(e, SmartWalletSet))
     found = stored_marks(books, at=now, feed_events=feed)
     marks = Marks(
         as_of=now,
@@ -176,7 +199,7 @@ async def _read_paper(cfg: PaperConfig, clock: Clock) -> _Paper:
         },
         notes=found.notes,
     )
-    return _Paper((book, marks), None, str(cfg.store_path), cfg.kill_path.exists())
+    return _Paper((book, marks), None, str(cfg.store_path), cfg.kill_path.exists(), sets)
 
 
 def _load_paper(cfg: PaperConfig | None, clock: Clock) -> _Paper:
@@ -200,6 +223,9 @@ class App:
     def __init__(self, cfg: WalletsConfig, clock: Clock, paper: PaperConfig | None = None) -> None:
         self._cfg = cfg
         self._paper_cfg = paper
+        self._strategies = (
+            () if paper is None else tuple(strategy_spec(f) for f in paper.followings)
+        )
         self._clock = clock
         self._lock = threading.Lock()
         self._sets: dict[tuple[str, date], SmartWalletSet | None] = {}
@@ -292,8 +318,37 @@ class App:
             raise BadRequest(f"unknown portfolio {name}")
         return detail
 
+    def _strategy(self, name: str | None) -> object:
+        """Every strategy's row (``name`` None), else one strategy's page."""
+        data = self.data
+        paper = data.paper
+        if name is None:
+            marks = None if paper.book is None else paper.book[1]
+            return {
+                "available": paper.book is not None,
+                "missing": paper.missing,
+                "kill": paper.kill,
+                "loaded_at": data.loaded_at.isoformat(),
+                "marks_as_of": None if marks is None else marks.as_of.isoformat(),
+                "mark_notes": [] if marks is None else list(marks.notes),
+                "strategies": []
+                if paper.book is None
+                else strategy_rows(*paper.book, paper.sets, self._strategies),
+            }
+        if paper.book is None:
+            raise BadRequest(paper.missing or "no paper store")
+        spec = next((s for s in self._strategies if s.name == name), None)
+        detail = None if spec is None else strategy_detail(*paper.book, paper.sets, spec)
+        if detail is None:
+            raise BadRequest(f"unknown strategy {name!r}")
+        return detail
+
     def handle(self, path: str, q: Mapping[str, str]) -> object:
         """The JSON body for a GET on ``path``; ``KeyError`` for an unknown route."""
+        if path == "/api/strategies":
+            return self._strategy(None)
+        if path.startswith("/api/strategy/"):
+            return self._strategy(unquote(path.removeprefix("/api/strategy/")))
         if path == "/api/paper":
             return self._paper(q.get("portfolio", ""))
         if path.startswith("/api/paper/"):
@@ -439,7 +494,7 @@ def _parser() -> argparse.ArgumentParser:
         "--paper-config",
         type=Path,
         metavar="PATH",
-        help="a polymake-paper config: its store (if it exists) fills the Paper tab",
+        help="a polymake-paper config: its store (if it exists) fills Strategies and Paper",
     )
     parser.add_argument("--port", type=int, default=8765)
     return parser

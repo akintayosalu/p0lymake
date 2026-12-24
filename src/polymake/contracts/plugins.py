@@ -24,6 +24,7 @@ from polymake.events.signal import SetRef, SmartFlowSignalPayload, WalletTradeSe
 from polymake.events.wallet import TokenClose, WalletPosition, WalletScore, WalletTrade
 
 __all__ = [
+    "Description",
     "EntryOrder",
     "PluginRef",
     "RuleSkip",
@@ -44,6 +45,14 @@ class PluginRef(BaseModel):
     kind: Literal["wallet_scorer", "signal_rule", "strategy"]
     definition_id: str
     version: str
+
+
+@dataclass(frozen=True, slots=True)
+class Description:
+    """A versioned definition in plain English, built from its pinned constants."""
+
+    short: str
+    text: str
 
 
 @dataclass(frozen=True)

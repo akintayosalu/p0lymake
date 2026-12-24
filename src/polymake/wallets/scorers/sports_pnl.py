@@ -6,17 +6,23 @@ Thresholds are pinned here for every version (OP6); changing one means a new ver
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
 
-from polymake.contracts.plugins import ScoringInput
+from polymake.contracts.plugins import Description, ScoringInput
 from polymake.events.wallet import WalletPosition, WalletScore
 from polymake.wallets.history import known_at
 from polymake.wallets.parse import league_of
-from polymake.wallets.scorers.common import MarketMakerRule, cost, is_market_maker, net_pnl
+from polymake.wallets.scorers.common import (
+    MarketMakerRule,
+    cost,
+    is_market_maker,
+    leagues_text,
+    net_pnl,
+)
 
-__all__ = ["SportsPnlV1", "SportsPnlV2"]
+__all__ = ["DESCRIPTIONS", "SportsPnlV1", "SportsPnlV2"]
 
 LEAGUES = frozenset({"nba", "nfl", "epl", "lal", "bun", "sea", "fl1", "ucl"})
 LOOKBACK = timedelta(days=180)
@@ -86,3 +92,21 @@ def _select(rows: Sequence[WalletPosition]) -> tuple[int, Decimal, Decimal] | No
     if roi < MIN_ROI or robust < MIN_ROBUST_PNL or is_market_maker(rows, MARKET_MAKER):
         return None
     return n, roi, robust
+
+
+def _describe(ranked_by: str, ranking: str) -> Description:
+    text = (
+        f"Wallets with at least {MIN_MARKETS} markets in the last {LOOKBACK.days} days across "
+        f"{leagues_text(LEAGUES)}, ROI of at least {MIN_ROI:.0%}, profit minus their best "
+        f"market of at least ${MIN_ROBUST_PNL:,.0f}, and not a market maker "
+        f"({MARKET_MAKER.text()}). Ranked by {ranking}."
+    )
+    return Description(short=f"profitable sports wallets, ranked by {ranked_by}", text=text)
+
+
+DESCRIPTIONS: Mapping[tuple[str, str], Description] = {
+    ("sports_pnl", "1"): _describe("ROI", "ROI (net return per dollar staked)"),
+    ("sports_pnl", "2"): _describe(
+        "profit minus their best market", "profit minus their single best market"
+    ),
+}

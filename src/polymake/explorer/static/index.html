@@ -18,6 +18,7 @@
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
          background: var(--bg); color: var(--ink); }
   header { display: flex; align-items: baseline; gap: 16px; padding: 12px 18px 4px; }
@@ -80,6 +81,26 @@
   .card .figs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px 10px; }
   .card .k { font-size: 11px; color: var(--muted); } .card .v { font-weight: 600; font-variant-numeric: tabular-nums; }
   .stale { color: var(--lost); }
+  .crumbs { padding: 4px 0 10px; color: var(--muted); font-size: 12px; }
+  .crumbs b { color: var(--ink); font-weight: 600; }
+  #page { margin: 0 18px 18px; padding: 14px 16px; border-radius: 0 8px 8px 8px; min-height: calc(100vh - 120px); }
+  .strats { display: flex; flex-direction: column; gap: 10px; }
+  .strat { border: 1px solid var(--line); border-radius: 8px; padding: 11px 14px; cursor: pointer; }
+  .strat:hover { background: var(--hover); }
+  .strat .name { font-weight: 650; font-size: 14px; }
+  .strat .text { color: var(--muted); font-size: 12px; margin: 3px 0 8px; max-width: 1100px; }
+  .strat .figs { display: grid; grid-template-columns: repeat(8, minmax(80px, max-content)); gap: 4px 22px; }
+  .strat .k { font-size: 11px; color: var(--muted); } .strat .v { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .about { color: var(--muted); font-size: 12px; max-width: 1100px; margin: 2px 0 0; }
+  .subtabs { display: flex; gap: 6px; margin: 16px 0 4px; border-bottom: 1px solid var(--line); }
+  .subtabs a { padding: 6px 12px; color: var(--muted); font-weight: 600; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+  .subtabs a.on { color: var(--ink); border-bottom-color: var(--accent); }
+  .subtabs a:hover { text-decoration: none; color: var(--ink); }
+  .chart { position: relative; background: #ffffff; border: 1px solid #e4e3df; border-radius: 8px; padding: 8px 6px 2px; }
+  .chart svg { display: block; width: 100%; font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  .chart .tip { position: absolute; pointer-events: none; background: #ffffff; color: #191919; border: 1px solid #d9d9d9;
+                border-radius: 6px; padding: 5px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.12); white-space: nowrap; }
+  .chart .tip .d { color: #666666; font-size: 11px; }
 </style>
 </head>
 <body>
@@ -98,8 +119,9 @@
   <button class="primary" id="apply">Apply</button>
 </div>
 <div id="error" class="err" hidden></div>
-<div class="tabs"><button id="tab-wallets" class="on">Wallets</button><button id="tab-markets">Markets</button><button id="tab-paper">Paper</button></div>
-<main>
+<div class="tabs"><button id="tab-strategies" class="on">Strategies</button><button id="tab-wallets">Wallets</button><button id="tab-markets">Markets</button><button id="tab-paper">Paper</button></div>
+<section class="pane" id="page"></section>
+<main hidden>
   <section class="pane" id="list"></section>
   <section class="pane detail" id="detail"><div class="empty">Pick a row on the left.</div></section>
 </main>
@@ -107,8 +129,8 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-const state = { tab: "wallets", rows: [], sorts: {}, selected: null, meta: null,
-                listFilter: { q: "", league: "", recorded: true } };
+const state = { tab: "strategies", rows: [], sorts: {}, selected: null, meta: null,
+                listFilter: { q: "", league: "", recorded: true }, strategies: null, strategy: null };
 
 function money(v, signed) {
   if (v === null || v === undefined) return "–";
@@ -453,11 +475,200 @@ async function openPaper(name) {
   } catch (e) { d.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
 }
 
+// --- strategies ------------------------------------------------------------------------------
+const SUBTABS = [["portfolio", "Paper portfolio"], ["wallets", "Smart wallets"], ["signals", "Signals"]];
+const BACKTEST_NOTE = `Backtest (docs/results.md, finding 1), follow1-pnl1-all only, at a 170 s delay and after US fees: mean
+  return per position −8.6% selling 2 min before kickoff; −7.8% held to the result (not significant; 95% CI −19% to +5%).
+  The other strategies have no published backtest.`;
+const winRate = (r) => r.win_rate === null || r.win_rate === undefined ? "–" : Math.round(100 * r.win_rate) + "%";
+const setSize = (r) => r.set_note ? `<span class="muted">${esc(r.set_note)}</span>` : `${r.set_size}`;
+const hashOf = (name, sub) => "#s=" + encodeURIComponent(name) + (sub && sub !== "portfolio" ? "/" + sub : "");
+
+function go(hash) {
+  if (location.hash === hash) route(); else location.hash = hash;
+}
+function showStrategies() {
+  state.tab = "strategies"; state.selected = null;
+  for (const t of ["strategies", "wallets", "markets", "paper"]) $("tab-" + t).classList.toggle("on", t === "strategies");
+  document.querySelector(".filters").hidden = true;
+  document.querySelector("main").hidden = true;
+  $("page").hidden = false;
+}
+function strategyHash(h) {
+  if (!h.startsWith("#s=")) return null;
+  const [raw, sub] = h.slice(3).split("/");
+  try {
+    const name = decodeURIComponent(raw);
+    return name ? { name, sub: SUBTABS.some(([k]) => k === sub) ? sub : "portfolio" } : null;
+  } catch { return null; }
+}
+// Strategy pages by hash; any other hash the Wallets, Markets or Paper tab does not own shows the list.
+function route() {
+  const target = strategyHash(location.hash);
+  showStrategies();
+  if (target) openStrategy(target.name, target.sub); else listStrategies();
+}
+async function strategies() {
+  if (!state.strategies) state.strategies = await api("/api/strategies");
+  return state.strategies;
+}
+async function listStrategies() {
+  const el = $("page");
+  el.innerHTML = `<div class="crumbs"><b>Strategies</b></div><div class="empty">loading…</div>`;
+  showError(null);
+  try {
+    const p = await strategies();
+    if (!p.available) {
+      el.innerHTML = `<div class="crumbs"><b>Strategies</b></div><div class="empty">no paper store${p.missing ? `<br><span class="muted">${esc(p.missing)}</span>` : ""}
+        <br><span class="muted">The Wallets and Markets tabs still work.</span></div>`;
+      return;
+    }
+    const fig = (k, v, c) => `<div><div class="k">${k}</div><div class="v ${c || ""}">${v}</div></div>`;
+    const cards = p.strategies.map((r) => `<div class="strat" data-k="${esc(r.name)}">
+        <div class="name">${esc(r.title)}</div>
+        <div class="text">${esc(r.text)}</div>
+        <div class="figs">
+          ${fig("Wallets", setSize(r))}
+          ${fig("Equity", usd(r.equity))}
+          ${fig("Realized", usd(r.realized, true), cls(r.realized))}
+          ${fig("Unrealized", usd(r.unrealized, true), cls(r.unrealized))}
+          ${fig("Open", `${r.open ?? "–"} / ${r.max_open ?? "–"}`)}
+          ${fig("Closed", r.closed ?? "–")}
+          ${fig("Won", winRate(r))}
+          ${fig("Portfolio", `<span class="muted mono">${esc(r.name)}</span>`)}
+        </div></div>`).join("");
+    el.innerHTML = `<div class="crumbs"><b>Strategies</b></div>
+      <div class="note" style="margin:0 0 10px">One row per paper following · kill switch ${p.kill ? '<b class="lost">ON</b>' : "off"} · marks as of ${when(p.marks_as_of)} UTC</div>
+      ${cards ? `<div class="strats">${cards}</div>` : `<div class="empty">No followings in the paper config.</div>`}
+      <div class="note">${BACKTEST_NOTE}</div>`;
+    el.querySelectorAll(".strat[data-k]").forEach((c) => c.onclick = () => go(hashOf(c.dataset.k)));
+  } catch (e) { showError(e); el.innerHTML = ""; }
+}
+
+const resultChip = (r) => chip(r.pnl > 0 ? "won" : r.pnl < 0 ? "lost" : "even");
+const stratTradeCols = [...tradeCols.slice(0, -2), { h: "Result", f: resultChip, v: (r) => r.pnl }, ...tradeCols.slice(-2)];
+
+async function openStrategy(name, sub) {
+  const el = $("page");
+  showError(null);
+  try {
+    const all = await strategies();
+    if (!state.strategy || state.strategy.name !== name) {
+      el.innerHTML = `<div class="crumbs"><a href="#strategies">Strategies</a> › ${esc(name)}</div><div class="empty">loading…</div>`;
+      const fetched = await api("/api/strategy/" + encodeURIComponent(name));
+      const now = strategyHash(location.hash);
+      if (!now || now.name !== name) return;  // the user moved on while it loaded
+      state.strategy = fetched;
+    }
+    const s = state.strategy;
+    const tile = (k, v, c) => `<div class="tile"><div class="k">${k}</div><div class="v ${c || ""}">${v}</div></div>`;
+    const tabs = SUBTABS.map(([k, label]) => `<a href="${hashOf(name, k)}" class="${k === sub ? "on" : ""}">${label}</a>`).join("");
+    el.innerHTML = `<div class="crumbs"><a href="#strategies">Strategies</a> › <b>${esc(s.title)}</b></div>
+      <h2>${esc(s.title)}</h2>
+      <p class="about">${esc(s.text)}</p>
+      <div class="note" style="margin-top:4px">${esc(s.rule)} · ${esc(s.wallet_set)} · ${s.max_rank ? "top " + s.max_rank : "all"} · portfolio <span class="mono">${esc(s.name)}</span>
+        · wallet set ${s.set_as_of ? "as of " + when(s.set_as_of) + " UTC" : '<span class="muted">not stored yet</span>'}</div>
+      <div class="tiles">
+        ${tile("Wallets followed", setSize(s))}
+        ${tile("Equity", usd(s.equity))}
+        ${tile("Realized", usd(s.realized, true), cls(s.realized))}
+        ${tile(`Unrealized${s.unmarked ? ` <span class="stale" title="${s.unmarked} at cost (no fresh bid)">· ${s.unmarked} unmarked</span>` : ""}`, usd(s.unrealized, true), cls(s.unrealized))}
+        ${tile("If sold now", usd(s.if_sold_now, true), cls(s.if_sold_now))}
+        ${tile("Open", `${s.open} / ${s.max_open}`)}
+        ${tile("Closed", `${s.closed} <span class="muted" style="font-size:12px">(${s.won}–${s.lost})</span>`)}
+        ${tile("Won", winRate(s))}
+      </div>
+      <div class="subtabs">${tabs}</div>
+      <div id="sbody"></div>`;
+    const body = $("sbody");
+    if (sub !== "portfolio") {
+      body.innerHTML = `<div class="empty">Coming next: ${sub === "wallets" ? "the wallets this strategy follows, with their rank and copied trades" : "every smart-wallet order this strategy saw, and what happened to it"}.</div>`;
+      return;
+    }
+    body.innerHTML = `<h3>Cumulative realized P&L</h3><div id="schart"></div>
+      <h3>Open positions</h3><div id="spos"></div>
+      <h3>Closed trades</h3><div id="strades"></div>
+      <div class="note">One point per close (an exit fill or a settlement). Realized = the closed trades' P&L plus the open positions'
+      partial exits. Marks as of ${when(all.marks_as_of)} UTC, as in polymake-paper status: the best bid of the book stored in the
+      last 2 h, only if its newest event is at most 15 min old; otherwise the position is at cost. "If sold now" also takes off the
+      taker fee to sell at the bid. ${(all.mark_notes || []).map(esc).join(" ")} Data as loaded; "Reload data" re-reads the stores.</div>`;
+    drawChart($("schart"), s.series);
+    state.sorts.pos = null; state.sorts.trades = null;
+    paperTable($("spos"), posCols, s.positions, "pos", "No open positions.");
+    paperTable($("strades"), stratTradeCols, s.trades, "trades", "No closed trades yet.");
+  } catch (e) {
+    const now = strategyHash(location.hash);
+    if (!now || now.name !== name) return;
+    el.innerHTML = `<div class="crumbs"><a href="#strategies">Strategies</a> › ${esc(name)}</div><div class="err">${esc(e.message)}</div>`;
+  }
+}
+
+// Inline SVG step chart of cumulative realized P&L: one series, one y-axis, a zero line.
+function niceStep(span) {
+  const raw = span / 4, mag = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / mag;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * mag;
+}
+function drawChart(el, series) {
+  if (!series.length) { el.innerHTML = `<div class="empty">No closed trades yet.</div>`; return; }
+  const pts = series.map((p) => ({ t: Date.parse(p.at), v: p.realized, at: p.at }));
+  const W = Math.max(320, el.clientWidth - 14), H = 240, L = 64, R = 16, T = 12, B = 28;
+  let t0 = Math.min(...pts.map((p) => p.t)), t1 = Math.max(...pts.map((p) => p.t));
+  if (t1 - t0 < 36e5) { t0 -= 18e5; t1 += 18e5; }
+  let lo = Math.min(0, ...pts.map((p) => p.v)), hi = Math.max(0, ...pts.map((p) => p.v));
+  if (hi - lo < 1) { lo -= 1; hi += 1; }
+  const step = niceStep(hi - lo);
+  lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
+  const x = (t) => L + (W - L - R) * (t - t0) / (t1 - t0);
+  const y = (v) => T + (H - T - B) * (hi - v) / (hi - lo);
+  const grid = [];
+  for (let v = lo; v <= hi + step / 2; v += step) {
+    const yy = y(v).toFixed(1), zero = Math.abs(v) < step / 1e6;
+    grid.push(`<line x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" stroke="${zero ? "#666666" : "#ececec"}" stroke-width="1"/>
+      <text x="${L - 8}" y="${yy}" dy="0.32em" text-anchor="end" fill="#666666">${esc(usd(zero ? 0 : v, true).replace(".00", ""))}</text>`);
+  }
+  const days = (t1 - t0) >= 4 * 864e5;  // ticks a day or more apart
+  const fmt = (t) => { const d = new Date(t).toISOString(); return days ? d.slice(5, 10) : d.slice(5, 16).replace("T", " "); };
+  const xt = [];
+  for (let i = 0; i <= 4; i++) {
+    const t = t0 + (t1 - t0) * i / 4;
+    xt.push(`<text x="${x(t).toFixed(1)}" y="${H - 8}" text-anchor="${i === 0 ? "start" : i === 4 ? "end" : "middle"}" fill="#666666">${fmt(t)}</text>`);
+  }
+  let d = `M${x(pts[0].t).toFixed(1)},${y(0).toFixed(1)}`;
+  for (const p of pts) d += `H${x(p.t).toFixed(1)}V${y(p.v).toFixed(1)}`;
+  const dots = pts.length <= 80 ? pts.map((p) => `<circle cx="${x(p.t).toFixed(1)}" cy="${y(p.v).toFixed(1)}" r="2.5" fill="#257de0"/>`).join("") : "";
+  el.innerHTML = `<div class="chart"><svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="Cumulative realized P&L">
+      ${grid.join("")}${xt.join("")}
+      <path d="${d}" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>${dots}
+      <line class="guide" y1="${T}" y2="${H - B}" stroke="#bbbbbb" stroke-width="1" visibility="hidden"/>
+      <circle class="hot" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2" visibility="hidden"/>
+      <rect x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent"/>
+    </svg><div class="tip" hidden></div></div>`;
+  const svg = el.querySelector("svg"), tip = el.querySelector(".tip"), guide = el.querySelector(".guide"), hot = el.querySelector(".hot");
+  svg.onmousemove = (e) => {
+    const box = svg.getBoundingClientRect(), mx = (e.clientX - box.left) * W / box.width;
+    let best = pts[0];
+    for (const p of pts) if (Math.abs(x(p.t) - mx) < Math.abs(x(best.t) - mx)) best = p;
+    const px_ = x(best.t), py = y(best.v);
+    guide.setAttribute("x1", px_); guide.setAttribute("x2", px_); guide.setAttribute("visibility", "visible");
+    hot.setAttribute("cx", px_); hot.setAttribute("cy", py); hot.setAttribute("visibility", "visible");
+    tip.innerHTML = `<div class="d">${esc(best.at.slice(0, 16).replace("T", " "))} UTC</div>cumulative realized <b>${usd(best.v, true)}</b>`;
+    tip.hidden = false;
+    const sx = box.width / W, left = px_ * sx + 6, top = py * (box.height / H) + 8;
+    tip.style.left = Math.min(left + 12, box.width - tip.offsetWidth) + "px";
+    tip.style.top = Math.max(0, top - tip.offsetHeight - 12) + "px";
+  };
+  svg.onmouseleave = () => { tip.hidden = true; guide.setAttribute("visibility", "hidden"); hot.setAttribute("visibility", "hidden"); };
+}
+window.addEventListener("resize", () => { if (state.tab === "strategies" && $("schart") && state.strategy) drawChart($("schart"), state.strategy.series); });
+window.addEventListener("hashchange", route);
+
 function switchTab(tab, open) {
   state.tab = tab; state.selected = null;
   state.sorts = tab === "markets" ? { list: { i: 5, dir: -1 } } : {};
-  for (const t of ["wallets", "markets", "paper"]) $("tab-" + t).classList.toggle("on", tab === t);
+  for (const t of ["strategies", "wallets", "markets", "paper"]) $("tab-" + t).classList.toggle("on", tab === t);
   document.querySelector(".filters").hidden = tab === "paper";
+  document.querySelector("main").hidden = false;
+  $("page").hidden = true;
   $("detail").innerHTML = `<div class="empty">Pick a row on the left.</div>`;
   loadList().then(() => {
     if (tab === "paper") {
@@ -483,18 +694,27 @@ async function init() {
     const [kind, id] = location.hash.slice(1).split("=");
     if (kind === "wallet" && id) switchTab("wallets", id);
     else if (kind === "market" && id) switchTab("markets", id);
-    else if (kind === "paper") switchTab("paper", id ? decodeURIComponent(id) : undefined);
+    else if (kind === "paper") {
+      let name;
+      try { name = id ? decodeURIComponent(id) : undefined; } catch { name = undefined; }
+      switchTab("paper", name);
+    }
+    else if (kind === "s" || state.tab === "strategies") route();
     else if (state.tab === "paper") switchTab("paper", state.selected);
     else await loadList();
   } catch (e) { showError(e); }
 }
 $("apply").onclick = () => { state.selected = null; $("detail").innerHTML = `<div class="empty">Pick a row on the left.</div>`; loadList(); };
+$("tab-strategies").onclick = () => go("#strategies");
 $("tab-wallets").onclick = () => switchTab("wallets");
 $("tab-markets").onclick = () => switchTab("markets");
 $("tab-paper").onclick = () => switchTab("paper");
 $("reload").onclick = async () => {
   $("status").textContent = "reloading… (about half a minute)";
-  try { const r = await fetch("/api/reload", { method: "POST" }); if (!r.ok) throw new Error((await r.json()).error); await init(); }
+  try {
+    const r = await fetch("/api/reload", { method: "POST" }); if (!r.ok) throw new Error((await r.json()).error);
+    state.strategies = null; state.strategy = null; await init();
+  }
   catch (e) { showError(e); }
 };
 init();

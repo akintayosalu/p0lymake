@@ -19,7 +19,7 @@ from polymake.paper_config import PaperConfig
 from polymake.store.sqlite import SqliteEventStore
 from polymake.wallets.config import WalletsConfig
 from tests.conftest import RUN1, T0, FixedClock, make_band_delta, make_band_snapshot
-from tests.explorer.paper_events import entry, exit_, market, settled
+from tests.explorer.paper_events import FOLLOWINGS, entry, exit_, market, settled, smart_set
 
 H = timedelta(hours=1)
 M = timedelta(minutes=1)
@@ -35,7 +35,21 @@ async def _write(path: Path, events: Sequence[EventBase]) -> None:
         await store.close()
 
 
-def _app(tmp: Path, events: Sequence[EventBase] | None, now: Any = NOW) -> App:
+F1: list[dict[str, object]] = [
+    {
+        "name": "f1",
+        "rule": {"definition_id": "follow", "version": "1"},
+        "set": {"definition_id": "sports_pnl", "version": "1"},
+    }
+]
+
+
+def _app(
+    tmp: Path,
+    events: Sequence[EventBase] | None,
+    now: Any = NOW,
+    followings: Sequence[dict[str, object]] = F1,
+) -> App:
     """An app over an empty wallets store and, unless ``events`` is None, a paper store."""
     asyncio.run(_write(tmp / "wallets.sqlite", []))
     if events is not None:
@@ -44,13 +58,7 @@ def _app(tmp: Path, events: Sequence[EventBase] | None, now: Any = NOW) -> App:
         {
             "wallets_config": str(tmp / "wallets.toml"),
             "store_path": str(tmp / "paper.sqlite"),
-            "followings": [
-                {
-                    "name": "f1",
-                    "rule": {"definition_id": "follow", "version": "1"},
-                    "set": {"definition_id": "sports_pnl", "version": "1"},
-                }
-            ],
+            "followings": list(followings),
             "portfolio": {"bankroll": 5000, "max_open": 10},
         }
     )
@@ -161,3 +169,46 @@ def test_unreadable_paper_store_leaves_the_other_tabs_working(tmp_path: Path) ->
     assert summary["available"] is False
     assert "not readable" in summary["missing"]
     assert cast(dict[str, Any], app.handle("/api/meta", {}))["scorers"] == ["sports_pnl@1"]
+
+
+def test_strategy_routes_from_the_store(tmp_path: Path) -> None:
+    events = [
+        market(),
+        smart_set(30, version="2"),
+        *entry(),
+        *exit_(1, "100", "0.70", "1.46", T0 - H),
+        *entry(token="tokB", n=1, portfolio="follow2-pnl1-all"),
+    ]
+    app = _app(tmp_path, events, followings=FOLLOWINGS)
+    before = _digest(tmp_path / "paper.sqlite")
+
+    body = cast(dict[str, Any], app.handle("/api/strategies", {}))
+    assert (body["available"], body["missing"]) == (True, None)
+    rows = cast(list[dict[str, Any]], body["strategies"])
+    assert [r["name"] for r in rows] == [f["name"] for f in FOLLOWINGS]
+    assert [r["set_size"] for r in rows] == [0, 20, 0]
+    cards = {c["name"]: c for c in cast(dict[str, Any], app.handle("/api/paper", {}))["portfolios"]}
+    keys = ("equity", "realized", "unrealized", "open", "max_open", "closed", "won", "lost")
+    for r in rows:
+        assert {k: r[k] for k in keys} == {k: cards[r["name"]][k] for k in keys}
+
+    detail = cast(dict[str, Any], app.handle("/api/strategy/f1", {}))
+    assert detail["series"] == [{"at": (T0 - H).isoformat(), "realized": 26.87}]
+    assert [t["pnl"] for t in detail["trades"]] == [26.87]
+    (pos,) = cast(dict[str, Any], app.handle("/api/strategy/follow2-pnl1-all", {}))["positions"]
+    assert pos["outcome"] == "Chelsea"
+
+    for name in ("nope", ""):
+        with pytest.raises(BadRequest, match="unknown strategy"):
+            app.handle(f"/api/strategy/{name}", {})
+    assert _digest(tmp_path / "paper.sqlite") == before
+
+
+def test_strategies_without_a_paper_store(tmp_path: Path) -> None:
+    app = _app(tmp_path, None, followings=FOLLOWINGS)
+    body = cast(dict[str, Any], app.handle("/api/strategies", {}))
+    assert (body["available"], body["strategies"]) == (False, [])
+    assert "no paper store" in body["missing"]
+    with pytest.raises(BadRequest, match="no paper store"):
+        app.handle("/api/strategy/f1", {})
+    assert app.handle("/api/wallets", {}) == []
