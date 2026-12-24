@@ -10,13 +10,13 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from polymake.events.base import EventBase
-from polymake.events.book import BandEvent
+from polymake.events.book import BAND_LOOKBACK, BandEvent
 from polymake.events.primitives import UtcDatetime
 from polymake.events.registry import AnyEvent
 
@@ -140,6 +140,18 @@ class BookStore(Protocol):
         """Yield the band events of ``token_id`` ordered by (``ts``, ``run_no``, ``local_seq``).
 
         ``start`` is inclusive and ``end`` exclusive, both on ``event.ts``.
+        """
+        ...
+
+    def read_book_from_snapshot(
+        self, token_id: str, *, at: datetime, lookback: timedelta = BAND_LOOKBACK
+    ) -> AsyncIterator[BandEvent]:
+        """``read_book(token_id, start=s, end=at)``, where ``s`` is the ``ts`` of the newest
+        snapshot in ``[at - lookback, at)``; nothing if that window holds no snapshot.
+
+        ``book_at`` seeds a fresh book at every snapshot, so with the default lookback
+        (or any ``lookback >= BAND_LOOKBACK``) this gives the same book as the whole
+        window. A naive ``at`` raises ``ValueError``.
         """
         ...
 

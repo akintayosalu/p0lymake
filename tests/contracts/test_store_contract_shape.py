@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import fields
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +22,7 @@ from polymake.contracts.store import (
     WrittenStats,
 )
 from polymake.events.base import EventBase
-from polymake.events.book import BandEvent
+from polymake.events.book import BAND_LOOKBACK, BandEvent
 from polymake.events.marketdata import TradeObserved
 from tests.conftest import T0, make_trade, t
 
@@ -73,6 +73,11 @@ class FakeBookStore:
         start: datetime | None = None,
         end: datetime | None = None,
         batch_size: int = 1000,
+    ) -> AsyncIterator[BandEvent]:
+        return self._empty()
+
+    def read_book_from_snapshot(
+        self, token_id: str, *, at: datetime, lookback: timedelta = BAND_LOOKBACK
     ) -> AsyncIterator[BandEvent]:
         return self._empty()
 

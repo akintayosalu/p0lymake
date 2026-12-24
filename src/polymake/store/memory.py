@@ -16,14 +16,14 @@ from __future__ import annotations
 import asyncio
 from bisect import bisect_left, bisect_right, insort
 from collections.abc import AsyncIterator, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import cast
 from uuid import UUID
 
 from polymake.contracts.clock import Clock
 from polymake.contracts.store import StoredEvent
 from polymake.events.base import EventBase
-from polymake.events.book import BandDelta, BandEvent, BandSnapshot
+from polymake.events.book import BAND_LOOKBACK, BandDelta, BandEvent, BandSnapshot
 from polymake.events.registry import AnyEvent, dump_event, event_type_of
 from polymake.store._book import reject_band_types
 from polymake.store._common import (
@@ -36,6 +36,7 @@ from polymake.store._common import (
     retention_cutoff_us,
     to_us,
     type_names,
+    utc_aware,
     utc_bound,
 )
 
@@ -53,6 +54,14 @@ class _TokenBook:
     def add(self, key: _BookKey, event: BandEvent) -> None:
         insort(self.keys, key)
         self.events[key] = event
+
+    def newest_snapshot_us(self, start_us: int, end_us: int) -> int | None:
+        i = bisect_left(self.keys, (end_us, 0, 0)) - 1
+        while i >= 0 and self.keys[i][0] >= start_us:
+            if isinstance(self.events[self.keys[i]], BandSnapshot):
+                return self.keys[i][0]
+            i -= 1
+        return None
 
     def delete_before(self, cutoff_us: int, limit: int) -> int:
         """Delete up to ``limit`` of the oldest events with ``ts_us < cutoff_us``."""
@@ -250,6 +259,29 @@ class MemoryEventStore:
                 yield book.events[key]
             if len(page) < batch_size:
                 return
+
+    def read_book_from_snapshot(
+        self, token_id: str, *, at: datetime, lookback: timedelta = BAND_LOOKBACK
+    ) -> AsyncIterator[BandEvent]:
+        """Band events in ``[s, at)``, ``s`` the ``ts`` of the newest snapshot in
+        ``[at - lookback, at)``; nothing without one. An unknown token yields nothing."""
+        self._check_open()
+        end = utc_aware(at, "at")
+        return self._read_book_from_snapshot(
+            token_id, start_us=to_us(end - lookback), end_us=to_us(end)
+        )
+
+    async def _read_book_from_snapshot(
+        self, token_id: str, *, start_us: int, end_us: int
+    ) -> AsyncIterator[BandEvent]:
+        book = self._books.get(token_id)
+        snapshot_us = None if book is None else book.newest_snapshot_us(start_us, end_us)
+        if snapshot_us is None:
+            return
+        async for event in self._read_book(
+            token_id, start_us=snapshot_us, end_us=end_us, batch_size=1000
+        ):
+            yield event
 
     async def delete_book_before(self, cutoff: datetime, *, max_rows_per_step: int = 20_000) -> int:
         """Delete band events with ``ts`` before ``cutoff`` (exclusive) in bounded steps.
