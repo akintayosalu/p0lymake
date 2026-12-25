@@ -80,7 +80,7 @@ select = ["E", "F", "I", "B", "UP", "SIM", "DTZ", "RUF"]  # DTZ flags naive date
 known-first-party = ["polymake", "research", "tests"]
 
 [tool.pyright]
-include = ["src", "tests", "research"]
+include = ["src", "tests", "research", "deploy"]
 typeCheckingMode = "strict"
 pythonVersion = "3.11"
 # matplotlib's stubs leave **kwargs untyped, so every plotting call is "partially unknown"

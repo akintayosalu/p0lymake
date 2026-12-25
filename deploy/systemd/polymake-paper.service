@@ -1,0 +1,44 @@
+# POLYMAKE paper trading (no real orders): polymake-paper run, store in /srv/polymake/data/paper.
+# Installed by deploy/setup.sh (enabled in runbook-server Phase B). Exit 2 is a config error or
+# a refused start (no store folder, lock held): no restart. A restart restores from the store;
+# a stop longer than 15 min misses orders, so deploys restart it only when its code changed.
+[Unit]
+Description=POLYMAKE paper trading
+Documentation=https://github.com/akintayosalu/p0lymake/blob/main/docs/runbook-server.md
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=polymake
+Group=polymake
+WorkingDirectory=/srv/polymake/app
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/srv/polymake/app/.venv/bin/polymake-paper run --config /srv/polymake/app/config/server/paper.toml
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2
+# SIGTERM drains the queue and closes the store; the rest is killed at the timeout.
+KillMode=mixed
+TimeoutStopSec=180
+MemoryMax=3G
+# Kept over the explorer and the wallets job when memory runs out.
+OOMScoreAdjust=-500
+# Sandbox: read-only system and code, writable data only.
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/polymake/data
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

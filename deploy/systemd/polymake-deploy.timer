@@ -1,0 +1,15 @@
+# Runs polymake-deploy.service every 2 min (from when the last run ended, so runs never overlap),
+# with jitter. Enable it once the repo is public (docs/runbook-server.md); stop it to pause deploys.
+[Unit]
+Description=POLYMAKE pull deploy every 2 min
+Documentation=https://github.com/akintayosalu/p0lymake/blob/main/docs/runbook-server.md
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=2min
+RandomizedDelaySec=30s
+AccuracySec=10s
+Unit=polymake-deploy.service
+
+[Install]
+WantedBy=timers.target

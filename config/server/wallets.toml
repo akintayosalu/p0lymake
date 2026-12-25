@@ -1,0 +1,27 @@
+# Server wallets job config (deploy/systemd/polymake-wallets.service, run daily by its timer;
+# docs/runbook-server.md). No credentials belong here: the public Data API needs none.
+# The paper run and the explorer read it too. Same keys as config/wallets.toml.
+config_version = 1
+
+store_path = "/srv/polymake/data/wallets/wallets.sqlite"
+# The recorder's live store, read-only. Missing (before the recorder moves here): fetch stores
+# positions only, with a warning.
+recording_store_path = "/srv/polymake/data/recording/events.sqlite"
+
+seed_periods = ["all", "month"]
+seed_top_n = 500
+
+[[scorers]]
+kind = "wallet_scorer"
+definition_id = "sports_pnl"
+version = "1"
+
+[[scorers]]
+kind = "wallet_scorer"
+definition_id = "sports_pnl"
+version = "2"
+
+[[scorers]]
+kind = "wallet_scorer"
+definition_id = "pre_kickoff"
+version = "1"

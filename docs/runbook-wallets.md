@@ -39,6 +39,10 @@ before any store is opened or any request is sent.
 
 ## 2. Daily run
 
+On the server, the daily run is `polymake-wallets.timer` (11:00 UTC: `fetch`, then `score`, also
+after a failed `fetch`). Its log is `journalctl -u polymake-wallets` (`docs/runbook-server.md`).
+On the Mac:
+
 ```
 caffeinate -ims uv run polymake-wallets fetch --config config/wallets-local.toml
 uv run polymake-wallets score --config config/wallets-local.toml

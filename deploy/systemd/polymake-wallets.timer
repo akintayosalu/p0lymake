@@ -1,0 +1,13 @@
+# Runs polymake-wallets.service daily at 11:00 UTC; a run missed while the box was down runs at
+# the next boot.
+[Unit]
+Description=POLYMAKE daily wallets fetch and score
+Documentation=https://github.com/akintayosalu/p0lymake/blob/main/docs/runbook-server.md
+
+[Timer]
+OnCalendar=*-*-* 11:00:00 UTC
+Persistent=true
+Unit=polymake-wallets.service
+
+[Install]
+WantedBy=timers.target

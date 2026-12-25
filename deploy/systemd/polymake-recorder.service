@@ -1,0 +1,43 @@
+# POLYMAKE recorder: Gamma discovery and CLOB books into /srv/polymake/data/recording.
+# Installed by deploy/setup.sh (enabled in runbook-server Phase B). Exit 2 is a config error or
+# a refused start (lock, disk, store): no restart. A restart rehydrates from the store.
+[Unit]
+Description=POLYMAKE recorder (record-only)
+Documentation=https://github.com/akintayosalu/p0lymake/blob/main/docs/runbook-server.md
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=polymake
+Group=polymake
+WorkingDirectory=/srv/polymake/app
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/srv/polymake/app/.venv/bin/polymake --config /srv/polymake/app/config/server/recording.toml
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2
+# SIGTERM to the main process starts its staged shutdown; the rest is killed at the timeout.
+KillMode=mixed
+TimeoutStopSec=180
+MemoryMax=2G
+# Kept over the explorer and the wallets job when memory runs out.
+OOMScoreAdjust=-500
+# Sandbox: read-only system and code, writable data only.
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/polymake/data
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

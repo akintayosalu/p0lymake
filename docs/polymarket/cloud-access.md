@@ -1,6 +1,20 @@
 # Cloud (AWS) access to Polymarket International public data
 
-Checked 2026-12-24. Tags: [V] verified in official docs/ToS (fetch tool summaries, not raw pages); [TP] third-party, unverified; [I] inferred; [U] unknown. No live probe from an AWS host was made (none available from this machine).
+Checked 2026-12-24. Tags: [V] verified in official docs/ToS (fetch tool summaries, not raw pages); [TP] third-party, unverified; [I] inferred; [U] unknown; [P] measured by the operator's live probe. The operator ran a live probe from AWS us-east-1 the same day (section 0); the docs research below predates it.
+
+## 0. Live probe from AWS us-east-1 (operator, 2026-12-24) [P]
+One-off smoke test from an AWS host in us-east-1 (Virginia), public endpoints only, no credentials. Times are single requests, so read them as rough latencies.
+
+| Check | Result |
+|---|---|
+| `GET https://polymarket.com/api/geoblock` | 200, `blocked: true`, country US, region VA. Expected: the US is close-only for orders. Data reads below are unaffected. |
+| Gamma `GET /markets?limit=1` | 200, 0.05 s |
+| Data API v2 `GET /v2/trades` | 200, 0.05 s. The v1 `/trades` returns **410** (retired); our client uses v2. |
+| CLOB `GET /book` | 200, 0.12 s |
+| Market WebSocket `/ws/market` subscribe | ok, first message after 0.55 s |
+| Edge | Cloudflare, `IAD` (Ashburn) |
+
+No AWS or datacenter blocking was seen on any public read. Result: us-east-1 is fine for the read-only recorder, paper run, wallets job and explorer (picked for the server, `docs/runbook-server.md`). The geoblock flag matters only for placing real orders, and nothing on the server places any.
 
 ## Answer
 
@@ -10,7 +24,7 @@ Checked 2026-12-24. Tags: [V] verified in official docs/ToS (fetch tool summarie
 - [V] The geoblock docs do NOT say public market data (Gamma, Data API, CLOB reads/WS) is geo-restricted. No document found states it is geo-blocked either.
 - [V] For a US operator, the US is "close-only", so the geoblock endpoint returns `blocked: true` for a US IP. For a read-only platform that flag is about order placement, not data.
 - [U] No official statement that US IPs are allowed to read data. A 2022 Polymarket blog said information and data visualisation stay globally accessible [TP-ish, old, https://blog.polymarket.com/compliance-update-january-2022/, snippet only]. A help article says polymarket.com is not accessible to US residents for deposits/trading [snippet only].
-- Practical: an AWS us-east-1 host is a US IP. Expect geoblock `blocked: true` but data reads to work; confirm with a live probe (see Unknowns).
+- Practical: an AWS us-east-1 host is a US IP. Geoblock says `blocked: true`, but data reads work. The 2026-12-24 probe confirmed both (section 0).
 
 ### 2. Cloudflare / datacenter / AWS
 - [V] Rate limits are IP-based via Cloudflare throttling with sliding windows; excess requests are queued/delayed, not rejected.
@@ -49,11 +63,11 @@ Geoblock response (doc-sourced):
 ```
 
 ## Unknowns / recommended next step
-- No live probe was done from an AWS IP. Recommended one-off check from the target host (public GETs only): `curl https://polymarket.com/api/geoblock`, `curl 'https://gamma-api.polymarket.com/markets?limit=1'`, `curl 'https://data-api.polymarket.com/trades?limit=1'`, and a WS subscribe to `/ws/market`; record status codes, `cf-ray`/`server` headers, and RTT. Mark any `@pytest.mark.live`-style smoke script as operator-run.
-- Whether US IPs get 403 on public reads: no official statement; no credible report found either.
-- Cloudflare bot-score behaviour for AWS ranges: unknown.
+- Done 2026-12-24 (section 0): the live probe from us-east-1 found geoblock, Gamma, Data API v2, CLOB `/book` and the market WS all reachable. v1 `/trades` answers 410. Rerun the same checks if the server moves region.
+- Whether US IPs get 403 on public reads: none seen from us-east-1 (section 0). There is still no official statement.
+- Cloudflare bot-score behaviour for AWS ranges: no blocking seen in one probe. Sustained load is untested (watch `poll_failed` in the paper run's hourly line).
 - Full ToS text on APIs/crawlers not read verbatim (fetch summary only).
-- Latency from us-east-1: undocumented.
+- Latency from us-east-1: undocumented by Polymarket. Single requests in the probe took 0.05–0.12 s for REST, and 0.55 s to a WS subscribe ack (section 0).
 
 ## Sources (all checked 2026-12-24)
 - https://docs.polymarket.com/api-reference/geoblock (and .md)

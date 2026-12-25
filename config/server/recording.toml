@@ -1,0 +1,11 @@
+# Server recorder config (deploy/systemd/polymake-recorder.service; docs/runbook-server.md).
+# No credentials belong here. The keys of the Mac's config/run-recording.toml (runbook-phase1
+# section 3) with the server's paths; the disk is 160 GB, so the default 20 GB guard stays.
+config_version = 1
+
+data_dir = "/srv/polymake/data/recording"
+min_free_disk_gb = "20"
+book_retention = "P30D"
+
+[marketdata]
+both_books = "neg_risk"
