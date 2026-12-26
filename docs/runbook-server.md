@@ -240,11 +240,13 @@ The Mac keeps running the recorder, the paper run and the wallets cron. The serv
 shows a snapshot of their stores. Paths below are the Mac's usual ones: use those from your local
 configs.
 
-1. On the Mac, take consistent snapshots. SQLite's backup works while `run` writes, but it needs
-   free space equal to the store's size:
+1. On the Mac, take consistent snapshots. `VACUUM INTO` reads the store in one read
+   transaction, so it works while `run` writes; it needs free space equal to the store's size.
+   (SQLite's `.backup` restarts whenever another process writes, so on the live paper store it
+   may never finish.)
    ```
-   sqlite3 /Volumes/poly/polymake-paper/paper.sqlite ".backup '$HOME/paper-snapshot.sqlite'"
-   sqlite3 ~/polymake-data/wallets.sqlite ".backup '$HOME/wallets-snapshot.sqlite'"
+   sqlite3 -cmd ".timeout 60000" /Volumes/poly/polymake-paper/paper.sqlite "VACUUM INTO '$HOME/paper-snapshot.sqlite'"
+   sqlite3 -cmd ".timeout 60000" ~/polymake-data/wallets.sqlite "VACUUM INTO '$HOME/wallets-snapshot.sqlite'"
    rsync -avP ~/paper-snapshot.sqlite ~/wallets-snapshot.sqlite ubuntu@<static-ip>:/srv/polymake/incoming/
    ```
 2. On the server, move the snapshots in and start the explorer:
@@ -259,6 +261,7 @@ configs.
    ```
    Only the explorer, a reader, has opened the earlier copies, so their `-wal` and `-shm` files
    hold no data.
+   Delete the snapshots on the Mac and in `/srv/polymake/incoming/` once the explorer has loaded.
 3. Open `https://polymake.<domain>`. The stale banner says the paper store is old. That is
    expected for a snapshot. To refresh it, repeat steps 1 and 2.
 4. Pre-seed the stores for Phase B, so that its final copies only send the changes:
@@ -397,8 +400,18 @@ static IP to it.
   - The explorer itself serves at most 8 API requests at once (503 beyond).
   - To change the numbers, edit `deploy/Caddyfile`, rerun setup, then
     `sudo systemctl restart caddy` (there is no reload without the admin API).
-- **Memory caps** (unmeasured estimates, plan section 9):
+- **Memory caps** (estimates, plan section 9):
   - explorer `MemoryHigh=3G`/`MemoryMax=4G`, paper 3G, recorder 2G, wallets job 2.5G high/3G max.
+  - Measured on 2026-12-26: the explorer needs about 5 GB, so under its 3G cap it lives in swap.
+    It took 16 min to load, and `/api/markets` took 36 s, past Caddy's 30 s timeout, so the Markets
+    tab came back empty. Until the explorer's memory is cut (docs/plans/explorer-memory.md), Phase A,
+    with nothing else on the box, can lift the cap with a drop-in that deploys don't touch:
+    ```
+    sudo mkdir -p /etc/systemd/system/polymake-explorer.service.d
+    printf '[Service]\nMemoryHigh=6G\nMemoryMax=7G\n' | sudo tee /etc/systemd/system/polymake-explorer.service.d/memory.conf
+    sudo systemctl daemon-reload && sudo systemctl restart polymake-explorer
+    ```
+    Remove that file (then `daemon-reload` and restart) before Phase B.
   - When memory runs out, the kernel kills the wallets job and the explorer before the paper run
     and the recorder (`OOMScoreAdjust`).
   - `systemctl status` shows each unit's memory. Adjust the units after a few days and rerun
