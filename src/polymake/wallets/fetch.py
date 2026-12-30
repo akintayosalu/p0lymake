@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -39,18 +39,16 @@ from polymake.wallets.parse import (
     parse_position,
     parse_trade,
 )
+from polymake.wallets.stored import StoredWallets
 
 __all__ = [
     "PAGE_CAP",
     "FetchReport",
     "fetch_trades",
     "fetch_wallet",
-    "latest_positions",
     "run_fetch",
     "run_fetch_trades",
     "seed",
-    "trade_watermarks",
-    "watermarks",
 ]
 
 logger = logging.getLogger(__name__)
@@ -61,6 +59,8 @@ _RUNS: tuple[PositionRun, ...] = ("REDEEMABLE", "REDEEMABLE_LOST", "CLOSED")
 """Fetch order; on a ``last_event_at`` tie the later run wins the dedupe."""
 _START_SLACK = timedelta(days=1)
 _MAX_LIMIT = 1000
+_WALLETS_AT_ONCE = 8
+"""Bounds the rows held in memory; above the client's requests in flight, so no slower."""
 _UNTAGGED = "untagged"
 
 Leagues = frozenset[str] | None
@@ -220,39 +220,14 @@ async def fetch_wallet(
     return None if got is None else got.event
 
 
-def _positions(events: Iterable[EventBase]) -> list[WalletPositionsFetched]:
-    return [e for e in events if isinstance(e, WalletPositionsFetched)]
-
-
-def latest_positions(
-    events: Iterable[EventBase],
-) -> dict[tuple[str, str], WalletPosition]:
-    """The latest stored row per ``(wallet, token_id)``, in event order."""
+def _latest_positions(events: Iterable[EventBase]) -> dict[str, WalletPosition]:
+    """One wallet's latest stored row per ``token_id``, in event order."""
     return {
-        (e.payload.wallet, p.token_id): p for e in _positions(events) for p in e.payload.positions
+        p.token_id: p
+        for e in events
+        if isinstance(e, WalletPositionsFetched)
+        for p in e.payload.positions
     }
-
-
-def _newest(pairs: Iterable[tuple[str, datetime | None]]) -> dict[str, datetime]:
-    marks: dict[str, datetime] = {}
-    for wallet, at in pairs:
-        if at is not None and (wallet not in marks or at > marks[wallet]):
-            marks[wallet] = at
-    return marks
-
-
-# A watermark counts rows read but not stored (``scanned_through``: league-dropped or
-# unchanged rows), so a wallet betting mostly outside ``store_leagues`` is not re-read from
-# its last stored row on every run. ``full`` ignores watermarks.
-
-
-def watermarks(events: Iterable[EventBase]) -> dict[str, datetime]:
-    """Max over stored rows' ``last_event_at`` and ``scanned_through`` per wallet."""
-    return _newest(
-        (e.payload.wallet, at)
-        for e in _positions(events)
-        for at in (e.payload.scanned_through, *(p.last_event_at for p in e.payload.positions))
-    )
 
 
 class _Counting:
@@ -269,7 +244,7 @@ class _Counting:
 
 async def run_fetch(
     source: DataApiSource,
-    store_events: Iterable[EventBase],
+    stored: StoredWallets,
     *,
     periods: Iterable[str],
     top_n: int,
@@ -285,19 +260,15 @@ async def run_fetch(
     now = clock.now()
     counting = _Counting(source)
     seeded = await seed(counting, periods=periods, top_n=top_n)
-    stored = _positions(store_events)
-    marks = watermarks(stored)
-    known: defaultdict[str, dict[str, WalletPosition]] = defaultdict(dict)
-    for (wallet, token_id), pos in latest_positions(stored).items():
-        known[wallet][token_id] = pos
-    wallets = list(dict.fromkeys([*seeded, *(e.payload.wallet for e in stored)]))
+    wallets = list(dict.fromkeys([*seeded, *stored.position_wallets]))
     leagues = _leagues(store_leagues)
+    slots = asyncio.Semaphore(_WALLETS_AT_ONCE)
 
     async def fetch(w: str) -> _Fetched | None:
-        since = None if full else marks.get(w)
-        return await _fetch(
-            counting, w, since=since, known=known.get(w, {}), now=now, leagues=leagues
-        )
+        since = None if full else stored.position_marks.get(w)
+        async with slots:
+            known = _latest_positions(await stored.events(w))
+            return await _fetch(counting, w, since=since, known=known, now=now, leagues=leagues)
 
     async with asyncio.TaskGroup() as tg:
         tasks = [tg.create_task(fetch(w)) for w in wallets]
@@ -411,23 +382,10 @@ async def fetch_trades(
     return None if got is None else got.event
 
 
-def _trades(events: Iterable[EventBase]) -> list[WalletTradesFetched]:
-    return [e for e in events if isinstance(e, WalletTradesFetched)]
-
-
-def trade_watermarks(events: Iterable[EventBase]) -> dict[str, datetime]:
-    """Max over stored trades' ``at`` and ``scanned_through`` per wallet (see ``watermarks``)."""
-    return _newest(
-        (e.payload.wallet, at)
-        for e in _trades(events)
-        for at in (e.payload.scanned_through, *(t.at for t in e.payload.trades))
-    )
-
-
 async def run_fetch_trades(
     source: DataApiSource,
     wallets: Iterable[str],
-    store_events: Iterable[EventBase],
+    stored: StoredWallets,
     *,
     floor: datetime,
     clock: Clock,
@@ -441,23 +399,25 @@ async def run_fetch_trades(
     """
     now = clock.now()
     counting = _Counting(source)
-    stored = _trades(store_events)
-    marks = trade_watermarks(stored)
-    keys: defaultdict[str, set[TradeKey]] = defaultdict(set)
-    for e in stored:
-        keys[e.payload.wallet].update(trade_key(t) for t in e.payload.trades)
+    slots = asyncio.Semaphore(_WALLETS_AT_ONCE)
 
     def since(wallet: str) -> datetime:
-        mark = None if full else marks.get(wallet)
+        mark = None if full else stored.trade_marks.get(wallet)
         return floor if mark is None else max(mark - _START_SLACK, floor)
 
     leagues = _leagues(store_leagues)
 
     async def fetch(w: str) -> _TradesFetched | None:
-        stored_keys = keys.get(w, set())
-        return await _fetch_trades(
-            counting, w, since=since(w), stored=stored_keys, now=now, leagues=leagues
-        )
+        async with slots:
+            keys = {
+                trade_key(t)
+                for e in await stored.events(w)
+                if isinstance(e, WalletTradesFetched)
+                for t in e.payload.trades
+            }
+            return await _fetch_trades(
+                counting, w, since=since(w), stored=keys, now=now, leagues=leagues
+            )
 
     async with asyncio.TaskGroup() as tg:
         tasks = [tg.create_task(fetch(w)) for w in dict.fromkeys(wallets)]

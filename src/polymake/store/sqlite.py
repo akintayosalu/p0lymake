@@ -702,6 +702,11 @@ class _Db:
         rows = self.con.execute(sql, params).fetchall()
         return [(int(r[0]), int(r[1]), str(r[2]), int(r[3])) for r in rows]
 
+    def fetch_rows(self, seqs: Sequence[int]) -> list[_Row]:
+        sql = f"SELECT {_PAGE_COLUMNS} FROM events WHERE seq = ?"
+        rows = [self.con.execute(sql, (seq,)).fetchone() for seq in seqs]
+        return [(int(r[0]), int(r[1]), str(r[2]), int(r[3])) for r in rows if r is not None]
+
     def book_token(self, token_id: str) -> tuple[int, str] | None:
         """(``token_no``, ``condition_id``) of a stored token; never inserts."""
         row = self.con.execute(
@@ -754,6 +759,12 @@ class _Db:
             )
             page.append(_BookRow(event, str(r[10]), levels.get(event[:3], [])))
         return page
+
+
+def _stored(row: _Row) -> StoredEvent:
+    seq, recorded_at_us, body, _ = row
+    event = cast("AnyEvent", parse_event(body))
+    return StoredEvent(seq=seq, recorded_at=from_us(recorded_at_us), event=event)
 
 
 def _opt_int(value: object) -> int | None:
@@ -913,18 +924,17 @@ class SqliteEventStore:
                 limit=batch_size,
             )
             rows = await self._run(fetch)
-            for seq, recorded_at_us, body, ts_us in rows:
-                cursor = (ts_us, seq)
+            for row in rows:
+                cursor = (row[3], row[0])
                 # Decode on the loop thread, row by row, so rows before a bad one are
                 # still yielded (S15.3).
-                event = parse_event(body)
-                yield StoredEvent(
-                    seq=seq,
-                    recorded_at=from_us(recorded_at_us),
-                    event=cast("AnyEvent", event),
-                )
+                yield _stored(row)
             if len(rows) < batch_size:
                 return
+
+    async def read_events(self, seqs: Sequence[int]) -> list[StoredEvent]:
+        """The events with these ``seq``s, in the order asked for; unknown ones are left out."""
+        return [_stored(row) for row in await self._run(partial(self._db.fetch_rows, seqs))]
 
     def read_book(
         self,

@@ -75,7 +75,11 @@ class ScoringInput:
 
 
 class WalletScorer(Protocol):
-    """Pure, deterministic wallet scoring (plan phase2-wallets section 2.2)."""
+    """Pure, deterministic wallet scoring (plan phase2-wallets section 2.2).
+
+    Each wallet is judged on its own rows and the closes only, never against other wallets:
+    the daily run hands wallets over one at a time (plan wallets-memory).
+    """
 
     @property
     def definition_id(self) -> str: ...

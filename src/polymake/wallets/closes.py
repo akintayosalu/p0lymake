@@ -6,7 +6,7 @@ Kickoffs come from recorded discovery events; a close is tried in the order
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -17,7 +17,6 @@ from polymake.events.book import BandEvent, book_at
 from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
 from polymake.events.wallet import TokenClose, WalletTrade
-from polymake.wallets.history import History
 
 __all__ = [
     "LIVENESS_WINDOW",
@@ -27,7 +26,7 @@ __all__ = [
     "band_mid",
     "kickoffs_from",
     "resolve_close",
-    "tokens_to_resolve",
+    "tokens_due",
     "trade_close",
 ]
 
@@ -148,16 +147,12 @@ def resolve_close(
     return close(None, "none")
 
 
-def tokens_to_resolve(
-    history: History, kickoffs: Mapping[str, Kickoff], *, now: datetime
-) -> list[str]:
-    """Traded tokens with a kickoff, ``now >= K + 1 h`` and no stored close (sorted)."""
-    kick_of = {tok: k for k in kickoffs.values() for tok in k.token_ids}
-    traded = {t.token_id for ts in history.trades.values() for t in ts}
-    return sorted(
+def tokens_due(kickoffs: Mapping[str, Kickoff], resolved: Set[str], *, now: datetime) -> set[str]:
+    """Tokens with ``now >= kickoff + 1 h`` that are not in ``resolved``."""
+    return {
         tok
-        for tok in traded
-        if tok in kick_of
-        and tok not in history.closes
-        and now >= kick_of[tok].kickoff_at + RESOLVE_DELAY
-    )
+        for k in kickoffs.values()
+        if now >= k.kickoff_at + RESOLVE_DELAY
+        for tok in k.token_ids
+        if tok not in resolved
+    }

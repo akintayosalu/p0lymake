@@ -116,6 +116,17 @@ async def test_format_version_recorded_as_2(db: Path) -> None:
 
 
 # S14.6
+async def test_read_events_follows_the_asked_order_and_skips_unknown_numbers(db: Path) -> None:
+    s = await SqliteEventStore.open(db, clock=StepClock(t(100)))
+    try:
+        await s.append_many([make_trade(n) for n in (1, 2, 3)])
+        stored = {se.seq: se async for se in s.replay()}
+        assert await s.read_events([3, 99, 1]) == [stored[3], stored[1]]
+        assert await s.read_events([]) == []
+    finally:
+        await s.close()
+
+
 async def test_wal_mode(db: Path) -> None:
     s = await SqliteEventStore.open(db, clock=StepClock(t(100)))
     try:

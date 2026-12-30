@@ -25,8 +25,6 @@ from polymake.events.feed import FeedStatus, FeedStatusKind, FeedStatusPayload
 from polymake.events.market import MarketDiscovered, MarketLifecycleChanged
 from polymake.events.primitives import Component, Side
 from polymake.events.wallet import (
-    ClosesResolved,
-    ClosesResolvedPayload,
     TokenClose,
     WalletTrade,
     WalletTradesFetched,
@@ -37,10 +35,9 @@ from polymake.wallets.closes import (
     band_mid,
     kickoffs_from,
     resolve_close,
-    tokens_to_resolve,
+    tokens_due,
     trade_close,
 )
-from polymake.wallets.history import fold
 
 D = Decimal
 GOLDEN = Path(__file__).parents[1] / "fixtures/events/golden"
@@ -372,23 +369,13 @@ def test_5b_own_band_beats_sibling_and_trades() -> None:
     assert (got.price, got.source) == (D("0.48"), "band_mid")
 
 
-def test_6_tokens_to_resolve_waits_one_hour_and_skips_done_or_unknown() -> None:
+def test_6_tokens_are_due_one_hour_after_kickoff_unless_resolved_or_without_kickoff() -> None:
     kicks = kickoffs_from([discovered(K, K - timedelta(days=1))])
-    hist = fold([trades_event(K, trade(K - 10 * MIN, "0.45"))])
-    assert tokens_to_resolve(hist, kicks, now=K + 59 * MIN) == []
-    assert tokens_to_resolve(hist, kicks, now=K + 60 * MIN) == ["tokA"]
-
-    done = TokenClose(token_id="tokA", condition_id=COND, kickoff_at=K, price=None, source="none")
-    closed = ClosesResolved(
-        ts=K + 2 * 60 * MIN,
-        source=Component.WALLETS,
-        payload=ClosesResolvedPayload(closes=(done,)),
-    )
-    hist2 = fold([trades_event(K, trade(K - 10 * MIN, "0.45")), closed])
-    assert tokens_to_resolve(hist2, kicks, now=K + timedelta(hours=3)) == []
-
+    assert tokens_due(kicks, set(), now=K + 59 * MIN) == set()
+    assert tokens_due(kicks, set(), now=K + 60 * MIN) == {"tokA", "tokB"}
+    assert tokens_due(kicks, {"tokA"}, now=K + timedelta(hours=3)) == {"tokB"}
     no_kick = kickoffs_from([discovered(None, K - timedelta(days=1))])
-    assert tokens_to_resolve(hist, no_kick, now=K + timedelta(hours=3)) == []
+    assert tokens_due(no_kick, set(), now=K + timedelta(hours=3)) == set()
 
 
 def _kick() -> Kickoff:
