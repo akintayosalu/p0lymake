@@ -20,6 +20,7 @@ import logging
 import sys
 import threading
 import time as _time
+import weakref
 from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
@@ -45,12 +46,12 @@ from polymake.events.position import PositionSettled
 from polymake.events.risk import RiskDecision
 from polymake.events.signal import SmartFlowSignal, WalletTradeSeen
 from polymake.events.wallet import (
-    ClosesResolved,
     SmartWalletSet,
     WalletPositionsFetched,
     WalletTradesFetched,
 )
 from polymake.explorer import public
+from polymake.explorer.fold import Ledger, fold_wallets
 from polymake.explorer.fresh import SET_MAX_AGE, STORE_MAX_AGE, Refresher, Source, stale
 from polymake.explorer.paper import Marks, PaperBook
 from polymake.explorer.prices import (
@@ -95,7 +96,6 @@ from polymake.signals.rules import skip_reasons
 from polymake.store.sqlite import SqliteEventStore
 from polymake.strategy.engine import DEFAULT_PORTFOLIO
 from polymake.wallets.config import WalletsConfig
-from polymake.wallets.history import History, fold
 from polymake.wallets.parse import league_of
 from polymake.wallets.scorers import describe as describe_scorer
 from polymake.wallets_cli import load_config as load_wallets_config
@@ -168,6 +168,8 @@ class _Seen:
     wallets_at: datetime | None = None
     markets: tuple[EventBase, ...] = ()
     """The recording's market events, in replay order."""
+    tokens: Mapping[str, MarketInfo] = field(default_factory=dict[str, MarketInfo])
+    """Each token's market, from ``markets``."""
     recording_seq: int = 0
     """The newest market event read; a check reads only those after it."""
     recording_id: UUID | None = None
@@ -179,7 +181,7 @@ class _Seen:
 
 @dataclass(frozen=True)
 class _Loaded:
-    history: History
+    ledger: Ledger
     explorer: Explorer
     recording: bool
     loaded_at: datetime
@@ -224,24 +226,33 @@ async def _stored_after(
     return found[1:]
 
 
-_Wallets = tuple[History, list[SmartWalletSet], int, datetime | None]
+_Wallets = tuple[Ledger, datetime | None]
+_WALLETS_PAGE = 5
+"""Events read at a time: one fetch can be 9 MB."""
 
 
-async def _read_wallets(cfg: WalletsConfig, clock: Clock, seen: int | None) -> _Wallets | None:
-    """The wallets store folded, with its last seq; ``None`` if that is still ``seen``."""
+async def _read_wallets(
+    cfg: WalletsConfig, clock: Clock, loaded: int | None, checked: int | None
+) -> tuple[_Wallets | None, int]:
+    """The wallets store folded, and its last seq.
+
+    ``None`` if that is still ``loaded``, or if it moved since the last check (``checked``):
+    the daily job is writing, and a rebuild holds the old and the new data at once.
+    ``loaded=None`` always reads.
+    """
     now = clock.now()
     store = await SqliteEventStore.open_read_only(cfg.store_path, clock=clock)
     try:
         seq = await store.last_seq()
-        if seq == seen:
-            return None
-        types = [WalletPositionsFetched, WalletTradesFetched, ClosesResolved, SmartWalletSet]
-        events = [se.event async for se in store.replay(types=types)]
+        if loaded is not None and (seq == loaded or seq != checked):
+            return None, seq
+        types = [WalletPositionsFetched, WalletTradesFetched, SmartWalletSet]
+        read = store.replay(types=types, batch_size=_WALLETS_PAGE)
+        ledger = await fold_wallets(se.event async for se in read)
         at = await _newest_at(store, now, _WALLETS_WITHIN)
     finally:
         await store.close()
-    sets = [e for e in events if isinstance(e, SmartWalletSet)]
-    return fold(events), sets, seq, at
+    return (ledger, at), seq
 
 
 async def _read_recording(cfg: WalletsConfig, clock: Clock, seen: _Seen) -> tuple[_Seen, bool]:
@@ -256,7 +267,7 @@ async def _read_recording(cfg: WalletsConfig, clock: Clock, seen: _Seen) -> tupl
         found = await _stored_after(rec, _MARKET_TYPES, seen.recording_seq, seen.recording_id)
         if found is None:
             _log.warning("recording store %s was replaced: reading it whole", path)
-            seen = replace(seen, markets=(), recording_seq=0, recording_id=None)
+            seen = replace(seen, markets=(), tokens={}, recording_seq=0, recording_id=None)
             found = await _stored_after(rec, _MARKET_TYPES, 0, None) or []
         at = await _newest_at(rec, now, _NEWEST_WITHIN)
         book_at = await rec.newest_book_at()
@@ -270,6 +281,7 @@ async def _read_recording(cfg: WalletsConfig, clock: Clock, seen: _Seen) -> tupl
     return replace(
         seen,
         markets=tuple(markets),
+        tokens=markets_by_token(markets),
         recording_seq=last.seq,
         recording_id=last.event.event_id,
         recording_at=at,
@@ -637,8 +649,11 @@ class App:
         self._cfg = cfg
         self.public = public
         """Short wallet ids, no reload, the current sets only, capped queries (``handle``)."""
-        self._known: tuple[_Loaded, frozenset[str]] | None = None
-        """The wallets a short id can stand for, per loaded state."""
+        self._known: tuple[weakref.ref[_Loaded], frozenset[str]] | None = None
+        """The wallets a short id can stand for, per loaded state (held weakly, so a replaced
+        state is freed at once)."""
+        self._checked_seq: int | None = None
+        """The wallets store's last seq at the last check."""
         self._refresh_seconds = refresh_seconds
         """How often ``main``'s refresher runs ``refresh_paper``; 0: never."""
         self._live = live
@@ -668,13 +683,13 @@ class App:
             wallets, (seen, recording) = asyncio.run(self._read_stores(_Seen(), None))
             if wallets is None:
                 raise RuntimeError("the wallets store was not read")
-            history, sets, seq, at = wallets
-            seen = replace(seen, wallets_seq=seq, wallets_at=at)
-            explorer = self._explorer(seen, history)
+            ledger, at = wallets
+            seen = replace(seen, wallets_seq=self._checked_seq or 0, wallets_at=at)
+            explorer = self._explorer(seen, ledger)
             paper = _load_paper(self._paper_cfg, self._clock)
             now = self._clock.now()
-            sets_by = stored_sets(sets)
-            loaded = _Loaded(history, explorer, recording, now, paper, sets_by, seen, now, now)
+            sets_by = stored_sets(ledger.sets)
+            loaded = _Loaded(ledger, explorer, recording, now, paper, sets_by, seen, now, now)
             self._data = loaded  # one assignment: a request sees the old or the new state
         _log.info(
             "loaded %d wallets, %d recorded market events, %d paper portfolios in %.1f s",
@@ -684,15 +699,18 @@ class App:
             (self._clock.now() - began).total_seconds(),
         )
 
-    def _explorer(self, seen: _Seen, history: History) -> Explorer:
+    def _explorer(self, seen: _Seen, ledger: Ledger) -> Explorer:
         gamma = None if self._live is None else self._live.cache.market
-        catalog = Catalog(seen.markets, history.trades, history.positions, gamma)
-        return Explorer(catalog, history.trades, history.positions, history.capped)
+        catalog = Catalog(seen.markets, ledger.trades, ledger.positions, gamma)
+        return Explorer(catalog, ledger.trades, ledger.positions, ledger.capped)
 
     async def _read_stores(
         self, seen: _Seen, wallets_seq: int | None
     ) -> tuple[_Wallets | None, tuple[_Seen, bool]]:
-        wallets = await _read_wallets(self._cfg, self._clock, wallets_seq)
+        checked = self._checked_seq
+        wallets, self._checked_seq = await _read_wallets(
+            self._cfg, self._clock, wallets_seq, checked
+        )
         return wallets, await _read_recording(self._cfg, self._clock, seen)
 
     def _failure(self, what: str) -> None:
@@ -724,7 +742,8 @@ class App:
         return True
 
     def refresh_stores(self) -> bool:
-        """Reload the wallets store if it changed and read the recording's new market events.
+        """Reload the wallets store if it changed and then stayed the same for one check, and
+        read the recording's new market events.
 
         A failure keeps the previous state; ``False`` then.
         """
@@ -734,19 +753,19 @@ class App:
                 found = asyncio.run(self._read_stores(data.seen, data.seen.wallets_seq))
                 wallets, (seen, recording) = found
                 now = self._clock.now()
-                history, sets_by = data.history, data.sets
+                ledger, sets_by = data.ledger, data.sets
                 if wallets is not None:
-                    history, sets, seq, at = wallets
-                    sets_by = stored_sets(sets)
-                    seen = replace(seen, wallets_seq=seq, wallets_at=at)
+                    ledger, at = wallets
+                    sets_by = stored_sets(ledger.sets)
+                    seen = replace(seen, wallets_seq=self._checked_seq or 0, wallets_at=at)
                 same = (seen.recording_seq, seen.recording_id)
                 if wallets is None and same == (data.seen.recording_seq, data.seen.recording_id):
                     loaded = replace(data, seen=seen, recording=recording, checked_at=now)
                 else:
-                    ex = self._explorer(seen, history)
+                    ex = self._explorer(seen, ledger)
                     loaded = replace(
                         data,
-                        history=history,
+                        ledger=ledger,
                         explorer=ex,
                         recording=recording,
                         loaded_at=now,
@@ -995,7 +1014,7 @@ class App:
         path = self._cfg.recording_store_path
         if path is None or not self.data.recording:
             return None
-        markets = markets_by_token(self.data.seen.markets)
+        markets = self.data.seen.tokens
         want = [t for t in sorted(tokens) if t in markets][:_RECORDER_MAX]
         if not want:
             return None
@@ -1144,10 +1163,10 @@ class App:
     def _resolve(self, wallet: str) -> str:
         data = self.data
         known = self._known
-        if known is None or known[0] is not data:
+        if known is None or known[0]() is not data:
             sets = (*(s for ss in data.sets.values() for s in ss), *data.paper.sets)
             wallets = data.explorer.wallets | {w.wallet for s in sets for w in s.payload.wallets}
-            known = self._known = (data, wallets)
+            known = self._known = (weakref.ref(data), wallets)
         return public.resolve(wallet, known[1])
 
     def _hidden(self, *states: _Loaded) -> dict[str, str]:
@@ -1185,7 +1204,7 @@ class App:
             return self._paper(unquote(path.removeprefix("/api/paper/")))
         ex = self.data.explorer
         if path == "/api/meta":
-            span = ex.trade_span()
+            span = ex.trade_span
             keep = 1 if self.public else None  # public mode uses the current sets only
             return {
                 "scorers": self.scorers,
@@ -1347,6 +1366,14 @@ class _Server(ThreadingHTTPServer):
         self.page = _PAGE.read_bytes() if app.public else None
         self.public_headers = public.headers(self.page.decode()) if self.page else {}
         self.gate = public.Gate(_PUBLIC_CONCURRENT) if app.public else None
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """One line, not a traceback, for a client (or the proxy) that left mid-request."""
+        error = sys.exc_info()[1]
+        if isinstance(error, ConnectionError | TimeoutError):
+            _log.info("client disconnected before its reply was sent (%s)", type(error).__name__)
+        else:
+            _log.error("request failed", exc_info=error)
 
 
 _STORES_EVERY = 600

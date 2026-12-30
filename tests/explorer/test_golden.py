@@ -6,8 +6,12 @@ skips. Plan: docs/plans/explorer-memory.md (G1).
 
 from __future__ import annotations
 
+import asyncio
+import gc
 import json
 import os
+import weakref
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -102,6 +106,27 @@ def test_route_matches_its_golden_file(
         pytest.skip("golden file rewritten")
     assert file.is_file(), f"no golden file {file}: run with POLYMAKE_GOLDEN_UPDATE=1"
     assert text == file.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("public_mode", [False, True])
+def test_a_refresh_equals_a_fresh_load_and_frees_the_old_state(
+    tmp_path: Path, public_mode: bool
+) -> None:
+    """A later fetch and set: M1 now lost, D ranked first."""
+    stores = golden.build(tmp_path)
+    app = golden.app(stores, public=public_mode)
+    respond(app, "/api/wallet", {"wallet": A})  # public mode remembers the state's wallets
+    old = weakref.ref(app.data)
+    asyncio.run(golden.append_later_fetch(stores))
+    assert app.refresh_stores() and app.refresh_stores()
+    gc.collect()
+    assert old() is None
+    fresh = golden.app(stores, public=public_mode)
+    for name, path, q in REQUESTS:
+        if name != "health":
+            assert _stable(respond(app, path, q)) == _stable(respond(fresh, path, q)), name
+    wallets = cast(list[dict[str, Any]], app.handle("/api/wallets", {}))
+    assert wallets[0]["wallet"].startswith(WD[:6])
 
 
 def test_no_stale_golden_files() -> None:

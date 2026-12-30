@@ -51,11 +51,11 @@ The K rows are from the server on 2026-12-26 unless noted. The E rows come from 
 | K3 | `/api/markets` / `/api/meta` | 36 s (past Caddy's 30 s) / ~2.3 s | direct to 127.0.0.1 |
 | K4 | Signals replay | 61,819 orders in 2.8 s | log |
 | K5 | Stores | wallets ~796 MB, paper ~884 MB, recording none (Phase A) | `du` |
-| E1 | Load: `load_s`, `rss_mb` after gc, `maxrss_mb` (the process's lifetime peak) | to fill | `loaded` line |
-| E2 | Each golden route's `ms` and status, public mode | to fill | `route` lines |
-| E3 | Refresh (H4): `refresh_s`, `refresh_peak_mb` (the refresh's own peak: `VmHWM`, reset just before it), `rss_mb` right after it | to fill | `refreshed` line |
-| E4 | The `_known` pin: `rss_mb` − `rss_unpinned_mb`, the old state that public mode's short-id cache holds after a refresh until a request resolves a wallet. A lower bound: freed memory isn't always returned to the OS | to fill | `refreshed` line |
-| E5 | The live explorer just before the stop: `MemoryCurrent`, `MemorySwapCurrent`, `MemoryPeak` | to fill | `systemctl show` in the block |
+| E1 | Load: `load_s`, `rss_mb` after gc, `maxrss_mb` (the process's lifetime peak) | **before (2026-12-30, `71f01ba`, wallets and paper snapshots of 12-25):** `load_s` 70.9, `rss_mb` 4,640, `maxrss_mb` 4,640 | `loaded` line |
+| E2 | Each golden route's `ms` and status, public mode | **before:** every route under 0.5 s with no swapping (`meta` 162 ms, `markets` 21 ms, `strategy_wallets` 423 ms), so K3's 36 s was swap | `route` lines |
+| E3 | Refresh (H4): `refresh_s`, `refresh_peak_mb` (the refresh's own peak: `VmHWM`, reset just before it), `rss_mb` right after it | **before:** killed at the 6.5 GB cap (memory peak 6.3 GB) | `refreshed` line |
+| E4 | The `_known` pin: `rss_mb` − `rss_unpinned_mb`, the old state that public mode's short-id cache holds after a refresh until a request resolves a wallet. A lower bound: freed memory isn't always returned to the OS | **before:** no value (the refresh was killed) | `refreshed` line |
+| E5 | The live explorer just before the stop: `MemoryCurrent`, `MemorySwapCurrent`, `MemoryPeak` | **before:** 3.2 GB RAM + 1.7 GB swap | `systemctl show` in the block |
 
 ## 4. Step M: measure on the server (operator)
 
@@ -102,7 +102,7 @@ Send back the `grep` output. The log appends, with one `==` header (the deployed
 - **E3:** if `refresh_peak_mb` after PR 2 is over 1.8 GB, the incremental refresh (option C2 in section 6) is needed before Phase B. Otherwise the debounced rebuild in PR 2 is enough.
 - **E4** is the `_known` pin that F3 removes. After PR 2 it must be about 0.
 - **E1 `load_s`:** if it is still over about 90 s on the server after PR 2, the remaining cost is parsing (section 9, R3).
-- **Interning Decimals and datetimes (PR 2):** this is not measured on the server. The PR 2 implementer decides it by measuring the compact fold on a synthetic store, with tracemalloc in a test or a short script (for example the F1 growth fixture, scaled up). Intern them as well as strings only if that saves at least 10% of the fold's retained bytes.
+- **Interning Decimals and datetimes (PR 2):** this is not measured on the server. The PR 2 implementer decides it by measuring the compact fold on a synthetic store, with tracemalloc in a test or a short script (for example the F1 growth fixture, scaled up). Intern them as well as strings only if that saves at least 10% of the fold's retained bytes. **Result (2026-12-29, a 20 s sample of the Mac's wallets store: 455,050 fills, 887,417 positions):** numbers save 38% (489 → 303 MB), so they are interned; times save 5%, so they are not.
 - **PRs 3 and 4 wait for the read-model decision** (section 8 note). The window and set-restriction sizes (how many rows are older than 180 days, or belong to wallets outside the sets) and the paper share are measured then, if they are still needed.
 - **Arenas:** if the `ARENA=2` run shows at least 10% less `rss_mb`, D1 keeps `MALLOC_ARENA_MAX=2`. It is cheap either way.
 
@@ -147,14 +147,13 @@ class Holding:       # a wallet's latest stored version of one position
 
 @dataclass(frozen=True)
 class Ledger:
-    trades: Mapping[str, tuple[Fill, ...]]           # wallet -> fills, deduped, in store order
+    trades: Mapping[str, tuple[Fill, ...]]           # wallet -> fills, deduped, in store order; an empty fetch still has an entry (positions too)
     positions: Mapping[str, Mapping[str, Holding]]   # wallet -> token -> latest version
-    wallets: frozenset[str]                          # every wallet with any positions or trades fetch, even an empty one (also outside sets)
     capped: frozenset[str]
     sets: tuple[SmartWalletSet, ...]                 # in store order
     # PR 3 adds: window_start: datetime | None, cards: wallet-derived market cards + verdicts
 
-def fold_wallets(events: Iterable[EventBase], *, window_start: datetime | None = None) -> Ledger: ...
+async def fold_wallets(events: AsyncIterable[EventBase]) -> Ledger: ...   # PR 3 adds window_start
 def restrict(ledger: Ledger, detailed: Collection[str]) -> Ledger: ...   # PR 3, W2
 ```
 
@@ -250,22 +249,23 @@ Acceptance:
 
 Behaviour:
 - `Catalog`, `Explorer` and `verdicts` take the Protocol rows, with positions as wallet → token → latest row.
-- `Explorer(…, wallets=…)` takes the wallet set explicitly.
 - `trade_span` is computed at build.
-- Each wallet's bets are built once, sorted by first buy, and a window is a bisect. `bets_of` keeps its meaning.
+- `verdicts` and `MarketCard` hold tuples, not a set per market (~160,000 markets on the Mac's store: the catalog keeps 88 MB instead of 151 and peaks at 168 MB instead of 291, by tracemalloc).
+- Each wallet's bets are built once, sorted by first buy, and a window is a bisect (`Explorer.bets`). `bets_of` builds them all and takes no window.
 
 Acceptance:
 1. Golden unchanged.
-2. `Explorer.bets(w, s, e)` equals `bets_of(w, rows, s, e)` over a table of windows: empty, one day, all; first buy exactly at `start` (in) and exactly at `end` (out); a wallet with only sells.
+2. `Explorer.bets(w, s, e)`: an empty window; first buy exactly at `start` (in) and exactly at `end` (out); a wallet with only sells.
 3. `trade_span` is `None` with no trades, otherwise (min, max).
 
 **F3. App wiring and debounce.** Files: `src/polymake/explorer_cli.py`, `tests/explorer/test_cli.py`.
 
 Behaviour:
-- `_read_wallets` streams `replay(types=[WalletPositionsFetched, WalletTradesFetched, SmartWalletSet])` into `fold_wallets`, with no list and no closes.
+- `_read_wallets` streams `replay(types=[WalletPositionsFetched, WalletTradesFetched, SmartWalletSet])` into `fold_wallets`, with no list and no closes. It reads 5 events a page, because one fetch can be 9 MB.
 - `_Loaded` holds the `Ledger`, not a `History`.
 - `refresh_stores` rebuilds the wallets data only when `last_seq` differs from the loaded seq **and** equals the seq the previous check saw.
 - The recording's token → market map is computed once per recording read and kept in `_Seen`, not rebuilt per request.
+- A client that disconnects before its reply is logged in one line, not a traceback.
 - `App._known` (public mode's short-id lookup) must not hold the previous `_Loaded`. Keep the known wallets on the loaded state, or key them without a reference to it. Today a refresh leaves the old state reachable until a request resolves a wallet (E4).
 
 Acceptance:
