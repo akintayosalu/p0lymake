@@ -31,6 +31,7 @@ from polymake.events.base import EventBase
 from polymake.events.book import BAND_LOOKBACK, BandEvent, book_at, complement
 from polymake.events.feed import FeedStatus
 from polymake.events.market import MarketDiscovered, MarketInfo
+from polymake.events.marketdata import TradeObserved
 from polymake.events.order import ExitPlan, FillLevel, OrderFilled, OrderIntent
 from polymake.events.position import PositionSettled
 from polymake.events.primitives import Sport
@@ -45,6 +46,7 @@ from polymake.watchers import ExitReason, WatcherEngine
 
 __all__ = [
     "MARK_MAX_AGE",
+    "NOT_STATE",
     "PaperEngine",
     "PaperStatus",
     "PortfolioStatus",
@@ -83,6 +85,10 @@ def following_of(f: FollowingConfig) -> Following:
         max_rank=f.max_rank,
         name=f.name,
     )
+
+
+NOT_STATE: Final = (TradeObserved,)
+"""Stored event types that ``PaperEngine.restore`` does not need (market data, half the store)."""
 
 
 class PaperEngine:
@@ -135,7 +141,8 @@ class PaperEngine:
         return produced
 
     async def restore(self, stored: Iterable[EventBase]) -> int:
-        """Rebuild state from stored events, in order, discarding outputs; returns the count."""
+        """Rebuild state from stored events, in write order (a smart set dispatched late keeps
+        its older ``ts``), discarding outputs; returns the count. May be called in parts."""
         handlers = [h for h in self._handlers if h is not self.oms]
         n = 0
         self.risk.restoring = True

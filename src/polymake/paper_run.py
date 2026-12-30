@@ -67,7 +67,7 @@ from polymake.marketdata.scope import select_markets
 from polymake.marketdata.service import MarketDataService
 from polymake.marketdata.transport import WsTransport
 from polymake.marketdata.universe import rehydrate_universe
-from polymake.paper import PaperEngine, build, fetch_marks, file_kill_switch, status
+from polymake.paper import NOT_STATE, PaperEngine, build, fetch_marks, file_kill_switch, status
 from polymake.paper_config import PaperConfig
 from polymake.store.sqlite import SqliteEventStore
 from polymake.wallets.data_api import DataApiSource
@@ -311,24 +311,24 @@ class _Session:
     # --- startup ---------------------------------------------------------------------------
 
     async def restore(self) -> DiscoveryState:
-        stored = [se async for se in self.store.replay()]
-        events = [se.event for se in sorted(stored, key=lambda se: se.seq)]
-        for event in events:
-            self.quotes.learn(event)
-        await self.engine.restore(events)
-        self.seen = {e.event_id for e in events if isinstance(e, WalletTradeSeen | SmartWalletSet)}
         since = self.clock.now() - self.cfg.discovery.rehydrate_lookback
-        markets = [
-            e
-            for e in events
-            if isinstance(e, MarketDiscovered | MarketLifecycleChanged) and e.ts >= since
-        ]
+        markets: list[EventBase] = []
+        count = 0
+        # one at a time: the stored orders grow by tens of thousands a day
+        async for se in self.store.replay_written(skip=NOT_STATE):
+            event = se.event
+            self.quotes.learn(event)
+            count += await self.engine.restore([event])
+            if isinstance(event, WalletTradeSeen | SmartWalletSet):
+                self.seen.add(event.event_id)
+            elif isinstance(event, MarketDiscovered | MarketLifecycleChanged) and event.ts >= since:
+                markets.append(event)
         if markets:
             self.markets_ready.set()
         open_count = sum(self.engine.strategy.portfolio(n).open_count for n in self.engine.settings)
         _log.info(
             "restored %d stored events (market events %d, open positions %d)",
-            len(events),
+            count,
             len(markets),
             open_count,
         )

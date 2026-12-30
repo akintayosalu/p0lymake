@@ -21,7 +21,7 @@ import pytest
 from polymake.events import TradeObserved
 from polymake.events.registry import UnknownEventTypeError, event_type_of
 from polymake.store.sqlite import SqliteEventStore
-from tests.conftest import StepClock, make_trade, t
+from tests.conftest import StepClock, make_discovered, make_trade, t
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -116,6 +116,20 @@ async def test_format_version_recorded_as_2(db: Path) -> None:
 
 
 # S14.6
+async def test_replay_written_keeps_write_order_across_pages_and_skips_types(db: Path) -> None:
+    s = await SqliteEventStore.open(db, clock=StepClock(t(100)))
+    try:
+        later_first = [make_trade(n, ts=t(50 - n)) for n in range(2, 7)]
+        await s.append_many([*later_first, make_discovered()])
+        got = [se async for se in s.replay_written(batch_size=2)]
+        assert [se.seq for se in got] == [1, 2, 3, 4, 5, 6]
+        assert [se.event for se in got[:5]] == later_first
+        rest = [se async for se in s.replay_written(skip=[TradeObserved], batch_size=2)]
+        assert rest == got[5:]
+    finally:
+        await s.close()
+
+
 async def test_wal_mode(db: Path) -> None:
     s = await SqliteEventStore.open(db, clock=StepClock(t(100)))
     try:
