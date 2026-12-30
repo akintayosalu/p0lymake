@@ -17,6 +17,7 @@ from pathlib import Path
 
 from polymake._cli import SystemClock
 from polymake.backtest_cli import load_job
+from polymake.events.base import EventBase
 from polymake.events.wallet import (
     ClosesResolved,
     WalletPosition,
@@ -125,17 +126,30 @@ async def open_store(path: Path) -> SqliteEventStore:
 
 
 async def load_history(
-    path: Path, until: datetime | None = None
+    path: Path, until: datetime | None = None, *, known_by: datetime | None = None
 ) -> tuple[History, datetime | None]:
     """The folded wallets history and the time of the last trades fetch; with ``until``,
-    only what the store held at that time (events stored at or before it)."""
+    only what the store held at that time (events stored at or before it). ``known_by`` keeps
+    later fetches, but only of wallets first fetched by then: a wallet found later may have
+    been found for what it did since."""
     store = await open_store(path)
     end = None if until is None else until + timedelta(microseconds=1)
     try:
         types = [WalletPositionsFetched, WalletTradesFetched, ClosesResolved]
-        events = [se.event async for se in store.replay(types=types, end=end)]
+        events: list[EventBase] = [se.event async for se in store.replay(types=types, end=end)]
     finally:
         await store.close()
+    if known_by is not None:
+        known: set[str] = set()
+        kept: list[EventBase] = []
+        for e in events:  # by ts, so a wallet known by then is met before its later fetches
+            if isinstance(e, WalletPositionsFetched | WalletTradesFetched):
+                if e.ts <= known_by:
+                    known.add(e.payload.wallet)
+                elif e.payload.wallet not in known:
+                    continue
+            kept.append(e)
+        events = kept
     fetches = [e.ts for e in events if isinstance(e, WalletTradesFetched)]
     return fold(events), max(fetches, default=None)
 

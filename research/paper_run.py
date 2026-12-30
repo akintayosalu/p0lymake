@@ -10,10 +10,10 @@ sides of one market, so these games are counted and their P&L disclosed.
 
 The backtest replays each paper following (``replay_following``) from the paper run's first
 event with the paper's strategy, limits, wallets config and tick, at one delay, scoring entry
-fills held to the result under the paper's fee model. Its wallet trades end at the wallets
-store's last fetch, so its window ends there at the latest, and only paper entries before
-that are compared. Config paths in the ``*.toml`` files resolve against the folder above
-``--config-dir``. Plan: docs/plans/phase4-paper.md (N1).
+fills held to the result under the paper's fee model. A fetch after the cut-off counts, for
+wallets known by then; if the last one is earlier, the window ends there and only paper
+entries before that are compared. Config paths in the ``*.toml`` files resolve against the
+folder above ``--config-dir``. Plan: docs/plans/phase4-paper.md (N1).
 """
 
 from __future__ import annotations
@@ -54,6 +54,7 @@ RUN_GAPS = (
     "the paper run restarted 2026-12-24 08:02-08:03 UTC (state restored from its store)",
     "the recorder was down 2026-12-24 15:12-15:43 UTC, so the backtest has no books then; "
     "the paper run reads its own feed",
+    "both were stopped 2026-12-25 04:00-06:08 UTC, so orders seen then were not traded",
 )
 RUN_DELAY = "measured delay p50 ~141 s"
 _PAPER_TYPES: tuple[type[EventBase], ...] = (
@@ -475,7 +476,7 @@ async def run_backtest(
     base: Job, cfg: PaperConfig, start: datetime, end: datetime, delay_s: int
 ) -> Backtest | None:
     began = monotonic()
-    history, last_fetch = await load_history(base.wallets.store_path, until=end)
+    history, last_fetch = await load_history(base.wallets.store_path, known_by=end)
     stop = end if last_fetch is None else min(end, last_fetch)
     out: dict[str, list[Entry]] = {}
     for f in cfg.followings:

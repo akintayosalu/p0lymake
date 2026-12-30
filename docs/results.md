@@ -26,6 +26,9 @@ numbers, exclusions and caveats. Wallet addresses are shortened.
   price band, and no take-profit rule on underdogs beats the fees.
 - **Individual edge exists, but following the leaderboard did not capture it.** The top wallet
   made $2.2M at about +5.6% per dollar, almost all in $10k+ bets.
+- **Live paper trading agrees with both the finding and the backtest.** Over 5.5 days one of
+  three portfolios made money and no return is distinguishable from zero. On trades taken by
+  both, paper and backtest returns differ by at most 0.1 points.
 - **Engineering:** the book store uses about **50 times less disk** per order-book update than
   the first design, with every stored book checked exact against the exchange about a million
   times ([details](book-storage-results.md)).
@@ -48,7 +51,7 @@ money. That needs three things to hold:
 | Wallet store (Data API) | Positions and trades of 969 wallets seeded from the top 500 of the sports leaderboard (all-time and monthly PnL) | Positions back to 2025-11, up to 2026-12-23 |
 | Shadow signal watcher | When we saw each smart-wallet order, against its fill time | 2026-12-22 to 2026-12-23 |
 | Public price history (Gamma, Data API) | Pre-kickoff and in-play prices of 1,890 resolved moneyline markets | Kickoffs 2026-10-23 to 2026-12-21 |
-| Paper run | Live paper trading with the full pipeline | 2026-12-23 to 2026-12-28 |
+| Paper run | Live paper trading with the full pipeline | 2026-12-23 to 2026-12-29 |
 
 ## Method
 
@@ -142,15 +145,35 @@ kind of edge is what finding 1 tests for the leaderboard as a whole. ([table](fi
 
 ### 8. Paper trading
 
-*To be completed when the paper run ends on 2026-12-28.* The run follows three smart-wallet
-definitions with separate $10,000 portfolios, the US fee model and the risk gate (3% per market,
-25% per sport, 50% total, 25 open positions, 5% daily loss). The finished section will give
-the final portfolio results and compare them with a backtest over the same days.
+![Over 5.5 days one of three portfolios made money, and none is distinguishable from zero](figures/paper_run.png)
+
+Three smart-wallet definitions traded live for 5.5 days (2026-12-23 to 2026-12-29), each with
+its own $10,000 portfolio, the US fee model and the risk gate (3% per market, 25% per sport,
+50% total, 25 open positions, 5% daily loss). Positions are held to the result.
+
+| Following | Realized after fees | Closed | Won / lost | Mean return per position [95% CI] |
+|---|---:|---:|---:|---:|
+| `follow1-pnl1-all` | +$512 (+5.1%) | 109 | 62 / 47 | +7.6% [−5.7%, +21.0%] |
+| `follow1-pnl2-top20` | −$751 (−7.5%) | 50 | 24 / 26 | −16.2% [−37.8%, +3.1%] |
+| `follow2-pnl1-all` | −$72 (−0.7%) | 99 | 52 / 47 | −0.3% [−12.1%, +13.6%] |
+
+**No following shows an edge**: every interval includes zero, which fits finding 1. The three
+share wallets and games, so they are not independent. After the first day all three were ahead
+by $263 to $311, a reminder of how little a short run says. At the end, 27 positions were still
+open; they are left out of the returns.
+
+**The backtest reproduces the paper trades.** Replaying the same days at a 170 s delay, 219 of
+the 285 paper entries (77%) also appear in the backtest. On the matched entries that have
+resolved (89, 28 and 77), the mean return differs by **at most 0.1 points** (−0.07, +0.10 and
+−0.09). We did not trace the entries that don't match one by one;
+likely reasons are orders seen at different times, smart sets scored at different hours, and
+the outages listed with the table. ([table](figures/paper_run.md))
 
 One known simplification: when two followed wallets buy opposite sides of a game, the paper run
 holds both. Polymarket US nets them into one position
 ([notes](polymarket/opposite-side-netting.md)). The P&L is the same either way, but the paper run
-counts more money at risk, so it hits its position limits sooner.
+counts more money at risk, so it hits its position limits sooner. The games held on both sides
+lost money in all three portfolios (−$132, −$145 and −$23).
 
 ## Limitations
 
