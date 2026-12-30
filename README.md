@@ -23,6 +23,11 @@ profit". The platform's verdict ([full report](docs/results.md)):
   expected by chance.**
 - **Consensus and prices:** wallets agreeing on a side do not beat its price, and pre-kickoff
   prices are calibrated across 988 games.
+- **Live paper trading agrees.** Over 5.5 days and 258 closed positions, one of three portfolios
+  made money and none is distinguishable from zero. On trades taken by both, paper and backtest
+  returns differ by **at most 0.1 points**.
+
+![Cumulative realized P&L of the three paper portfolios over 5.5 days](docs/figures/paper_run.png)
 
 ## Architecture
 

@@ -57,10 +57,10 @@ pointing at the checkout's `config/`. `--end` sets the cut-off (default: the pap
 newest trading event); the store is read as it stood then, and open positions are valued at
 their fresh best bid then, as `polymake-paper status` does. The backtest replays each paper
 following from the run's first event with the paper's strategy, limits, wallets config and
-tick at `--delay` (default 170 s), ending at the wallets store's last fetch at the latest; it
-takes about a minute per following. `--no-backtest` skips it (it is also skipped when the
-recording store is missing). The restart and recorder-gap notes are constants for the
-2026-12-23 run.
+tick at `--delay` (default 170 s), ending at the wallets store's last fetch at the latest (a
+fetch after the cut-off counts, but only for wallets already known by then); it takes a few
+minutes per following. `--no-backtest` skips it (it is also skipped when the recording store is
+missing). The restart and recorder-gap notes are constants for the 2026-12-23 run.
 
 `persistence`, `consensus` and `top_wallet` study wallets seeded from the sports
 leaderboard, i.e. chosen on profit in the periods they compare; their tables say so, and
