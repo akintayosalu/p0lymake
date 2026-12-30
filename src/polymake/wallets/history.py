@@ -22,7 +22,16 @@ from polymake.events.wallet import (
     WalletTradesFetched,
 )
 
-__all__ = ["History", "TradeKey", "cut", "fold", "known_at", "trade_key"]
+__all__ = [
+    "History",
+    "TradeKey",
+    "cut",
+    "fold",
+    "known_at",
+    "newest_position_at",
+    "newest_trade_at",
+    "trade_key",
+]
 
 _RESOLVE_LAG = timedelta(days=2)
 """``end_date`` is the kickoff's UTC date; resolution lands before ``end_date + 2 d`` (DAA-RQ5)."""
@@ -55,6 +64,25 @@ TradeKey = tuple[str, str, Side, Decimal, Decimal, datetime]
 def trade_key(t: WalletTrade) -> TradeKey:
     """The S1 uniqueness key ``(tx_hash, token_id, side, price, size, at)``."""
     return (t.tx_hash, t.token_id, t.side, t.price, t.size, t.at)
+
+
+# A watermark counts rows read but not stored (``scanned_through``: league-dropped or
+# unchanged rows), so a wallet betting mostly outside ``store_leagues`` is not re-read from
+# its last stored row on every run. ``fetch --full`` ignores watermarks.
+
+
+def newest_position_at(e: WalletPositionsFetched) -> datetime | None:
+    """The event's positions watermark."""
+    p = e.payload
+    ats = (p.scanned_through, *(r.last_event_at for r in p.positions))
+    return max((at for at in ats if at is not None), default=None)
+
+
+def newest_trade_at(e: WalletTradesFetched) -> datetime | None:
+    """The event's trades watermark."""
+    p = e.payload
+    ats = (p.scanned_through, *(t.at for t in p.trades))
+    return max((at for at in ats if at is not None), default=None)
 
 
 def fold(events: Iterable[EventBase]) -> History:

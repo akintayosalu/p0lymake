@@ -7,15 +7,17 @@ here and are synthetic: recorded pages all carry a live cursor.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from polymake.events.base import EventBase
 from polymake.events.primitives import Component
 from polymake.events.wallet import (
     PositionRun,
@@ -23,24 +25,33 @@ from polymake.events.wallet import (
     WalletPositionsFetched,
     WalletPositionsPayload,
 )
-from polymake.wallets import data_api
+from polymake.wallets import data_api, fetch
 from polymake.wallets.data_api import DataApiError, DataApiResponse, iter_pages
 from polymake.wallets.fetch import (
     PAGE_CAP,
+    FetchReport,
     fetch_wallet,
-    latest_positions,
-    run_fetch,
     seed,
-    watermarks,
 )
 from polymake.wallets.parse import Page, parse_page, parse_position
 from polymake.wallets.parse import Row as ParsedRow
 
 from ..conftest import T0, FixedClock
+from .stored import index_of
 
 _FIX = Path(__file__).resolve().parent.parent / "fixtures" / "data_api"
 W = "0x6ac5bb06a9eb05641fd5e82640268b92f3ab4b6e"
 Row = dict[str, Any]
+
+
+async def run_fetch(
+    src: data_api.DataApiSource, stored: Sequence[EventBase], **kw: Any
+) -> tuple[list[WalletPositionsFetched], FetchReport]:
+    return await fetch.run_fetch(src, await index_of(stored), **kw)
+
+
+async def watermarks(events: Sequence[EventBase]) -> dict[str, datetime]:
+    return (await index_of(events)).position_marks
 
 
 def _rows(name: str) -> list[Row]:
@@ -223,7 +234,7 @@ async def test_bad_row_is_skipped_and_counted_and_failed_wallet_yields_none() ->
     assert await fetch_wallet(src, other, since=None, known={}) is None
 
 
-# --- watermarks / latest_positions -------------------------------------------------
+# --- watermarks and stored versions -------------------------------------------------
 
 
 def _event(positions: list[WalletPosition], *, ts_s: int) -> WalletPositionsFetched:
@@ -233,7 +244,7 @@ def _event(positions: list[WalletPosition], *, ts_s: int) -> WalletPositionsFetc
     )
 
 
-def test_watermarks_and_latest_positions() -> None:
+async def test_watermark_spans_every_stored_event() -> None:
     def exact(name: str) -> list[ParsedRow]:
         return parse_page((_FIX / f"v2_{name}.json").read_text()).rows
 
@@ -248,11 +259,7 @@ def test_watermarks_and_latest_positions() -> None:
     )
     e1 = _event([a, b], ts_s=1)
     e2 = _event([a2, c], ts_s=2)
-    latest = latest_positions([e1, e2])
-    assert latest[(W, a.token_id)] == a2
-    assert latest[(W, b.token_id)] == b
-    assert latest[(W, c.token_id)] == c
-    wm = watermarks([e1, e2])
+    wm = await watermarks([e1, e2])
     assert wm == {W: max(p.last_event_at for p in (a2, b, c))}
     assert wm[W].tzinfo is not None and wm[W].utcoffset() == UTC.utcoffset(None)
     assert isinstance(wm[W], datetime)
@@ -343,7 +350,7 @@ async def test_run_fetch_second_run_is_unchanged_and_stored_wallets_refetch_from
     assert events2[0].payload.positions == ()
 
     # A stored wallet that is no longer in the seed is refetched from its watermark.
-    wm = watermarks(events1)[W]
+    wm = (await watermarks(events1))[W]
     src = Scripted({**scripts, "all": _board(other)})
     events3, r3 = await run_fetch(
         src, events1, periods=("all",), top_n=1, clock=clock, store_leagues=("*",)
@@ -354,6 +361,48 @@ async def test_run_fetch_second_run_is_unchanged_and_stored_wallets_refetch_from
     assert starts == {W: str(int((wm - timedelta(days=1)).timestamp()))}
     assert all("start" not in p for p in src.params_for("CLOSED") if p["user"] == other)
     assert r3.requests == len(src.calls)
+
+
+async def test_fetched_rows_are_compared_with_the_latest_stored_version() -> None:
+    row = _rows("positions_closed_p1")[0]
+    kw: dict[str, Any] = {"periods": ("all",), "top_n": 1, "clock": FixedClock()}
+    kw["store_leagues"] = ("*",)
+    scripts = {"all": _board(W), "CLOSED": _chain([row])}
+    (now,), _ = await run_fetch(Scripted(scripts), [], **kw)
+    (p,) = now.payload.positions
+    old = _event([p.model_copy(update={"total_pnl": p.total_pnl + 1})], ts_s=1)
+    _, report = await run_fetch(Scripted(scripts), [old, now], **kw)
+    assert (report.new, report.unchanged) == (0, 1)
+    _, report = await run_fetch(Scripted(scripts), [now, old], **kw)
+    assert (report.new, report.unchanged) == (1, 0)
+
+
+async def test_only_a_few_wallets_are_fetched_at_once() -> None:
+    wallets = [f"0x{i:040x}" for i in range(30)]
+    busy: set[str] = set()
+    most = 0
+
+    class Slow(Scripted):
+        async def get(self, path: str, params: Mapping[str, str]) -> DataApiResponse:
+            nonlocal most
+            if "user" in params:
+                busy.add(params["user"])
+                most = max(most, len(busy))
+                await asyncio.sleep(0)
+                if params["status"] == "CLOSED":
+                    busy.discard(params["user"])
+            return await super().get(path, params)
+
+    events, _ = await run_fetch(
+        Slow({"all": _board(*wallets)}),
+        [],
+        periods=("all",),
+        top_n=30,
+        clock=FixedClock(),
+        store_leagues=("*",),
+    )
+    assert [e.payload.wallet for e in events] == wallets
+    assert 1 < most <= 8
 
 
 # --- store_leagues filter and --full ------------------------------------------------
@@ -437,7 +486,7 @@ async def test_wallet_with_no_stored_rows_still_advances_its_watermark() -> None
     (ev,) = events1
     assert ev.payload.positions == ()  # every row is outside store_leagues
     assert ev.payload.scanned_through == newest
-    assert watermarks(events1) == {W: newest}
+    assert await watermarks(events1) == {W: newest}
 
     src2 = Scripted({"all": _board(W), "CLOSED": _chain([])})
     await run_fetch(src2, events1, store_leagues=("epl",), **kw)
@@ -453,7 +502,7 @@ async def test_nothing_read_leaves_scanned_through_none() -> None:
     assert events[0].payload.scanned_through is None
 
 
-def test_watermark_is_max_of_stored_rows_and_scanned_through() -> None:
+async def test_watermark_is_max_of_stored_rows_and_scanned_through() -> None:
     (pos,) = _all_closed_nongame()[:1]
     later = pos.last_event_at + timedelta(hours=5)
     earlier = pos.last_event_at - timedelta(hours=5)
@@ -464,13 +513,13 @@ def test_watermark_is_max_of_stored_rows_and_scanned_through() -> None:
         )
         return WalletPositionsFetched(ts=T0, source=Component.WALLETS, payload=payload)
 
-    assert watermarks([ev(later)]) == {W: later}
-    assert watermarks([ev(earlier)]) == {W: pos.last_event_at}
-    assert watermarks([ev(None)]) == {W: pos.last_event_at}  # old events: stored rows only
+    assert await watermarks([ev(later)]) == {W: later}
+    assert await watermarks([ev(earlier)]) == {W: pos.last_event_at}
+    assert await watermarks([ev(None)]) == {W: pos.last_event_at}  # old events: stored rows only
     only_scan = WalletPositionsPayload(
         wallet=W, since=None, capped=False, positions=(), scanned_through=later
     )
-    assert watermarks(
+    assert await watermarks(
         [WalletPositionsFetched(ts=T0, source=Component.WALLETS, payload=only_scan)]
     ) == {W: later}
 

@@ -27,7 +27,7 @@ from polymake.events.wallet import (
 from polymake.wallets import scorers
 from polymake.wallets.config import WalletsConfig
 from polymake.wallets.history import History, fold
-from polymake.wallets.score import score_all
+from polymake.wallets.score import ScoringRun, score_all
 from tests.conftest import T0, FixedClock
 
 GOLDEN = Path(__file__).parents[1] / "fixtures" / "events" / "golden"
@@ -222,3 +222,17 @@ def test_score_all_raises_when_as_of_is_after_the_clock() -> None:
     clock = FixedClock(AS_OF)
     with pytest.raises(ValueError):
         score_all(_history(), _cfg(), as_of=AS_OF + timedelta(seconds=1), clock=clock)
+
+
+def test_scoring_wallets_one_at_a_time_gives_the_same_sets() -> None:
+    v2 = {**_SCORER, "version": "2"}
+    run = ScoringRun(_cfg(_SCORER, v2), as_of=AS_OF, clock=FixedClock())
+    for event in (
+        _fetched(WEAK, "10"),
+        _fetched(QUALIFYING_A, "100", capped=True),
+        _fetched(QUALIFYING_B, "150"),
+    ):
+        run.add(fold([event]))
+    whole = score_all(_history(), _cfg(_SCORER, v2), as_of=AS_OF, clock=FixedClock())
+    assert [s.payload for s in run.sets()] == [s.payload for s in whole]
+    assert len(whole[0].payload.wallets) == 2
