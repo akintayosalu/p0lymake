@@ -614,13 +614,17 @@ def test_the_recording_banner_counts_book_updates(
     )
 
 
-def test_a_store_check_reloads_only_a_changed_wallets_store(tmp_path: Path) -> None:
+def test_a_store_check_reloads_a_changed_wallets_store_once_it_is_still(tmp_path: Path) -> None:
     app = _wallets_app(tmp_path)
-    loaded_at = app.data.loaded_at
-    assert app.refresh_stores() and app.data.loaded_at is loaded_at  # unchanged: kept
+    loaded = app.data.ledger
     newer = stored_set(T0, W2)
-    asyncio.run(_write(tmp_path / "wallets.sqlite", [newer]))
-    assert app.refresh_stores()
+    # the daily job writes between the first checks, then stops
+    for wrote in ([], [trades_of(W3)], [newer]):
+        asyncio.run(_write(tmp_path / "wallets.sqlite", wrote))
+        assert app.refresh_stores() and app.data.ledger is loaded
+    seq = _health(app)["wallets_seq"]
+    assert app.refresh_stores() and app.data.ledger is not loaded
+    assert _health(app)["wallets_seq"] == seq + 2
     meta = cast(dict[str, Any], app.handle("/api/meta", {}))
     assert meta["sets"]["sports_pnl@1"][0]["id"] == str(newer.event_id)
     rows = cast(list[dict[str, Any]], app.handle("/api/wallets", {}))
@@ -1323,6 +1327,28 @@ def test_public_server_reload_errors_and_headers(tmp_path: Path) -> None:
         assert (h["X-Content-Type-Options"], h["X-Frame-Options"]) == ("nosniff", "DENY")
         assert (h["Referrer-Policy"], h["Server"]) == ("no-referrer", "explorer")
     assert (meta_h["Cache-Control"], amb_h["Cache-Control"]) == ("public, max-age=30", "no-store")
+
+
+@pytest.mark.parametrize(
+    ("error", "logged"),
+    [(BrokenPipeError(), "client disconnected"), (RuntimeError("boom"), "RuntimeError: boom")],
+)
+def test_a_client_that_left_is_logged_in_one_line(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+    logged: str,
+) -> None:
+    def fail(*_: object, **__: object) -> None:
+        raise error
+
+    monkeypatch.setattr(explorer_cli._Handler, "_send", fail)  # pyright: ignore[reportPrivateUsage]
+    caplog.set_level("INFO", "polymake.explorer_cli")
+    with pytest.raises(http.client.RemoteDisconnected):
+        _serve(_app(tmp_path, None), [("GET", "/api/meta")])
+    assert logged in caplog.text
+    assert ("Traceback" in caplog.text) is not isinstance(error, BrokenPipeError)
 
 
 def test_a_full_public_server_turns_requests_away(tmp_path: Path) -> None:

@@ -345,6 +345,16 @@ async def _write(path: Path, events: Sequence[EventBase]) -> None:
         await store.close()
 
 
+async def append_later_fetch(stores: Stores) -> None:
+    """What the next daily job would store: a changed M1 price, a new trade and a new set."""
+    later = [
+        _fetch(A, 30 * M, _pos(M1, 0, "0", "REDEEMABLE_LOST"), _pos(M3, 1, "1")),
+        _fetch(WD, 30 * M, _trade(M3, 1, BUY, "10", "0.50", 2 * H)),
+        _set(904, "1", 20 * M, (WD, False), (A, False)),
+    ]
+    await _write(stores.root / "wallets.sqlite", later)
+
+
 @dataclass(frozen=True)
 class Stores:
     root: Path

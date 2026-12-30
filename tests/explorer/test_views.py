@@ -19,7 +19,7 @@ from polymake.events.wallet import (
     WalletTrade,
 )
 from polymake.explorer.prices import GammaMarket
-from polymake.explorer.views import Catalog, Explorer, bets_of, pick, stored_sets
+from polymake.explorer.views import Catalog, Explorer, pick, stored_sets
 from tests.conftest import T0, make_discovered, make_lifecycle
 
 W1 = "0x" + "1" * 40
@@ -150,19 +150,25 @@ def test_a_bet_is_in_the_range_of_its_first_buy_with_its_later_fills() -> None:
         # tokD: a sale before its first buy is not part of the bet
         fill(T0 - 5 * M, "0.20", "10", token="tokD", side=Side.SELL),
         fill(T0 + 4 * M, "0.25", token="tokD"),
-        # tokE: first buy at the (exclusive) end
+        # tokE: first buy at the (exclusive) end; tokG: at the (inclusive) start
         fill(END, "0.50", token="tokE"),
+        fill(T0, "0.10", token="tokG"),
         # tokF: sells more than it bought (older shares): partial history, no P&L of ours
         fill(T0 + 5 * M, "0.40", token="tokF"),
         fill(T0 + 6 * M, "0.60", "150", token="tokF", side=Side.SELL),
     ]
-    bets = bets_of(W1, trades, start, end)
+    ex = explorer({W1: trades, W2: [fill(T0, "0.50", side=Side.SELL)]}, [])
+    assert ex.bets(W2, start, end) == ex.bets(W3, start, end) == ex.bets(W1, start, start) == []
+    assert ex.trade_span == (T0 - 5 * M, END + 2 * M)
+    bets = ex.bets(W1, start, end)
     assert [(b.token_id, len(b.fills), b.cost, b.proceeds, b.first_buy) for b in bets] == [
+        ("tokG", 1, D("10.00"), D(0), T0),
         ("tokA", 3, D("90.00"), D("42.00"), T0 + M),
         ("tokD", 1, D("25.00"), D(0), T0 + 4 * M),
         ("tokF", 2, D("40.00"), D("90.00"), T0 + 5 * M),
     ]
     assert [(b.partial, b.pnl(D(1)) is None) for b in bets] == [
+        (False, False),
         (False, False),
         (False, False),
         (True, True),
@@ -190,29 +196,29 @@ SPREAD: dict[str, Any] = {
 
 
 @pytest.mark.parametrize(
-    ("winner", "prices", "result", "source", "pnl"),
+    ("winner", "price", "result", "source", "pnl"),
     [
         # the recording's result wins over the wallet's position
-        ("tokA", ["0", "1"], "lost", "recording", -40),
-        # no recorded result: the wallet's latest stored position, when 1 or 0
-        (None, ["0.62", "1"], "won", "polymarket", 60),
-        (None, ["1", "0"], "lost", "polymarket", -40),
-        (None, ["0.5"], "pending", None, None),  # void not verified: half only from the recording
-        (None, ["1", "0.62"], "pending", None, None),
-        (None, [], "pending", None, None),
+        ("tokA", "1", "lost", "recording", -40),
+        # no recorded result: the wallet's position, when 1 or 0
+        (None, "1", "won", "polymarket", 60),
+        (None, "0", "lost", "polymarket", -40),
+        (None, "0.5", "pending", None, None),  # void not verified: half only from the recording
+        (None, "0.62", "pending", None, None),
+        (None, None, "pending", None, None),
     ],
 )
 def test_result_from_the_recording_else_positions(
-    winner: str | None, prices: list[str], result: str, source: str | None, pnl: float | None
+    winner: str | None, price: str | None, result: str, source: str | None, pnl: float | None
 ) -> None:
     """Bought 100 tokB at 0.40 (Chelsea, the recording's loser when it says tokA won)."""
     trades = [fill(T0 - M, "0.40", token="tokB", index=1)]
-    versions = [position("tokB", "0xcond1", str(i), index=1, price=p) for i, p in enumerate(prices)]
+    held = {} if price is None else {"tokB": position("tokB", "0xcond1", "7", index=1, price=price)}
     markets = resolved(winner) if winner else [make_discovered()]
-    ex = explorer({W1: trades}, markets, {W1: {"tokB": versions}} if versions else {})
+    ex = explorer({W1: trades}, markets, {W1: held})
     (bet,) = ex.wallet_detail(W1, T0 - timedelta(days=1), END)["bets"]  # type: ignore[misc]
     assert (bet["result"], bet["result_source"], bet["pnl"]) == (result, source, pnl)
-    assert bet["pm_pnl"] == (float(len(prices) - 1) if prices else None)
+    assert bet["pm_pnl"] == (None if price is None else 7.0)
 
 
 Row = tuple[str, str, str, str]
@@ -246,10 +252,10 @@ def test_market_verdict_from_every_wallets_positions(
         W2: [fill(T0, "0.20", cond="0xspread", token="tokT", slug="nba-lal-bos-2026-12-01")],
     }
     index = {"tokS": 1, "tokT": 0}
-    positions: dict[str, dict[str, list[WalletPosition]]] = {}
+    positions: dict[str, dict[str, WalletPosition]] = {}
     for w, tok, price, run in rows:
         row = position(tok, "0xspread", "0", index=index[tok], price=price, run=run)
-        positions.setdefault(w, {})[tok] = [row]
+        positions.setdefault(w, {})[tok] = row
     ex = explorer(trades, [], positions)
     picked = pick(smart(W1, W2), 1, 2)
     (market,) = ex.market_rows(picked, T0, END)
@@ -307,7 +313,7 @@ def test_tally_counts_won_lost_only_for_bets_held_to_the_result() -> None:
             fill(T0 - 6 * M, "0.50", token="tokC", cond="0xother", slug="nba-x-y"),
         ]
     }
-    positions = {W1: {"tokC": [position("tokC", "0xother", "-50", price="0")]}}
+    positions = {W1: {"tokC": position("tokC", "0xother", "-50", price="0")}}
     ex = explorer(trades, resolved("tokA"), positions)
     s = ex.wallet_detail(W1, T0 - M * 60, END)["summary"]
     (row,) = ex.wallet_rows(pick(None, 1, 1, everyone=[W1]), T0 - M * 60, END)
@@ -332,12 +338,7 @@ def test_polymarket_pnl_per_bet_and_summed(pnls: dict[str, str], expected: float
         ]
     }
     conds = {"tokA": "0xcond1", "tokX": "0xother"}
-    positions = {
-        W1: {
-            tok: [position(tok, conds[tok], "0", price="0.62"), position(tok, conds[tok], pnl)]
-            for tok, pnl in pnls.items()
-        }
-    }
+    positions = {W1: {tok: position(tok, conds[tok], pnl) for tok, pnl in pnls.items()}}
     ex = explorer(trades, [make_discovered()], positions)
     window = (T0 - M * 60, END)
     (row,) = ex.wallet_rows(pick(None, 1, 1, everyone=[W1]), *window)
@@ -468,7 +469,7 @@ def gamma(
 def unrecorded(*prices: str | None) -> dict[str, Any]:
     """Wallet positions on 0xc2 (``None``: no position on that outcome)."""
     rows = {
-        f"t{i}": [position(f"t{i}", "0xc2", "0", index=i, price=p)]
+        f"t{i}": position(f"t{i}", "0xc2", "0", index=i, price=p)
         for i, p in enumerate(prices)
         if p is not None
     }
@@ -521,6 +522,6 @@ def test_names_stored_then_gamma_then_slug(
     p = position("t0", "0xc2", "0", price="0.6")
     if stored:
         p = p.model_copy(update={"title": "Stored title", "outcome": "Stored side"})
-    card = Catalog([], {}, {W1: {"t0": [p]}}, lambda cid: market).card("0xc2")
+    card = Catalog([], {}, {W1: {"t0": p}}, lambda cid: market).card("0xc2")
     assert card is not None
     assert (card.title, [n for _, n in card.outcomes]) == (title, sides)
