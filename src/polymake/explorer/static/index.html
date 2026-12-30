@@ -976,6 +976,7 @@ async function init() {
   try {
     const m = await (await fetch("/api/meta")).json();
     state.meta = m;
+    if (!m.recording) state.listFilter.recorded = false;  // else the Markets tab opens empty
     $("scorer").innerHTML = m.scorers.map((s) => `<option>${esc(s)}</option>`).join("");
     fillSets();
     const end = m.trades_to || m.today;
