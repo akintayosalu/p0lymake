@@ -1,0 +1,40 @@
+[
+ {
+  "wallet": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "capped": false,
+  "rank": 1,
+  "score": 10.0,
+  "n_markets": 30,
+  "markets": 0,
+  "recorded_cost": 0.0,
+  "bets": 0,
+  "resolved": 0,
+  "won": 0,
+  "lost": 0,
+  "exited": 0,
+  "cost": 0.0,
+  "resolved_cost": 0.0,
+  "pnl": 0.0,
+  "return": null,
+  "pm_pnl": null
+ },
+ {
+  "wallet": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "capped": true,
+  "rank": 2,
+  "score": 9.0,
+  "n_markets": 29,
+  "markets": 0,
+  "recorded_cost": 0.0,
+  "bets": 0,
+  "resolved": 0,
+  "won": 0,
+  "lost": 0,
+  "exited": 0,
+  "cost": 0.0,
+  "resolved_cost": 0.0,
+  "pnl": 0.0,
+  "return": null,
+  "pm_pnl": null
+ }
+]

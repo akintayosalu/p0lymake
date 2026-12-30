@@ -1,0 +1,94 @@
+{
+ "wallet": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "capped": false,
+ "summary": {
+  "bets": 1,
+  "resolved": 1,
+  "won": 0,
+  "lost": 0,
+  "exited": 1,
+  "cost": 30.0,
+  "resolved_cost": 30.0,
+  "pnl": 15.0,
+  "return": 0.5,
+  "pm_pnl": 50.0
+ },
+ "bets": [
+  {
+   "wallet": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "condition_id": "0x4444444444444444444444444444444444444444444444444444444444444444",
+   "title": "NFL · DAL vs NYG · 24 Nov",
+   "slug": "nfl-dal-nyg-2026-11-24",
+   "event_slug": "nfl-dal-nyg-2026-11-24",
+   "league": "nfl",
+   "recorded": false,
+   "kickoff_at": null,
+   "token_id": "44-0",
+   "outcome": "DAL",
+   "first_at": "2026-11-23T12:00:00+00:00",
+   "last_at": "2026-11-24T11:00:00+00:00",
+   "mins_to_kickoff": null,
+   "n_fills": 2,
+   "cost": 30.0,
+   "avg_buy": 0.3,
+   "proceeds": 45.0,
+   "avg_sell": 0.45,
+   "result": "won",
+   "result_source": "polymarket",
+   "pnl": 15.0,
+   "partial": false,
+   "exited": true,
+   "pm_pnl": 50.0,
+   "pm_status": "CLOSED",
+   "price": null,
+   "fills": [
+    {
+     "at": "2026-11-23T12:00:00+00:00",
+     "side": "BUY",
+     "price": 0.3,
+     "size": 100.0,
+     "usd": 30.0
+    },
+    {
+     "at": "2026-11-24T11:00:00+00:00",
+     "side": "SELL",
+     "price": 0.45,
+     "size": 100.0,
+     "usd": 45.0
+    }
+   ],
+   "copied_by": []
+  }
+ ],
+ "ranks": {
+  "sports_pnl@1": {
+   "rank": 1,
+   "as_of": "2026-11-27T06:00:00+00:00"
+  },
+  "sports_pnl@2": {
+   "rank": null,
+   "as_of": "2026-11-27T06:00:00+00:00"
+  }
+ },
+ "strategies": [
+  {
+   "name": "f1",
+   "title": "Copy pre-kickoff buys ≥ $25 · profitable sports wallets, ranked by ROI · all",
+   "rank": 1,
+   "included": true
+  },
+  {
+   "name": "follow1-pnl2-top20",
+   "title": "Copy pre-kickoff buys ≥ $25 · profitable sports wallets, ranked by profit minus their best market · top 20",
+   "rank": null,
+   "included": false
+  },
+  {
+   "name": "follow2-pnl1-all",
+   "title": "Copy pre-kickoff buys ≥ $1,000 · profitable sports wallets, ranked by ROI · all",
+   "rank": 1,
+   "included": true
+  }
+ ],
+ "context": null
+}

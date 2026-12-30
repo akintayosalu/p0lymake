@@ -1,0 +1,86 @@
+[
+ {
+  "condition_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "title": "Knicks vs. Heat",
+  "slug": "nba-nyk-mia-2026-11-22",
+  "event_slug": "nba-nyk-mia-2026-11-22",
+  "league": "nba",
+  "recorded": false,
+  "kickoff_at": null,
+  "result": "Knicks",
+  "result_source": "polymarket",
+  "wallets": 1,
+  "cost": 100.0,
+  "first_at": "2026-11-22T12:00:00+00:00",
+  "sides": [
+   {
+    "outcome": "Knicks",
+    "won": true,
+    "wallets": 1,
+    "cost": 100.0
+   },
+   {
+    "outcome": "MIA",
+    "won": false,
+    "wallets": 0,
+    "cost": 0.0
+   }
+  ]
+ },
+ {
+  "condition_id": "0x2222222222222222222222222222222222222222222222222222222222222222",
+  "title": "NBA · GSW vs PHX · 25 Nov",
+  "slug": "nba-gsw-phx-2026-11-25",
+  "event_slug": "nba-gsw-phx-2026-11-25",
+  "league": "nba",
+  "recorded": false,
+  "kickoff_at": null,
+  "result": "GSW",
+  "result_source": "polymarket",
+  "wallets": 2,
+  "cost": 100.0,
+  "first_at": "2026-11-25T12:00:00+00:00",
+  "sides": [
+   {
+    "outcome": "GSW",
+    "won": true,
+    "wallets": 1,
+    "cost": 20.0
+   },
+   {
+    "outcome": "PHX",
+    "won": false,
+    "wallets": 1,
+    "cost": 80.0
+   }
+  ]
+ },
+ {
+  "condition_id": "0xcond2",
+  "title": "Lakers vs. Celtics",
+  "slug": "",
+  "event_slug": "nba-lal-bos-2026-11-29",
+  "league": "nba",
+  "recorded": true,
+  "kickoff_at": "2026-11-29T12:00:00+00:00",
+  "result": "pending",
+  "result_source": null,
+  "wallets": 1,
+  "cost": 35.0,
+  "first_at": "2026-11-28T10:00:00+00:00",
+  "sides": [
+   {
+    "outcome": "Lakers",
+    "won": false,
+    "wallets": 1,
+    "cost": 35.0
+   },
+   {
+    "outcome": "Celtics",
+    "won": false,
+    "wallets": 0,
+    "cost": 0.0
+   }
+  ]
+ }
+]

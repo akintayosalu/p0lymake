@@ -1,0 +1,177 @@
+{
+ "wallet": "0xcccccccccccccccccccccccccccccccccccccccc",
+ "capped": false,
+ "summary": {
+  "bets": 3,
+  "resolved": 1,
+  "won": 0,
+  "lost": 1,
+  "exited": 0,
+  "cost": 135.0,
+  "resolved_cost": 65.0,
+  "pnl": -65.0,
+  "return": -1.0,
+  "pm_pnl": 0.0
+ },
+ "bets": [
+  {
+   "wallet": "0xcccccccccccccccccccccccccccccccccccccccc",
+   "condition_id": "0x5555555555555555555555555555555555555555555555555555555555555555",
+   "title": "EPL · LIV vs MCI · 26 Nov",
+   "slug": "epl-liv-mci-2026-11-26",
+   "event_slug": "epl-liv-mci-2026-11-26",
+   "league": "epl",
+   "recorded": false,
+   "kickoff_at": null,
+   "token_id": "55-0",
+   "outcome": "LIV",
+   "first_at": "2026-11-26T12:00:00+00:00",
+   "last_at": "2026-11-26T12:00:00+00:00",
+   "mins_to_kickoff": null,
+   "n_fills": 1,
+   "cost": 40.0,
+   "avg_buy": 0.4,
+   "proceeds": 0.0,
+   "avg_sell": null,
+   "result": "pending",
+   "result_source": null,
+   "pnl": null,
+   "partial": false,
+   "exited": false,
+   "pm_pnl": 50.0,
+   "pm_status": "REDEEMABLE",
+   "price": {
+    "value": null,
+    "state": "unknown",
+    "source": null,
+    "basis": null,
+    "age_s": null,
+    "stale": false
+   },
+   "fills": [
+    {
+     "at": "2026-11-26T12:00:00+00:00",
+     "side": "BUY",
+     "price": 0.4,
+     "size": 100.0,
+     "usd": 40.0
+    }
+   ],
+   "copied_by": []
+  },
+  {
+   "wallet": "0xcccccccccccccccccccccccccccccccccccccccc",
+   "condition_id": "0x7777777777777777777777777777777777777777777777777777777777777777",
+   "title": "EPL · TOT vs NEW · 26 Nov",
+   "slug": "epl-tot-new-2026-11-26",
+   "event_slug": "epl-tot-new-2026-11-26",
+   "league": "epl",
+   "recorded": false,
+   "kickoff_at": null,
+   "token_id": "77-0",
+   "outcome": "TOT",
+   "first_at": "2026-11-26T12:00:00+00:00",
+   "last_at": "2026-11-26T12:00:00+00:00",
+   "mins_to_kickoff": null,
+   "n_fills": 1,
+   "cost": 30.0,
+   "avg_buy": 0.3,
+   "proceeds": 0.0,
+   "avg_sell": null,
+   "result": "pending",
+   "result_source": null,
+   "pnl": null,
+   "partial": false,
+   "exited": false,
+   "pm_pnl": null,
+   "pm_status": null,
+   "price": {
+    "value": null,
+    "state": "unknown",
+    "source": null,
+    "basis": null,
+    "age_s": null,
+    "stale": false
+   },
+   "fills": [
+    {
+     "at": "2026-11-26T12:00:00+00:00",
+     "side": "BUY",
+     "price": 0.3,
+     "size": 100.0,
+     "usd": 30.0
+    }
+   ],
+   "copied_by": []
+  },
+  {
+   "wallet": "0xcccccccccccccccccccccccccccccccccccccccc",
+   "condition_id": "0x7777777777777777777777777777777777777777777777777777777777777777",
+   "title": "EPL · TOT vs NEW · 26 Nov",
+   "slug": "epl-tot-new-2026-11-26",
+   "event_slug": "epl-tot-new-2026-11-26",
+   "league": "epl",
+   "recorded": false,
+   "kickoff_at": null,
+   "token_id": "77-1",
+   "outcome": "NEW",
+   "first_at": "2026-11-26T12:00:00+00:00",
+   "last_at": "2026-11-26T12:00:00+00:00",
+   "mins_to_kickoff": null,
+   "n_fills": 1,
+   "cost": 65.0,
+   "avg_buy": 0.65,
+   "proceeds": 0.0,
+   "avg_sell": null,
+   "result": "lost",
+   "result_source": "polymarket",
+   "pnl": -65.0,
+   "partial": false,
+   "exited": false,
+   "pm_pnl": -50.0,
+   "pm_status": "REDEEMABLE_LOST",
+   "price": null,
+   "fills": [
+    {
+     "at": "2026-11-26T12:00:00+00:00",
+     "side": "BUY",
+     "price": 0.65,
+     "size": 100.0,
+     "usd": 65.0
+    }
+   ],
+   "copied_by": []
+  }
+ ],
+ "ranks": {
+  "sports_pnl@1": {
+   "rank": null,
+   "as_of": "2026-11-27T06:00:00+00:00"
+  },
+  "sports_pnl@2": {
+   "rank": null,
+   "as_of": "2026-11-27T06:00:00+00:00"
+  }
+ },
+ "strategies": [
+  {
+   "name": "f1",
+   "title": "Copy pre-kickoff buys ≥ $25 · profitable sports wallets, ranked by ROI · all",
+   "rank": null,
+   "included": false
+  },
+  {
+   "name": "follow1-pnl2-top20",
+   "title": "Copy pre-kickoff buys ≥ $25 · profitable sports wallets, ranked by profit minus their best market · top 20",
+   "rank": null,
+   "included": false
+  },
+  {
+   "name": "follow2-pnl1-all",
+   "title": "Copy pre-kickoff buys ≥ $1,000 · profitable sports wallets, ranked by ROI · all",
+   "rank": null,
+   "included": false
+  }
+ ],
+ "context": null
+}

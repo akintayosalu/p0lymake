@@ -1,0 +1,48 @@
+{
+ "wallet": "0xeeee…eeee",
+ "capped": false,
+ "summary": {
+  "bets": 0,
+  "resolved": 0,
+  "won": 0,
+  "lost": 0,
+  "exited": 0,
+  "cost": 0.0,
+  "resolved_cost": 0.0,
+  "pnl": 0.0,
+  "return": null,
+  "pm_pnl": null
+ },
+ "bets": [],
+ "ranks": {
+  "sports_pnl@1": {
+   "rank": null,
+   "as_of": "2026-11-27T06:00:00+00:00"
+  },
+  "sports_pnl@2": {
+   "rank": null,
+   "as_of": "2026-11-27T06:00:00+00:00"
+  }
+ },
+ "strategies": [
+  {
+   "name": "f1",
+   "title": "Copy pre-kickoff buys ≥ $25 · profitable sports wallets, ranked by ROI · all",
+   "rank": null,
+   "included": false
+  },
+  {
+   "name": "follow1-pnl2-top20",
+   "title": "Copy pre-kickoff buys ≥ $25 · profitable sports wallets, ranked by profit minus their best market · top 20",
+   "rank": null,
+   "included": false
+  },
+  {
+   "name": "follow2-pnl1-all",
+   "title": "Copy pre-kickoff buys ≥ $1,000 · profitable sports wallets, ranked by ROI · all",
+   "rank": null,
+   "included": false
+  }
+ ],
+ "context": null
+}
