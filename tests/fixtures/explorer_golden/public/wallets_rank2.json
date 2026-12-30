@@ -1,0 +1,21 @@
+[
+ {
+  "wallet": "0xbbbb…bbbb",
+  "capped": true,
+  "rank": 2,
+  "score": 9.0,
+  "n_markets": 29,
+  "markets": 5,
+  "recorded_cost": 93.0,
+  "bets": 5,
+  "resolved": 2,
+  "won": 0,
+  "lost": 2,
+  "exited": 0,
+  "cost": 248.0,
+  "resolved_cost": 138.0,
+  "pnl": -138.0,
+  "return": -1.0,
+  "pm_pnl": -50.0
+ }
+]

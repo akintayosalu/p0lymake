@@ -1,0 +1,139 @@
+{
+ "wallet": "0xdddd…dddd",
+ "capped": false,
+ "summary": {
+  "bets": 2,
+  "resolved": 1,
+  "won": 0,
+  "lost": 1,
+  "exited": 0,
+  "cost": 106.0,
+  "resolved_cost": 45.0,
+  "pnl": -45.0,
+  "return": -1.0,
+  "pm_pnl": -5.0
+ },
+ "bets": [
+  {
+   "wallet": "0xdddd…dddd",
+   "condition_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+   "title": "Knicks vs. Heat",
+   "slug": "nba-nyk-mia-2026-11-22",
+   "event_slug": "nba-nyk-mia-2026-11-22",
+   "league": "nba",
+   "recorded": false,
+   "kickoff_at": null,
+   "token_id": "11-1",
+   "outcome": "MIA",
+   "first_at": "2026-11-26T12:00:00+00:00",
+   "last_at": "2026-11-26T12:00:00+00:00",
+   "mins_to_kickoff": null,
+   "n_fills": 1,
+   "cost": 45.0,
+   "avg_buy": 0.45,
+   "proceeds": 0.0,
+   "avg_sell": null,
+   "result": "lost",
+   "result_source": "polymarket",
+   "pnl": -45.0,
+   "partial": false,
+   "exited": false,
+   "pm_pnl": null,
+   "pm_status": null,
+   "price": null,
+   "fills": [
+    {
+     "at": "2026-11-26T12:00:00+00:00",
+     "side": "BUY",
+     "price": 0.45,
+     "size": 100.0,
+     "usd": 45.0
+    }
+   ],
+   "copied_by": []
+  },
+  {
+   "wallet": "0xdddd…dddd",
+   "condition_id": "0x6666666666666666666666666666666666666666666666666666666666666666",
+   "title": "Real Madrid vs. Barcelona",
+   "slug": "lal-rma-bar-2026-11-29",
+   "event_slug": "lal-rma-bar-2026-11-29",
+   "league": "lal",
+   "recorded": false,
+   "kickoff_at": null,
+   "token_id": "66-0",
+   "outcome": "Real Madrid",
+   "first_at": "2026-11-27T12:00:00+00:00",
+   "last_at": "2026-11-27T12:00:00+00:00",
+   "mins_to_kickoff": null,
+   "n_fills": 2,
+   "cost": 61.0,
+   "avg_buy": 0.4067,
+   "proceeds": 0.0,
+   "avg_sell": null,
+   "result": "pending",
+   "result_source": null,
+   "pnl": null,
+   "partial": false,
+   "exited": false,
+   "pm_pnl": -5.0,
+   "pm_status": "CLOSED",
+   "price": {
+    "value": null,
+    "state": "unknown",
+    "source": null,
+    "basis": null,
+    "age_s": null,
+    "stale": false
+   },
+   "fills": [
+    {
+     "at": "2026-11-27T12:00:00+00:00",
+     "side": "BUY",
+     "price": 0.4,
+     "size": 100.0,
+     "usd": 40.0
+    },
+    {
+     "at": "2026-11-27T12:00:00+00:00",
+     "side": "BUY",
+     "price": 0.42,
+     "size": 50.0,
+     "usd": 21.0
+    }
+   ],
+   "copied_by": []
+  }
+ ],
+ "ranks": {
+  "sports_pnl@1": {
+   "rank": null,
+   "as_of": "2026-11-27T06:00:00+00:00"
+  },
+  "sports_pnl@2": {
+   "rank": null,
+   "as_of": "2026-11-27T06:00:00+00:00"
+  }
+ },
+ "strategies": [
+  {
+   "name": "f1",
+   "title": "Copy pre-kickoff buys ≥ $25 · profitable sports wallets, ranked by ROI · all",
+   "rank": null,
+   "included": false
+  },
+  {
+   "name": "follow1-pnl2-top20",
+   "title": "Copy pre-kickoff buys ≥ $25 · profitable sports wallets, ranked by profit minus their best market · top 20",
+   "rank": null,
+   "included": false
+  },
+  {
+   "name": "follow2-pnl1-all",
+   "title": "Copy pre-kickoff buys ≥ $1,000 · profitable sports wallets, ranked by ROI · all",
+   "rank": null,
+   "included": false
+  }
+ ],
+ "context": null
+}

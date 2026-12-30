@@ -1,0 +1,106 @@
+{
+ "name": "f1",
+ "title": "Copy pre-kickoff buys ≥ $25 · profitable sports wallets, ranked by ROI · all",
+ "text": "Copies a smart wallet's moneyline BUY when we see it at least 10 min before kickoff, its average price is 10–90¢ and its size times price is at least $25. Skips two-sided buys (the wallet already bought another outcome of that market) and repeats (this wallet and market already produced a signal). Wallets with at least 30 markets in the last 180 days across 8 leagues (bun, epl, fl1, lal, nba, nfl, sea, ucl), ROI of at least 5%, profit minus their best market of at least $1,000, and not a market maker (two-sided in more than 50% of markets, or a median position under 100 shares spread over 5+ markets per game). Ranked by ROI (net return per dollar staked). Follows every wallet in the newest set.",
+ "points": {
+  "Copies": [
+   "A smart wallet's moneyline BUY",
+   "Seen at least 10 min before kickoff",
+   "Average price 10–90¢",
+   "Size times price at least $25",
+   "Skips two-sided buys (the wallet already bought another outcome of that market)",
+   "Skips repeats (this wallet and market already produced a signal)"
+  ],
+  "Smart wallets": [
+   "At least 30 markets in the last 180 days across 8 leagues (bun, epl, fl1, lal, nba, nfl, sea, ucl)",
+   "ROI of at least 5%",
+   "Profit minus their best market of at least $1,000",
+   "Not a market maker (two-sided in more than 50% of markets, or a median position under 100 shares spread over 5+ markets per game)",
+   "Ranked by ROI (net return per dollar staked)"
+  ],
+  "Follows": [
+   "Every wallet in the newest set"
+  ]
+ },
+ "rule": "follow@1",
+ "wallet_set": "sports_pnl@1",
+ "max_rank": null,
+ "set_size": 2,
+ "set_as_of": "2026-11-27T06:00:00+00:00",
+ "set_note": null,
+ "bankroll": 5000.0,
+ "equity": 5047.42,
+ "realized": 47.42,
+ "unrealized": 0.0,
+ "if_sold_now": 0.0,
+ "unmarked": 0,
+ "fees": 0.58,
+ "open": 0,
+ "max_open": 10,
+ "closed": 1,
+ "won": 1,
+ "lost": 0,
+ "win_rate": 1.0,
+ "series": [
+  {
+   "at": "2026-11-27T11:00:00+00:00",
+   "realized": 11.42
+  },
+  {
+   "at": "2026-11-27T15:00:00+00:00",
+   "realized": 47.42
+  }
+ ],
+ "daily": [
+  {
+   "day": "2026-11-27",
+   "pnl": 47.42,
+   "cumulative": 47.42,
+   "closes": 2
+  }
+ ],
+ "positions": [],
+ "trades": [
+  {
+   "entry_id": "00000000-0000-0000-0000-00000000000b",
+   "condition_id": "0xcond1",
+   "token_id": "tokA",
+   "title": "Arsenal vs Chelsea?",
+   "outcome": "Arsenal",
+   "name": "Arsenal vs Chelsea? · Arsenal",
+   "event_slug": null,
+   "kickoff_at": "2026-11-27T12:00:00+00:00",
+   "entered_at": "2026-11-27T09:00:00+00:00",
+   "shares": 100.0,
+   "avg_price": 0.4,
+   "cost": 40.0,
+   "closed_at": "2026-11-27T15:00:00+00:00",
+   "closed_by": [
+    "take_profit",
+    "settled won"
+   ],
+   "closes": [
+    {
+     "kind": "take_profit",
+     "shares": 40.0,
+     "price": 0.7,
+     "fees": 0.58,
+     "at": "2026-11-27T11:00:00+00:00"
+    },
+    {
+     "kind": "settled",
+     "shares": 60.0,
+     "price": 1.0,
+     "fees": 0.0,
+     "at": "2026-11-27T15:00:00+00:00"
+    }
+   ],
+   "proceeds": 88.0,
+   "fees": 0.58,
+   "pnl": 47.42,
+   "wallet": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "rank": 1,
+   "wallet_set": "sports_pnl@1"
+  }
+ ]
+}

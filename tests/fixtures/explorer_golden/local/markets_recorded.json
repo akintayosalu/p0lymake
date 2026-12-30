@@ -1,0 +1,58 @@
+[
+ {
+  "condition_id": "0xcond1",
+  "title": "Arsenal vs Chelsea?",
+  "slug": "",
+  "event_slug": "epl-ars-che-2026-11-27",
+  "league": "epl",
+  "recorded": true,
+  "kickoff_at": "2026-11-27T12:00:00+00:00",
+  "result": "Arsenal",
+  "result_source": "recording",
+  "wallets": 2,
+  "cost": 98.0,
+  "first_at": "2026-11-27T07:00:00+00:00",
+  "sides": [
+   {
+    "outcome": "Arsenal",
+    "won": true,
+    "wallets": 1,
+    "cost": 40.0
+   },
+   {
+    "outcome": "Chelsea",
+    "won": false,
+    "wallets": 1,
+    "cost": 58.0
+   }
+  ]
+ },
+ {
+  "condition_id": "0xcond2",
+  "title": "Lakers vs. Celtics",
+  "slug": "",
+  "event_slug": "nba-lal-bos-2026-11-29",
+  "league": "nba",
+  "recorded": true,
+  "kickoff_at": "2026-11-29T12:00:00+00:00",
+  "result": "pending",
+  "result_source": null,
+  "wallets": 1,
+  "cost": 35.0,
+  "first_at": "2026-11-28T10:00:00+00:00",
+  "sides": [
+   {
+    "outcome": "Lakers",
+    "won": false,
+    "wallets": 1,
+    "cost": 35.0
+   },
+   {
+    "outcome": "Celtics",
+    "won": false,
+    "wallets": 0,
+    "cost": 0.0
+   }
+  ]
+ }
+]

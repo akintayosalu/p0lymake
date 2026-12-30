@@ -1,0 +1,30 @@
+[
+ {
+  "condition_id": "0xcond2",
+  "title": "Lakers vs. Celtics",
+  "slug": "",
+  "event_slug": "nba-lal-bos-2026-11-29",
+  "league": "nba",
+  "recorded": true,
+  "kickoff_at": "2026-11-29T12:00:00+00:00",
+  "result": "pending",
+  "result_source": null,
+  "wallets": 1,
+  "cost": 35.0,
+  "first_at": "2026-11-28T10:00:00+00:00",
+  "sides": [
+   {
+    "outcome": "Lakers",
+    "won": false,
+    "wallets": 1,
+    "cost": 35.0
+   },
+   {
+    "outcome": "Celtics",
+    "won": false,
+    "wallets": 0,
+    "cost": 0.0
+   }
+  ]
+ }
+]

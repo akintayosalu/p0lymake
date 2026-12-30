@@ -1,0 +1,83 @@
+{
+ "condition_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+ "title": "Knicks vs. Heat",
+ "slug": "nba-nyk-mia-2026-11-22",
+ "event_slug": "nba-nyk-mia-2026-11-22",
+ "league": "nba",
+ "market_type": null,
+ "recorded": false,
+ "kickoff_at": null,
+ "outcomes": [
+  {
+   "token_id": "11-0",
+   "name": "Knicks",
+   "won": true,
+   "price": {
+    "value": null,
+    "state": "unknown",
+    "source": null,
+    "basis": null,
+    "age_s": null,
+    "stale": false
+   }
+  },
+  {
+   "token_id": "11-1",
+   "name": "MIA",
+   "won": false,
+   "price": {
+    "value": null,
+    "state": "unknown",
+    "source": null,
+    "basis": null,
+    "age_s": null,
+    "stale": false
+   }
+  }
+ ],
+ "winner": "11-0",
+ "result": "Knicks",
+ "result_source": "polymarket",
+ "bets": [
+  {
+   "rank": 1,
+   "wallet": "0xaaaa…aaaa",
+   "condition_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+   "title": "Knicks vs. Heat",
+   "slug": "nba-nyk-mia-2026-11-22",
+   "event_slug": "nba-nyk-mia-2026-11-22",
+   "league": "nba",
+   "recorded": false,
+   "kickoff_at": null,
+   "token_id": "11-0",
+   "outcome": "Knicks",
+   "first_at": "2026-11-22T12:00:00+00:00",
+   "last_at": "2026-11-22T12:00:00+00:00",
+   "mins_to_kickoff": null,
+   "n_fills": 1,
+   "cost": 100.0,
+   "avg_buy": 0.5,
+   "proceeds": 0.0,
+   "avg_sell": null,
+   "result": "won",
+   "result_source": "polymarket",
+   "pnl": 100.0,
+   "partial": false,
+   "exited": false,
+   "pm_pnl": 50.0,
+   "pm_status": "REDEEMABLE",
+   "price": null,
+   "fills": [
+    {
+     "at": "2026-11-22T12:00:00+00:00",
+     "side": "BUY",
+     "price": 0.5,
+     "size": 200.0,
+     "usd": 100.0
+    }
+   ]
+  }
+ ],
+ "paper": [],
+ "context": null
+}

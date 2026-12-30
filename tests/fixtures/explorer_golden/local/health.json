@@ -1,0 +1,24 @@
+{
+ "now": "2026-11-28T12:00:00+00:00",
+ "loaded_at": "2026-11-28T12:00:00+00:00",
+ "refreshed_at": "2026-11-28T12:00:00+00:00",
+ "checked_at": "2026-11-28T12:00:00+00:00",
+ "refresh_seconds": 0,
+ "stores_seconds": 0,
+ "failed": [],
+ "paper": {
+  "seq": 20,
+  "version": 1
+ },
+ "wallets_seq": 18,
+ "recording_seq": 3,
+ "newest": {
+  "paper": "2026-11-28T11:55:00+00:00",
+  "paper_events": null,
+  "recording": "2026-11-28T11:55:00+00:00",
+  "recording_events": null,
+  "wallets": "2026-11-28T12:00:00+00:00",
+  "smart_set_as_of": "2026-11-27T06:00:00+00:00"
+ },
+ "stale": []
+}

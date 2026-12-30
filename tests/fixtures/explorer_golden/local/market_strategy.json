@@ -1,0 +1,218 @@
+{
+ "condition_id": "0xcond1",
+ "title": "Arsenal vs Chelsea?",
+ "slug": "",
+ "event_slug": "epl-ars-che-2026-11-27",
+ "league": "epl",
+ "market_type": "moneyline",
+ "recorded": true,
+ "kickoff_at": "2026-11-27T12:00:00+00:00",
+ "outcomes": [
+  {
+   "token_id": "tokA",
+   "name": "Arsenal",
+   "won": true,
+   "price": {
+    "value": null,
+    "state": "unknown",
+    "source": null,
+    "basis": null,
+    "age_s": null,
+    "stale": false
+   }
+  },
+  {
+   "token_id": "tokB",
+   "name": "Chelsea",
+   "won": false,
+   "price": {
+    "value": 0.5,
+    "state": "live",
+    "source": "paper",
+    "basis": "bid",
+    "age_s": 300,
+    "stale": false
+   }
+  }
+ ],
+ "winner": "tokA",
+ "result": "Arsenal",
+ "result_source": "recording",
+ "bets": [
+  {
+   "rank": 2,
+   "wallet": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "condition_id": "0xcond1",
+   "title": "Arsenal vs Chelsea?",
+   "slug": "",
+   "event_slug": "epl-ars-che-2026-11-27",
+   "league": "epl",
+   "recorded": true,
+   "kickoff_at": "2026-11-27T12:00:00+00:00",
+   "token_id": "tokB",
+   "outcome": "Chelsea",
+   "first_at": "2026-11-27T08:00:00+00:00",
+   "last_at": "2026-11-27T08:00:00+00:00",
+   "mins_to_kickoff": -240.0,
+   "n_fills": 1,
+   "cost": 58.0,
+   "avg_buy": 0.58,
+   "proceeds": 0.0,
+   "avg_sell": null,
+   "result": "lost",
+   "result_source": "recording",
+   "pnl": -58.0,
+   "partial": false,
+   "exited": false,
+   "pm_pnl": null,
+   "pm_status": null,
+   "price": null,
+   "fills": [
+    {
+     "at": "2026-11-27T08:00:00+00:00",
+     "side": "BUY",
+     "price": 0.58,
+     "size": 100.0,
+     "usd": 58.0
+    }
+   ]
+  },
+  {
+   "rank": 1,
+   "wallet": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "condition_id": "0xcond1",
+   "title": "Arsenal vs Chelsea?",
+   "slug": "",
+   "event_slug": "epl-ars-che-2026-11-27",
+   "league": "epl",
+   "recorded": true,
+   "kickoff_at": "2026-11-27T12:00:00+00:00",
+   "token_id": "tokA",
+   "outcome": "Arsenal",
+   "first_at": "2026-11-27T07:00:00+00:00",
+   "last_at": "2026-11-27T07:00:00+00:00",
+   "mins_to_kickoff": -300.0,
+   "n_fills": 1,
+   "cost": 40.0,
+   "avg_buy": 0.4,
+   "proceeds": 0.0,
+   "avg_sell": null,
+   "result": "won",
+   "result_source": "recording",
+   "pnl": 60.0,
+   "partial": false,
+   "exited": false,
+   "pm_pnl": null,
+   "pm_status": null,
+   "price": null,
+   "fills": [
+    {
+     "at": "2026-11-27T07:00:00+00:00",
+     "side": "BUY",
+     "price": 0.4,
+     "size": 100.0,
+     "usd": 40.0
+    }
+   ]
+  }
+ ],
+ "paper": [
+  {
+   "portfolio": "f1",
+   "positions": [],
+   "trades": [
+    {
+     "entry_id": "00000000-0000-0000-0000-00000000000b",
+     "condition_id": "0xcond1",
+     "token_id": "tokA",
+     "title": "Arsenal vs Chelsea?",
+     "outcome": "Arsenal",
+     "name": "Arsenal vs Chelsea? · Arsenal",
+     "event_slug": null,
+     "kickoff_at": "2026-11-27T12:00:00+00:00",
+     "entered_at": "2026-11-27T09:00:00+00:00",
+     "shares": 100.0,
+     "avg_price": 0.4,
+     "cost": 40.0,
+     "closed_at": "2026-11-27T15:00:00+00:00",
+     "closed_by": [
+      "take_profit",
+      "settled won"
+     ],
+     "closes": [
+      {
+       "kind": "take_profit",
+       "shares": 40.0,
+       "price": 0.7,
+       "fees": 0.58,
+       "at": "2026-11-27T11:00:00+00:00"
+      },
+      {
+       "kind": "settled",
+       "shares": 60.0,
+       "price": 1.0,
+       "fees": 0.0,
+       "at": "2026-11-27T15:00:00+00:00"
+      }
+     ],
+     "proceeds": 88.0,
+     "fees": 0.58,
+     "pnl": 47.42,
+     "wallet": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "rank": 1,
+     "wallet_set": "sports_pnl@1"
+    }
+   ],
+   "title": "Copy pre-kickoff buys ≥ $25 · profitable sports wallets, ranked by ROI · all"
+  },
+  {
+   "portfolio": "follow1-pnl2-top20",
+   "positions": [
+    {
+     "entry_id": "00000000-0000-0000-0000-0000000003f3",
+     "condition_id": "0xcond1",
+     "token_id": "tokB",
+     "title": "Arsenal vs Chelsea?",
+     "outcome": "Chelsea",
+     "name": "Arsenal vs Chelsea? · Chelsea",
+     "event_slug": null,
+     "kickoff_at": "2026-11-27T12:00:00+00:00",
+     "shares": 100.0,
+     "avg_cost": 0.4,
+     "cost": 40.0,
+     "fees": 0.0,
+     "opened_at": "2026-11-27T10:30:00+00:00",
+     "exit_plan": {
+      "exit_at": null,
+      "take_profit": null,
+      "stop_loss": null
+     },
+     "mark": 0.5,
+     "mark_state": "bid",
+     "mark_at": "2026-11-28T11:55:00+00:00",
+     "mark_age_s": 300,
+     "unrealized": 10.0,
+     "if_sold_now": 8.26,
+     "realized": 0.0,
+     "wallet": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+     "rank": 1,
+     "wallet_set": "sports_pnl@2",
+     "price": {
+      "value": 0.5,
+      "state": "live",
+      "source": "paper",
+      "basis": "bid",
+      "age_s": 300,
+      "stale": false
+     }
+    }
+   ],
+   "trades": [],
+   "title": "Copy pre-kickoff buys ≥ $25 · profitable sports wallets, ranked by profit minus their best market · top 20"
+  }
+ ],
+ "context": {
+  "name": "f1",
+  "title": "Copy pre-kickoff buys ≥ $25 · profitable sports wallets, ranked by ROI · all"
+ }
+}

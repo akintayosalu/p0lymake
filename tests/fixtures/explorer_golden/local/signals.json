@@ -1,0 +1,171 @@
+{
+ "name": "f1",
+ "orders": "set",
+ "markets": "ours",
+ "leagues": [
+  "bun",
+  "epl",
+  "fl1",
+  "lal",
+  "nba",
+  "nfl",
+  "sea",
+  "ucl"
+ ],
+ "total": 4,
+ "other_markets": 1,
+ "matched": 3,
+ "counts": [
+  {
+   "outcome": "not_followed_market",
+   "n": 1,
+   "label": "not a market the paper run follows (it only discovers moneyline markets in its leagues: nba, nfl, epl, lal, bun, sea, fl1, ucl)",
+   "stage": 1
+  },
+  {
+   "outcome": "rule:small",
+   "n": 1,
+   "label": "below the minimum size ($25)",
+   "stage": 2
+  },
+  {
+   "outcome": "strategy skip",
+   "n": 1,
+   "label": "the strategy did not size an entry for this signal",
+   "stage": 3
+  },
+  {
+   "outcome": "filled",
+   "n": 1,
+   "label": "copied: the paper order filled",
+   "stage": 6
+  }
+ ],
+ "funnel": [
+  {
+   "stage": "Orders",
+   "n": 4
+  },
+  {
+   "stage": "Wallet in the set, within rank",
+   "n": 4
+  },
+  {
+   "stage": "Market followed",
+   "n": 3
+  },
+  {
+   "stage": "Passed the rule (signal)",
+   "n": 2
+  },
+  {
+   "stage": "Entered (order intent)",
+   "n": 1
+  },
+  {
+   "stage": "Passed risk",
+   "n": 1
+  },
+  {
+   "stage": "Filled",
+   "n": 1
+  }
+ ],
+ "mismatches": {
+  "derived": 2,
+  "stored": 2,
+  "unknown_followings": 0,
+  "derived_not_stored": 0,
+  "stored_not_derived": 0,
+  "examples": []
+ },
+ "gaps": [
+  {
+   "from": "2026-11-27T10:30:00+00:00",
+   "to": "2026-11-27T11:00:00+00:00",
+   "minutes": 30
+  },
+  {
+   "from": "2026-11-27T10:01:00+00:00",
+   "to": "2026-11-27T10:30:00+00:00",
+   "minutes": 29
+  },
+  {
+   "from": "2026-11-27T09:00:00+00:00",
+   "to": "2026-11-27T10:00:00+00:00",
+   "minutes": 60
+  }
+ ],
+ "rows": [
+  {
+   "order_id": "00000000-0000-0000-0000-00000000c354",
+   "wallet": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "rank": 2,
+   "condition_id": "0xcond1",
+   "token_id": "tokB",
+   "title": "Arsenal vs Chelsea?",
+   "market_outcome": "Chelsea",
+   "kickoff_at": "2026-11-27T12:00:00+00:00",
+   "side": "BUY",
+   "vwap": 0.55,
+   "size": 100.0,
+   "notional": 55.0,
+   "at": "2026-11-27T10:28:00+00:00",
+   "seen_at": "2026-11-27T10:30:00+00:00",
+   "lag_s": 120,
+   "outcome": "strategy skip",
+   "label": "the strategy did not size an entry for this signal",
+   "result": null,
+   "signal_id": "3ae25e72-2ea8-59b2-ba65-37a17f0c34f5",
+   "entry_id": null,
+   "mismatch": null
+  },
+  {
+   "order_id": "00000000-0000-0000-0000-00000000c353",
+   "wallet": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "rank": 1,
+   "condition_id": "0xcond1",
+   "token_id": "tokA",
+   "title": "Arsenal vs Chelsea?",
+   "market_outcome": "Arsenal",
+   "kickoff_at": "2026-11-27T12:00:00+00:00",
+   "side": "BUY",
+   "vwap": 0.4,
+   "size": 50.0,
+   "notional": 20.0,
+   "at": "2026-11-27T09:59:00+00:00",
+   "seen_at": "2026-11-27T10:01:00+00:00",
+   "lag_s": 120,
+   "outcome": "rule:small",
+   "label": "below the minimum size ($25)",
+   "result": null,
+   "signal_id": null,
+   "entry_id": null,
+   "mismatch": null
+  },
+  {
+   "order_id": "00000000-0000-0000-0000-00000000c351",
+   "wallet": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "rank": 1,
+   "condition_id": "0xcond1",
+   "token_id": "tokA",
+   "title": "Arsenal vs Chelsea?",
+   "market_outcome": "Arsenal",
+   "kickoff_at": "2026-11-27T12:00:00+00:00",
+   "side": "BUY",
+   "vwap": 0.4,
+   "size": 100.0,
+   "notional": 40.0,
+   "at": "2026-11-27T08:58:00+00:00",
+   "seen_at": "2026-11-27T09:00:00+00:00",
+   "lag_s": 120,
+   "outcome": "filled",
+   "label": "copied: the paper order filled",
+   "result": "won",
+   "signal_id": "bc92f1aa-cf6f-5c7f-a766-9cc0cf913345",
+   "entry_id": "00000000-0000-0000-0000-00000000000b",
+   "mismatch": null
+  }
+ ],
+ "loaded_at": "2026-11-28T12:00:00+00:00"
+}
