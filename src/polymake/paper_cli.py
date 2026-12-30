@@ -29,10 +29,13 @@ from polymake._cli import ConfigError, SystemClock, configure_stderr_logging, ru
 from polymake.contracts.clock import Clock
 from polymake.contracts.venue import NoQuote
 from polymake.discovery.gamma_client import GammaSource, HttpGammaClient
+from polymake.events.base import EventBase
 from polymake.events.book import BAND_LOOKBACK, BandEvent
 from polymake.events.feed import FeedStatus
+from polymake.events.market import MarketDiscovered
 from polymake.marketdata.transport import WebsocketsTransport, WsTransport
 from polymake.paper import (
+    NOT_STATE,
     PaperEngine,
     build,
     file_kill_switch,
@@ -65,14 +68,18 @@ async def _status(cfg: PaperConfig, clock: Clock) -> str:
     # before the replay: every event before ``now`` is then committed and read
     now = clock.now()
     try:
-        stored = [se async for se in store.replay()]
-        # write order, not ts order: a smart set dispatched late keeps its older ts
-        events = [se.event for se in sorted(stored, key=lambda se: se.seq)]
         engine: PaperEngine = build(
             cfg, quotes=_NoQuotes(), clock=clock, kill_switch=file_kill_switch(cfg.kill_path)
         )
-        await engine.restore(events)
-        markets = markets_by_token(events)
+        market_events: list[EventBase] = []
+        feed: list[FeedStatus] = []
+        async for se in store.replay_written(skip=NOT_STATE):
+            await engine.restore([se.event])
+            if isinstance(se.event, MarketDiscovered):
+                market_events.append(se.event)
+            elif isinstance(se.event, FeedStatus):
+                feed.append(se.event)
+        markets = markets_by_token(market_events)
         bands: dict[str, list[BandEvent]] = {}
 
         async def band(token_id: str | None) -> list[BandEvent]:
@@ -90,7 +97,6 @@ async def _status(cfg: PaperConfig, clock: Clock) -> str:
             books[tok] = (await band(tok), await band(None if info is None else sibling(info, tok)))
     finally:
         await store.close()
-    feed = [e for e in events if isinstance(e, FeedStatus)]
     marks = stored_marks(books, at=now, feed_events=feed)
     st = status(
         engine,

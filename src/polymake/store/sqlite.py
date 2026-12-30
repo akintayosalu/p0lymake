@@ -702,6 +702,16 @@ class _Db:
         rows = self.con.execute(sql, params).fetchall()
         return [(int(r[0]), int(r[1]), str(r[2]), int(r[3])) for r in rows]
 
+    def fetch_written(
+        self, *, after_seq: int, hwm: int, skip: Sequence[str], limit: int
+    ) -> list[_Row]:
+        sql = (
+            f"SELECT {_PAGE_COLUMNS} FROM events WHERE seq > ? AND seq <= ?"
+            f" AND type NOT IN ({', '.join('?' * len(skip))}) ORDER BY seq LIMIT ?"
+        )
+        rows = self.con.execute(sql, (after_seq, hwm, *skip, limit)).fetchall()
+        return [(int(r[0]), int(r[1]), str(r[2]), int(r[3])) for r in rows]
+
     def fetch_rows(self, seqs: Sequence[int]) -> list[_Row]:
         sql = f"SELECT {_PAGE_COLUMNS} FROM events WHERE seq = ?"
         rows = [self.con.execute(sql, (seq,)).fetchone() for seq in seqs]
@@ -931,6 +941,27 @@ class SqliteEventStore:
                 yield _stored(row)
             if len(rows) < batch_size:
                 return
+
+    async def replay_written(
+        self, *, skip: Sequence[type[EventBase]] = (), batch_size: int = 1000
+    ) -> AsyncIterator[StoredEvent]:
+        """Yield the stored events in write (``seq``) order, without the ``skip`` types.
+
+        ``replay`` orders by ``ts``; rebuilding state needs the order things happened in.
+        """
+        check_batch_size(batch_size)
+        names = sorted(type_names(skip) or ())
+        hwm, seq = await self._run(self._db.last_seq), 0
+        while True:
+            page = partial(
+                self._db.fetch_written, after_seq=seq, hwm=hwm, skip=names, limit=batch_size
+            )
+            rows = await self._run(page)
+            for row in rows:
+                yield _stored(row)
+            if len(rows) < batch_size:
+                return
+            seq = rows[-1][0]
 
     async def read_events(self, seqs: Sequence[int]) -> list[StoredEvent]:
         """The events with these ``seq``s, in the order asked for; unknown ones are left out."""
