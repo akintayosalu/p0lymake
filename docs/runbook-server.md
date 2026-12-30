@@ -402,16 +402,10 @@ static IP to it.
     `sudo systemctl restart caddy` (there is no reload without the admin API).
 - **Memory caps** (estimates, plan section 9):
   - explorer `MemoryHigh=3G`/`MemoryMax=4G`, paper 3G, recorder 2G, wallets job 2.5G high/3G max.
-  - Measured on 2026-12-26: the explorer needs about 5 GB, so under its 3G cap it lives in swap.
-    It took 16 min to load, and `/api/markets` took 36 s, past Caddy's 30 s timeout, so the Markets
-    tab came back empty. Until the explorer's memory is cut (docs/plans/explorer-memory.md), Phase A,
-    with nothing else on the box, can lift the cap with a drop-in that deploys don't touch:
-    ```
-    sudo mkdir -p /etc/systemd/system/polymake-explorer.service.d
-    printf '[Service]\nMemoryHigh=6G\nMemoryMax=7G\n' | sudo tee /etc/systemd/system/polymake-explorer.service.d/memory.conf
-    sudo systemctl daemon-reload && sudo systemctl restart polymake-explorer
-    ```
-    Remove that file (then `daemon-reload` and restart) before Phase B.
+  - Measured on 2026-12-30: the explorer needs 1.0 GB after loading and peaks at 1.35 GB on a
+    refresh (docs/plans/explorer-memory.md). The wallets job reads one wallet at a time
+    (docs/plans/wallets-memory.md); before that change `score` needed 5.7 GB, over its cap, so
+    don't start the timer on an older version.
   - When memory runs out, the kernel kills the wallets job and the explorer before the paper run
     and the recorder (`OOMScoreAdjust`).
   - `systemctl status` shows each unit's memory. Adjust the units after a few days and rerun

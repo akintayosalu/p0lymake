@@ -8,25 +8,38 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from polymake.events.base import EventBase
 from polymake.events.primitives import Component
 from polymake.events.wallet import WalletTrade, WalletTradesFetched, WalletTradesPayload
-from polymake.wallets.data_api import DataApiError, DataApiResponse
-from polymake.wallets.fetch import PAGE_CAP, fetch_trades, run_fetch_trades, trade_watermarks
+from polymake.wallets import fetch
+from polymake.wallets.data_api import DataApiError, DataApiResponse, DataApiSource
+from polymake.wallets.fetch import PAGE_CAP, FetchReport, fetch_trades
 from polymake.wallets.history import fold
 from polymake.wallets.parse import parse_trade
 
 from ..conftest import T0, FixedClock
+from .stored import index_of
 
 _FIX = Path(__file__).resolve().parent.parent / "fixtures" / "data_api"
 W = "0x6ac5bb06a9eb05641fd5e82640268b92f3ab4b6e"
 OTHER = "0x" + "2" * 40
 Row = dict[str, Any]
+
+
+async def run_fetch_trades(
+    src: DataApiSource, wallets: list[str], stored: Sequence[EventBase], **kw: Any
+) -> tuple[list[WalletTradesFetched], FetchReport]:
+    return await fetch.run_fetch_trades(src, wallets, await index_of(stored), **kw)
+
+
+async def trade_watermarks(events: Sequence[EventBase]) -> dict[str, datetime]:
+    return (await index_of(events)).trade_marks
 
 
 def _rows(name: str) -> list[Row]:
@@ -96,7 +109,7 @@ async def test_start_is_floor_or_watermark_minus_1d_whichever_is_later() -> None
 
     # Watermark well above floor + 1 d: start is watermark - 86400 s.
     stored = events
-    wm = trade_watermarks(stored)[W]
+    wm = (await trade_watermarks(stored))[W]
     assert wm == max(_trade(r).at for r in _rows("p1"))
     src = Scripted({W: _chain([])})
     await run_fetch_trades(src, [W], stored, floor=floor, clock=FixedClock(), store_leagues=("*",))
@@ -160,7 +173,7 @@ async def test_failure_gives_none_and_other_wallets_continue() -> None:
     assert report.fetched == 1 and report.failed == 1
 
 
-def test_trade_watermarks_max_at_across_events_per_wallet_utc() -> None:
+async def test_trade_watermarks_max_at_across_events_per_wallet_utc() -> None:
     trades = [_trade(r) for r in _both_pages()]
     early, late = trades[-1], trades[0]  # newest first: trades[0] has the later `at`
     assert late.at > early.at
@@ -172,10 +185,10 @@ def test_trade_watermarks_max_at_across_events_per_wallet_utc() -> None:
         )
 
     for first, second in ((early, late), (late, early)):  # either event order
-        wm = trade_watermarks([ev(W, 1, first), ev(OTHER, 2, early), ev(W, 3, second)])
+        wm = await trade_watermarks([ev(W, 1, first), ev(OTHER, 2, early), ev(W, 3, second)])
         assert wm == {W: late.at, OTHER: early.at}
         assert wm[W].utcoffset() == timedelta(0)
-    assert trade_watermarks([]) == {}
+    assert await trade_watermarks([]) == {}
 
 
 # --- store_leagues filter and --full ------------------------------------------------
@@ -246,14 +259,14 @@ async def test_wallet_with_no_stored_trades_still_advances_its_watermark() -> No
     (ev,) = events1
     assert ev.payload.trades == ()  # all outside store_leagues
     assert ev.payload.scanned_through == newest
-    assert trade_watermarks(events1) == {W: newest}
+    assert await trade_watermarks(events1) == {W: newest}
 
     src2 = Scripted({W: _chain([])})
     await run_fetch_trades(src2, [W], events1, **kw)
     assert src2.starts(W) == [str(int((newest - timedelta(days=1)).timestamp()))]
 
 
-def test_trade_watermark_is_max_of_stored_and_scanned_through_and_old_events_parse() -> None:
+async def test_trade_watermark_is_max_of_stored_and_scanned_through_and_old_events_parse() -> None:
     trade = _trade(_rows("p1")[0])
 
     def ev(scanned: datetime | None) -> WalletTradesFetched:
@@ -263,9 +276,9 @@ def test_trade_watermark_is_max_of_stored_and_scanned_through_and_old_events_par
         return WalletTradesFetched(ts=T0, source=Component.WALLETS, payload=payload)
 
     later = trade.at + timedelta(hours=5)
-    assert trade_watermarks([ev(later)]) == {W: later}
-    assert trade_watermarks([ev(trade.at - timedelta(hours=5))]) == {W: trade.at}
-    assert trade_watermarks([ev(None)]) == {W: trade.at}
+    assert await trade_watermarks([ev(later)]) == {W: later}
+    assert await trade_watermarks([ev(trade.at - timedelta(hours=5))]) == {W: trade.at}
+    assert await trade_watermarks([ev(None)]) == {W: trade.at}
     old = WalletTradesPayload.model_validate(
         {"wallet": W, "since": None, "capped": False, "trades": []}
     )

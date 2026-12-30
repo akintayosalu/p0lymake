@@ -51,9 +51,9 @@ The K rows are from the server on 2026-12-26 unless noted. The E rows come from 
 | K3 | `/api/markets` / `/api/meta` | 36 s (past Caddy's 30 s) / ~2.3 s | direct to 127.0.0.1 |
 | K4 | Signals replay | 61,819 orders in 2.8 s | log |
 | K5 | Stores | wallets ~796 MB, paper ~884 MB, recording none (Phase A) | `du` |
-| E1 | Load: `load_s`, `rss_mb` after gc, `maxrss_mb` (the process's lifetime peak) | **before (2026-12-30, `71f01ba`, wallets and paper snapshots of 12-25):** `load_s` 70.9, `rss_mb` 4,640, `maxrss_mb` 4,640 | `loaded` line |
-| E2 | Each golden route's `ms` and status, public mode | **before:** every route under 0.5 s with no swapping (`meta` 162 ms, `markets` 21 ms, `strategy_wallets` 423 ms), so K3's 36 s was swap | `route` lines |
-| E3 | Refresh (H4): `refresh_s`, `refresh_peak_mb` (the refresh's own peak: `VmHWM`, reset just before it), `rss_mb` right after it | **before:** killed at the 6.5 GB cap (memory peak 6.3 GB) | `refreshed` line |
+| E1 | Load: `load_s`, `rss_mb` after gc, `maxrss_mb` (the process's lifetime peak) | **before (2026-12-30, `71f01ba`, wallets and paper snapshots of 12-25):** `load_s` 70.9, `rss_mb` 4,640, `maxrss_mb` 4,640; **after PR 2 (`ab2dc03`):** `load_s` 86.3, `rss_mb` 1,012 | `loaded` line |
+| E2 | Each golden route's `ms` and status, public mode | **before:** every route under 0.5 s with no swapping (`meta` 162 ms, `markets` 21 ms, `strategy_wallets` 423 ms), so K3's 36 s was swap; **after PR 2:** slowest route 244 ms | `route` lines |
+| E3 | Refresh (H4): `refresh_s`, `refresh_peak_mb` (the refresh's own peak: `VmHWM`, reset just before it), `rss_mb` right after it | **before:** killed at the 6.5 GB cap (memory peak 6.3 GB); **after PR 2:** peak 1,346 MB, 1,177 MB after | `refreshed` line |
 | E4 | The `_known` pin: `rss_mb` − `rss_unpinned_mb`, the old state that public mode's short-id cache holds after a refresh until a request resolves a wallet. A lower bound: freed memory isn't always returned to the OS | **before:** no value (the refresh was killed) | `refreshed` line |
 | E5 | The live explorer just before the stop: `MemoryCurrent`, `MemorySwapCurrent`, `MemoryPeak` | **before:** 3.2 GB RAM + 1.7 GB swap | `systemctl show` in the block |
 
