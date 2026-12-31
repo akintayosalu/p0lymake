@@ -468,6 +468,8 @@ function renderMarket(d, m, nav, heading, empty) {
 }
 
 // --- paper ---------------------------------------------------------------------------------
+// The public site's own run: fixed figures from docs/results.md, section 8.
+const RUN_NOTE = `<b>Running since Dec 23, 2026.</b> Published results cover the first 5.5 days: 258 closed trades, 53% won, −1.0% on average after fees. Totals below include everything since.`;
 function renderPaperList() {
   const el = $("list"), p = state.paper;
   if (!p || !p.available) {
@@ -483,6 +485,7 @@ function renderPaperList() {
         <div><div class="k">Open</div><div class="v">${r.open} / ${r.max_open}</div></div>
       </div></div>`).join("");
   el.innerHTML = `<div class="lede">Paper trading runs each strategy live against a simulated venue: when a followed wallet makes a qualifying buy, the strategy buys too, filling at the live order book's prices with the exchange's taker fee, but no real order is sent. Each strategy has its own portfolio and risk limits.</div>`
+    + (isPublic() ? `<div class="lede">${RUN_NOTE}</div>` : "")
     + `<div class="subbar"><span class="count">${p.portfolios.length} portfolios · kill switch ${p.kill ? '<b class="lost">ON</b>' : "off"}</span></div>`
     + `<h3>Strategies</h3>` + (cards ? `<div class="cards">${cards}</div>` : `<div class="empty">No portfolios.</div>`);
   el.querySelectorAll(".card[data-k]").forEach((c) => c.onclick = () => openPaper(c.dataset.k));
@@ -645,6 +648,7 @@ async function listStrategies() {
         </div></div>`).join("");
     el.innerHTML = `<div class="crumbs"><b>Strategies</b></div>
       <div class="note" style="margin:0 0 10px">One row per paper following · kill switch ${p.kill ? '<b class="lost">ON</b>' : "off"} · marks as of ${when(p.marks_as_of)} UTC</div>
+      ${isPublic() ? `<div class="note" style="margin:0 0 10px">${RUN_NOTE}</div>` : ""}
       ${cards ? `<div class="strats">${cards}</div>` : `<div class="empty">No followings in the paper config.</div>`}
       <div class="note">${BACKTEST_NOTE}</div>`;
     el.querySelectorAll(".strat[data-k]").forEach((c) => c.onclick = () => go(hashOf(c.dataset.k)));
