@@ -84,6 +84,7 @@ from polymake.explorer.views import (
 )
 from polymake.marketdata.price_http import PublicPriceHttp
 from polymake.paper import (
+    NOT_STATE,
     following_of,
     markets_by_token,
 )
@@ -302,6 +303,27 @@ def strategy_spec(f: FollowingConfig) -> StrategySpec:
     )
 
 
+async def _read_whole_paper(
+    cfg: PaperConfig, store: SqliteEventStore
+) -> tuple[PaperBook, _FirstReplay, list[EventBase], StoredEvent | None]:
+    """The book and the signal replay, the events ``_Paper`` itself keeps, and the last event.
+
+    One event at a time: the stored orders take gigabytes as events, and grow daily."""
+    book, replay = paper_book(cfg, ()), _FirstReplay(cfg)
+    kept: list[EventBase] = []
+    last: StoredEvent | None = None
+    async for se in store.replay_written(skip=NOT_STATE):
+        e = se.event
+        if not isinstance(e, _PAPER_TYPES):
+            continue
+        last = se
+        book.extend((e,))
+        await replay.apply(e)
+        if isinstance(e, FeedStatus | SmartWalletSet | MarketDiscovered):
+            kept.append(e)
+    return book, replay, kept, last
+
+
 async def _read_paper(cfg: PaperConfig, clock: Clock, prev: _Paper | None = None) -> _Paper:
     """The paper store's views. With ``prev``'s book, only the events stored after it are
     folded, into a copy (requests may still be reading ``prev``)."""
@@ -311,17 +333,19 @@ async def _read_paper(cfg: PaperConfig, clock: Clock, prev: _Paper | None = None
     store = await SqliteEventStore.open_read_only(cfg.store_path, clock=clock)
     try:
         # write order, not ts order, as the paper run restores
-        found = await _stored_after(store, _PAPER_TYPES, base.seq, base.last_id)
-        if found is None:
-            _log.warning("paper store %s was replaced: reading it whole", cfg.store_path)
-            base = _NO_PAPER
-            found = await _stored_after(store, _PAPER_TYPES, 0, None) or []
-        events = [se.event for se in found]
-        if base.book is None:
-            book = paper_book(cfg, events)
-            signals, signals_missing, replay_s = await _replay_signals(cfg, events)
-            added: tuple[EventBase, ...] = ()
+        found = None
+        if base.book is not None:
+            found = await _stored_after(store, _PAPER_TYPES, base.seq, base.last_id)
+            if found is None:
+                _log.warning("paper store %s was replaced: reading it whole", cfg.store_path)
+                base = _NO_PAPER
+        added: tuple[EventBase, ...] = ()
+        if base.book is None or found is None:
+            book, replay, events, last = await _read_whole_paper(cfg, store)
+            signals, signals_missing, replay_s = replay.result()
         else:
+            events = [se.event for se in found]
+            last = found[-1] if found else None
             book = base.book[0].copy()
             book.extend(events)
             # the shared replay takes ``added`` in ``refresh_paper``, under its lock
@@ -334,7 +358,7 @@ async def _read_paper(cfg: PaperConfig, clock: Clock, prev: _Paper | None = None
     finally:
         await store.close()
     kill = cfg.kill_path.exists()
-    seq = found[-1].seq if found else base.seq
+    seq = base.seq if last is None else last.seq
     view = (seq, kill, sorted(marks.bids.items()), sorted(marks.marked_at), marks.notes)
     version = 0 if prev is None else prev.version
     return _Paper(
@@ -344,7 +368,7 @@ async def _read_paper(cfg: PaperConfig, clock: Clock, prev: _Paper | None = None
         kill,
         (*base.sets, *(e for e in events if isinstance(e, SmartWalletSet))),
         seq=seq,
-        last_id=found[-1].event.event_id if found else base.last_id,
+        last_id=base.last_id if last is None else last.event.event_id,
         feed=feed,
         markets=markets,
         newest_at=newest_at,
@@ -411,20 +435,38 @@ class SignalReplay:
             self.log.apply((e,))
 
 
-async def _replay_signals(
-    cfg: PaperConfig, events: Sequence[EventBase]
-) -> tuple[SignalReplay | None, str | None, float | None]:
+class _FirstReplay:
     """The stored orders replayed through the config's followings; on failure, why not."""
-    began = _time.perf_counter()
-    try:
-        replay = SignalReplay([following_of(f) for f in cfg.followings], cfg.discovery)
-        await replay.apply(events)
-    except Exception as e:
+
+    def __init__(self, cfg: PaperConfig) -> None:
+        self._replay: SignalReplay | None = None
+        self._missing: str | None = None
+        self._took = 0.0
+        try:
+            self._replay = SignalReplay([following_of(f) for f in cfg.followings], cfg.discovery)
+        except Exception as e:
+            self._failed(e)
+
+    def _failed(self, e: Exception) -> None:
         _log.exception("signal replay failed")
-        return None, f"signal replay failed: {e}", None
-    took = _time.perf_counter() - began
-    _log.info("replayed %d stored orders for the Signals tab in %.1f s", replay.log.orders, took)
-    return replay, None, took
+        self._replay, self._missing = None, f"signal replay failed: {e}"
+
+    async def apply(self, event: EventBase) -> None:
+        if self._replay is None:
+            return
+        began = _time.perf_counter()
+        try:
+            await self._replay.apply((event,))
+        except Exception as e:
+            self._failed(e)
+        self._took += _time.perf_counter() - began
+
+    def result(self) -> tuple[SignalReplay | None, str | None, float | None]:
+        if self._replay is None:
+            return None, self._missing, None
+        n = self._replay.log.orders
+        _log.info("replayed %d stored orders for the Signals tab in %.1f s", n, self._took)
+        return self._replay, None, self._took
 
 
 def _load_paper(cfg: PaperConfig | None, clock: Clock) -> _Paper:

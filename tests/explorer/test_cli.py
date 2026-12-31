@@ -747,6 +747,22 @@ def test_a_replaced_paper_store_rebuilds_the_signal_replay(tmp_path: Path) -> No
     assert {c["outcome"]: c["n"] for c in _signals_body(app)["counts"]} == {"rule:small": 4}
 
 
+def test_a_failed_signal_replay_leaves_the_portfolios_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events = asyncio.run(stored_run(SIGNAL_INPUTS))
+    whole = _app(tmp_path, events, clock=FixedClock(NOW))
+
+    def boom(*_: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(explorer_cli.SignalReplay, "_observe", boom)
+    app = _app(tmp_path, [], clock=FixedClock(NOW))
+    assert app.data.paper.signals is None
+    assert app.data.paper.signals_missing == "signal replay failed: boom"
+    assert app.handle("/api/paper", {}) == whole.handle("/api/paper", {})
+
+
 # --- wallets and markets in strategy context (W2) -------------------------------------------
 
 STRATEGY_PAPER: list[EventBase] = [
