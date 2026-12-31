@@ -5,6 +5,9 @@ records order books and trades, scores wallets, turns their trades into signals,
 those signals with backtests over recorded books and with live paper trading. Paper mode is the
 default; nothing places a real order.
 
+**Live site:** [polymake.akintayosalu.com](https://polymake.akintayosalu.com) (the ranked wallets,
+the markets they trade, and the paper portfolios, updated as the simulation runs)
+
 **Results:** [`docs/results.md`](docs/results.md) · **Architecture:**
 [`docs/architecture.md`](docs/architecture.md) · **Storage write-up:**
 [`docs/book-storage-results.md`](docs/book-storage-results.md)
@@ -104,6 +107,18 @@ backtests and recovery all run the same component code.
 - **Honest evaluation.** Fees use the exchange's formula; intervals are clustered by market or
   game; each result states how its wallets were selected.
 
+## Hosting
+
+The recorder, the paper run, the daily wallet scoring and the site all run on one AWS Lightsail
+server ([runbook](docs/runbook-server.md)).
+
+- **Services:** each part is its own `systemd` service with a memory limit, and restarts if it
+  crashes. When memory runs short, the site stops before the paper run does.
+- **Public site:** Caddy serves it over HTTPS with rate limits. It is read-only.
+- **Deploys:** the server checks GitHub every 2 minutes and installs a new `main` only after its
+  CI checks pass. If the new version isn't healthy, it goes back to the previous one. GitHub
+  holds no key to the server.
+
 ## Running it
 
 Python 3.11+ and [uv](https://docs.astral.sh/uv/). Configs in `config/` hold no credentials;
@@ -140,7 +155,7 @@ Runbooks: [recording](docs/runbook-phase1.md), [wallets](docs/runbook-wallets.md
 uv run ruff check . && uv run pyright && uv run pytest
 ```
 
-About 21k lines of strictly typed Python (pyright strict, pydantic v2, asyncio) and 6,600
+About 25k lines of strictly typed Python (pyright strict, pydantic v2, asyncio) and 7,000
 offline tests; tests never touch the network and use recorded fixtures. Feature work follows a
 plan, test, implement, review loop with AI coding agents, with each step a reviewed pull
 request ([`CLAUDE.md`](CLAUDE.md), [`docs/plans/`](docs/plans/)).
@@ -183,7 +198,7 @@ Why the loop holds up:
   at once; an agent cannot finish while tests fail; and a guard blocks secrets and live-trading
   switches ([`.claude/hooks/`](.claude/hooks/)).
 - **Small, isolated steps.** Each step touches one component, and parallel implementers each
-  get their own git worktree, so work merges cleanly. The project took about 120 pull requests.
+  get their own git worktree, so work merges cleanly. The project took about 150 pull requests.
 - **The human decides.** The operator picks between options in each plan and approves each pull
   request; agents never merge.
 

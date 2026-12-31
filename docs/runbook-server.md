@@ -9,8 +9,11 @@ GitHub holds no secret. Plan: `docs/plans/strategies-explorer.md` section 9.
 
 Paper only: no unit, script or workflow sets the live-mode variable, and
 `tests/test_architecture.py` checks every file under `deploy/`, `config/` and `.github/`. No
-credentials are needed: the Polymarket APIs used are public, and so is the repo (from Monday
-2026-12-28; until then see section 4).
+credentials are needed: the Polymarket APIs used are public, and so is the repo (since
+2026-12-31).
+
+Status: the move from the Mac (sections 5 and 6) finished on 2026-12-30. Everything runs here now,
+so never start the paper run on the Mac.
 
 Polymarket access from AWS was checked from us-east-1 on 2026-12-24, and every API we use works
 (`docs/polymarket/cloud-access.md`).
@@ -234,7 +237,7 @@ recorder is an outage, and over 15 min misses orders. Avoid merging changes to t
 before a busy kickoff window, or pause deploys: `sudo systemctl stop polymake-deploy.timer`
 (start it again later).
 
-## 5. Phase A: the UI only (now until 2026-12-28)
+## 5. Phase A: the UI only (done, 2026-12-25 to 2026-12-30)
 
 The Mac keeps running the recorder, the paper run and the wallets cron. The server's explorer
 shows a snapshot of their stores. Paths below are the Mac's usual ones: use those from your local
@@ -279,7 +282,7 @@ configs.
 Leave the wallets timer off in Phase A. Without the recording, the server's `fetch` skips trades
 and closes, and Phase B replaces its store anyway.
 
-## 6. Phase B: move everything (after 2026-12-28)
+## 6. Phase B: move everything (done, 2026-12-30)
 
 The paper run must never run in two places. Its first poll looks back 15 min, so orders placed
 during a longer gap are missed. That is why everything that can be done ahead of time is done
@@ -402,10 +405,12 @@ static IP to it.
     `sudo systemctl restart caddy` (there is no reload without the admin API).
 - **Memory caps** (estimates, plan section 9):
   - explorer `MemoryHigh=3G`/`MemoryMax=4G`, paper 3G, recorder 2G, wallets job 2.5G high/3G max.
-  - Measured on 2026-12-30: the explorer needs 1.0 GB after loading and peaks at 1.35 GB on a
-    refresh (docs/plans/explorer-memory.md). The wallets job reads one wallet at a time
-    (docs/plans/wallets-memory.md); before that change `score` needed 5.7 GB, over its cap, so
-    don't start the timer on an older version.
+  - Measured here on 2026-12-30, with every service running:
+    - explorer 2.3 GB; on the 12-25 snapshots it needed 1.0 GB. It keeps every stored paper
+      order in memory (about 275,000 now), so it grows daily (docs/plans/explorer-memory.md).
+    - paper run 0.3 GB (2.6 GB before it restored one event at a time), recorder 0.2 GB.
+    - wallets job 0.9 GB peak, about 20 min. Before it read one wallet at a time, `score` needed
+      5.7 GB (docs/plans/wallets-memory.md), so don't go back to a version before `af8ec12`.
   - When memory runs out, the kernel kills the wallets job and the explorer before the paper run
     and the recorder (`OOMScoreAdjust`).
   - `systemctl status` shows each unit's memory. Adjust the units after a few days and rerun
