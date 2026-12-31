@@ -57,6 +57,8 @@ The K rows are from the server on 2026-12-26 unless noted. The E rows come from 
 | E4 | The `_known` pin: `rss_mb` − `rss_unpinned_mb`, the old state that public mode's short-id cache holds after a refresh until a request resolves a wallet. A lower bound: freed memory isn't always returned to the OS | **before:** no value (the refresh was killed) | `refreshed` line |
 | E5 | The live explorer just before the stop: `MemoryCurrent`, `MemorySwapCurrent`, `MemoryPeak` | **before:** 3.2 GB RAM + 1.7 GB swap | `systemctl show` in the block |
 
+**Paper data (2026-12-31, not foreseen in section 8's order).** With the full paper store on the server (275,000 orders), the explorer held 2.3 GB. Measured on the Mac's store of 2026-12-29 (251,139 orders), the paper part alone held 1,426 MB: the load kept every stored event in one list, and each order had its own copy of its wallet, market and names. Reading one event at a time and sharing repeated text brings it to 240 MB (peak 310 MB) with identical views. The load took 100 s instead of 50 s from a USB drive; the server's time is still to be measured. The orders still grow by about 25,000 a day.
+
 ## 4. Step M: measure on the server (operator)
 
 The run is one short-lived process. It runs as `polymake` through `systemd-run` with `MemoryMax=6500M` and swap off (`MemorySwapMax=0`), so a run that grows too large is killed and doesn't push the box into swap. `OOMScoreAdjust=900` makes the kernel kill it first. The explorer is stopped for the run: the public site shows Caddy's error page for the length of a load plus a refresh (about 30 min before PR 2, K2). The stores are opened read-only, and live prices are off, so the run makes no network request.

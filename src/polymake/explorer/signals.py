@@ -171,6 +171,9 @@ class SignalLog:
         self._not_followed = not_followed
         self._seen: list[tuple[str, UUID, _Disp]] = []
         self._orders: list[_Order] = []
+        self._texts: dict[str, str] = {}
+        """One object per repeated wallet, market or name, shared by the orders."""
+        self._dispositions: dict[tuple[_Disp, ...], tuple[_Disp, ...]] = {}
         self._markets: dict[str, MarketInfo] = {}
         self._stored: dict[UUID, _Stored] = {}
         self._entries: dict[UUID, UUID] = {}
@@ -237,23 +240,31 @@ class SignalLog:
         self._seen.clear()
         p = e.payload
         f = p.fills[0]
+        league = self._league_of(f.event_slug)
+        disps = tuple(found)
         self._orders.append(
             _Order(
                 e.event_id,
-                p.wallet,
-                p.condition_id,
-                p.token_id,
+                self._text(p.wallet),
+                self._text(p.condition_id),
+                self._text(p.token_id),
                 p.side.value,
                 p.vwap,
                 p.size,
                 p.at,
                 p.seen_at,
-                self._league_of(f.event_slug),
-                market_title(None, f.event_slug, f.title),
-                side_name(None, f.outcome_index, f.outcome),
-                tuple(found),
+                None if league is None else self._text(league),
+                self._text(market_title(None, f.event_slug, f.title)),
+                self._text(side_name(None, f.outcome_index, f.outcome)),
+                # only a signal's id is unique; the rest repeat across orders
+                disps
+                if any(d[2] is not None for d in disps)
+                else self._dispositions.setdefault(disps, disps),
             )
         )
+
+    def _text(self, s: str) -> str:
+        return self._texts.setdefault(s, s)
 
     # --- view ------------------------------------------------------------------------------
 
